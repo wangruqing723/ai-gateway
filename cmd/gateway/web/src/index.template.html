@@ -549,7 +549,7 @@
                                                                                    @click="inlineModel.open || openInlineModelList()"
                                                                                    placeholder="上游模型名"
                                                                                    class="field w-40 py-0.5 pl-2 pr-6 font-mono text-sm">
-                                                                            <button type="button" @mousedown.prevent @click="toggleInlineModelList()"
+                                                                            <button type="button" @mousedown.prevent @click="openInlineModelList(true)" title="从远端刷新模型列表" aria-label="从远端刷新模型列表"
                                                                                     class="absolute right-1 top-1/2 -translate-y-1/2 rounded text-muted transition hover:text-cyan">
                                                                                 <span class="material-symbols-outlined text-[14px]" x-show="!inlineModel.modelsLoading">search</span>
                                                                                 <span class="material-symbols-outlined gw-spin text-[14px]" x-show="inlineModel.modelsLoading" x-cloak>progress_activity</span>
@@ -616,7 +616,7 @@
                                                                        @click="inlineModel.open || openInlineModelList()"
                                                                        placeholder="上游模型名"
                                                                        class="field w-40 py-0.5 pl-2 pr-6 font-mono text-sm">
-                                                                <button type="button" @mousedown.prevent @click="toggleInlineModelList()"
+                                                                <button type="button" @mousedown.prevent @click="openInlineModelList(true)" title="从远端刷新模型列表" aria-label="从远端刷新模型列表"
                                                                         class="absolute right-1 top-1/2 -translate-y-1/2 rounded text-muted transition hover:text-cyan">
                                                                     <span class="material-symbols-outlined text-[14px]" x-show="!inlineModel.modelsLoading">search</span>
                                                                     <span class="material-symbols-outlined gw-spin text-[14px]" x-show="inlineModel.modelsLoading" x-cloak>progress_activity</span>

@@ -549,7 +549,7 @@
                                                                                    @click="inlineModel.open || openInlineModelList()"
                                                                                    placeholder="上游模型名"
                                                                                    class="field w-40 py-0.5 pl-2 pr-6 font-mono text-sm">
-                                                                            <button type="button" @mousedown.prevent @click="toggleInlineModelList()"
+                                                                            <button type="button" @mousedown.prevent @click="openInlineModelList(true)" title="从远端刷新模型列表" aria-label="从远端刷新模型列表"
                                                                                     class="absolute right-1 top-1/2 -translate-y-1/2 rounded text-muted transition hover:text-cyan">
                                                                                 <span class="material-symbols-outlined text-[14px]" x-show="!inlineModel.modelsLoading">search</span>
                                                                                 <span class="material-symbols-outlined gw-spin text-[14px]" x-show="inlineModel.modelsLoading" x-cloak>progress_activity</span>
@@ -616,7 +616,7 @@
                                                                        @click="inlineModel.open || openInlineModelList()"
                                                                        placeholder="上游模型名"
                                                                        class="field w-40 py-0.5 pl-2 pr-6 font-mono text-sm">
-                                                                <button type="button" @mousedown.prevent @click="toggleInlineModelList()"
+                                                                <button type="button" @mousedown.prevent @click="openInlineModelList(true)" title="从远端刷新模型列表" aria-label="从远端刷新模型列表"
                                                                         class="absolute right-1 top-1/2 -translate-y-1/2 rounded text-muted transition hover:text-cyan">
                                                                     <span class="material-symbols-outlined text-[14px]" x-show="!inlineModel.modelsLoading">search</span>
                                                                     <span class="material-symbols-outlined gw-spin text-[14px]" x-show="inlineModel.modelsLoading" x-cloak>progress_activity</span>
@@ -11562,12 +11562,12 @@
 
                 // 展开下拉；列表还没取过就先查（失败、空列表的说明直接写在下拉里）。
                 // 还没开始输入时把高亮放在当前模型上，↓ ↑ 从它开始移动。
-                async openInlineModelList() {
+                async openInlineModelList(refresh = false) {
                     const state = this.inlineModel;
                     if (state.routeIndex < 0) return;
                     state.open = true;
                     this.positionInlineList();
-                    if (!state.models.length && !state.modelsLoading) await this.loadInlineModels();
+                    if (refresh || (!state.models.length && !state.modelsLoading)) await this.loadInlineModels(refresh);
                     const s = this.inlineModel;
                     if (s.routeIndex < 0 || s.typed) return;
                     s.active = s.models.indexOf(s.value);
@@ -11585,14 +11585,14 @@
                     this.inlineModel.modelsLoading = true;
                     this.inlineModel.message = '';
                     try {
-                        const { models, message } = await this.fetchModelsFor(provider, refresh, controller.signal);
+                        const { models, message } = await this.fetchModelsFor(provider, refresh, controller.signal, refresh && this.inlineModel.targetIndex !== 'v');
                         // 取消、换格或换身份后丢弃迟到结果，不能覆盖新输入。
                         if (controller.signal.aborted || this.inlineModel.token !== token) return;
                         if (models !== null) this.inlineModel.models = models;
                         this.inlineModel.message = message;
                         this.positionInlineList();
                     } finally {
-                        if (this.inlineModel.token === token) this.inlineModel.modelsLoading = false;
+                        if (this._inlineModelController === controller && this.inlineModel.token === token) this.inlineModel.modelsLoading = false;
                     }
                 },
 
