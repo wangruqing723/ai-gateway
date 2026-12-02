@@ -3639,17 +3639,17 @@
                                             <input autocomplete="off" :id="'route-target-model-' + ti" :data-testid="'route-target-model-' + ti" type="text" x-model="target.model"
                                                    @input="onModelPickerInput('t:' + target._id, target.provider, target.model)"
                                                    @keydown="onModelPickerKeydown($event, 't:' + target._id, target.provider, target.model, (v) => target.model = v)"
-                                                   @click="openModelPicker('t:' + target._id, target.provider, target.model)"
+                                                   @focus="!isModelPickerOpen('t:' + target._id) && openModelPicker('t:' + target._id, target.provider, target.model)"
+                                                   @click="!isModelPickerOpen('t:' + target._id) && openModelPicker('t:' + target._id, target.provider, target.model)"
                                                    :aria-label="'候选 ' + (ti + 1) + ' 模型'" placeholder="上游模型名"
                                                    role="combobox" aria-autocomplete="list" :aria-controls="'model-picker-list-' + ti"
                                                    :aria-expanded="String(isModelPickerOpen('t:' + target._id))"
                                                    class="field py-1 pr-7 font-mono text-xs">
-                                            <button type="button" @mousedown.prevent="toggleModelPicker('t:' + target._id, target.provider, target.model, 'route-target-model-' + ti)"
+                                            <button type="button" @mousedown.prevent @click="refreshTargetModelPicker('t:' + target._id, target.provider, target.model, 'route-target-model-' + ti)"
                                                     :disabled="!target.provider"
-                                                    :title="target.provider ? '查询该 Provider 的上游模型列表' : '请先选择 Provider'"
+                                                    :title="target.provider ? '从远端刷新该 Provider 的模型列表' : '请先选择 Provider'"
                                                     class="absolute right-1 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted hover:text-cyan disabled:opacity-40">
-                                                <span class="material-symbols-outlined text-[15px]" x-show="!isModelPickerOpen('t:' + target._id)">search</span>
-                                                <span class="material-symbols-outlined text-[15px]" x-show="isModelPickerOpen('t:' + target._id)" x-cloak>keyboard_arrow_up</span>
+                                                <span class="material-symbols-outlined text-[15px]">search</span>
                                             </button>
                                             <!-- 模型下拉弹层 -->
                                             <template x-if="isModelPickerOpen('t:' + target._id)">
@@ -11011,9 +11011,10 @@
 
                 // 已保存 Provider 的统一目录入口；普通目录保留一天浏览器缓存，OAuth 只用服务端身份缓存。
                 // 失败只给固定安全提示，保持手填值；显式刷新携带 revision，不查询草稿。
-                async fetchModelsFor(providerName, refresh = false, signal) {
-                    const debugSnapshotProvider = this.activeTab === 'debug' ? this._debugConfigSnapshot?.providers?.[providerName] : null;
-                    const provider = debugSnapshotProvider || this.config.providers?.[providerName];
+                async fetchModelsFor(providerName, refresh = false, signal, savedOnly = false) {
+                    const getProvider = () => savedOnly ? this._debugConfigSnapshot?.providers?.[providerName]
+                        : (this.activeTab === 'debug' && this._debugConfigSnapshot?.providers?.[providerName]) || this.config.providers?.[providerName];
+                    const provider = getProvider();
                     if (!provider) return { models: null, message: '找不到这个 Provider，请先保存配置' };
                     const identity = JSON.stringify([this.revision, provider]);
                     const oauth = provider.authType === 'chatgptOAuth';
@@ -11024,14 +11025,12 @@
                         if (cached) return { models: cached, message: '浏览器缓存（有效期 1 天） · ' + (cached.length ? '可明确刷新远端模型' : empty) };
                     }
                     try {
-                        if (refresh && this.isDirty()) return { models: null, message: '请先保存配置，再刷新已保存提供商的目录；手填值保留' };
+                        if (refresh && !savedOnly && this.isDirty()) return { models: null, message: '请先保存配置，再刷新已保存提供商的目录；手填值保留' };
                         const res = await fetch(refresh ? '/api/providers/models/refresh' : `/api/providers/models?provider=${encodeURIComponent(providerName)}`,
                             refresh ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: providerName, revision: this.revision }), signal } : { signal, cache: 'no-store' });
                         if (!res.ok) return { models: null, message: `模型目录查询失败（HTTP ${res.status}），可继续手动填写` };
                         const data = await res.json();
-                        const currentProvider = this.activeTab === 'debug'
-                            ? (this._debugConfigSnapshot?.providers?.[providerName] || this.config.providers?.[providerName])
-                            : this.config.providers?.[providerName];
+                        const currentProvider = getProvider();
                         if (signal?.aborted || identity !== JSON.stringify([this.revision, currentProvider])) return { models: null, message: '提供商身份已变化，请重新查询；手填值保留' };
                         const models = Array.isArray(data.models) ? data.models : [];
                         if (!oauth) this.writeModelCache(cacheKey, models);
@@ -11111,7 +11110,7 @@
                         picker.loading = true;
                         picker.message = '';
                         try {
-                            const { models, message } = await (provider?.type === 'account' ? this.fetchChatGPTAccountModels(provider.accountId, refresh, controller.signal) : this.fetchModelsFor(provider, refresh, controller.signal));
+                            const { models, message } = await (provider?.type === 'account' ? this.fetchChatGPTAccountModels(provider.accountId, refresh, controller.signal) : this.fetchModelsFor(provider, refresh, controller.signal, refresh && key.startsWith('t:')));
                             if (controller.signal.aborted || this.modelPicker.token !== token) return;
                             if (models !== null) this.modelPicker.models = models;
                             this.modelPicker.message = message;
@@ -11123,6 +11122,13 @@
                     if (p.key !== key || p.typed) return;
                     p.active = p.models.indexOf(value);
                     if (p.active >= 0) this.scrollOptionIntoView('model-picker-opt-' + p.active);
+                },
+
+                // 先启动刷新再聚焦，以免聚焦事件额外发起普通查询。关闭旧请求使迟到的结果失效。
+                refreshTargetModelPicker(key, provider, value, inputId) {
+                    this.closeModelPicker();
+                    this.openModelPicker(key, provider, value, true);
+                    document.getElementById(inputId)?.focus();
                 },
 
                 // 输入框里的放大镜：收起 / 展开下拉。按钮用 mousedown.prevent，焦点留在输入框里。

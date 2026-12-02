@@ -3639,17 +3639,17 @@
                                             <input autocomplete="off" :id="'route-target-model-' + ti" :data-testid="'route-target-model-' + ti" type="text" x-model="target.model"
                                                    @input="onModelPickerInput('t:' + target._id, target.provider, target.model)"
                                                    @keydown="onModelPickerKeydown($event, 't:' + target._id, target.provider, target.model, (v) => target.model = v)"
-                                                   @click="openModelPicker('t:' + target._id, target.provider, target.model)"
+                                                   @focus="!isModelPickerOpen('t:' + target._id) && openModelPicker('t:' + target._id, target.provider, target.model)"
+                                                   @click="!isModelPickerOpen('t:' + target._id) && openModelPicker('t:' + target._id, target.provider, target.model)"
                                                    :aria-label="'候选 ' + (ti + 1) + ' 模型'" placeholder="上游模型名"
                                                    role="combobox" aria-autocomplete="list" :aria-controls="'model-picker-list-' + ti"
                                                    :aria-expanded="String(isModelPickerOpen('t:' + target._id))"
                                                    class="field py-1 pr-7 font-mono text-xs">
-                                            <button type="button" @mousedown.prevent="toggleModelPicker('t:' + target._id, target.provider, target.model, 'route-target-model-' + ti)"
+                                            <button type="button" @mousedown.prevent @click="refreshTargetModelPicker('t:' + target._id, target.provider, target.model, 'route-target-model-' + ti)"
                                                     :disabled="!target.provider"
-                                                    :title="target.provider ? '查询该 Provider 的上游模型列表' : '请先选择 Provider'"
+                                                    :title="target.provider ? '从远端刷新该 Provider 的模型列表' : '请先选择 Provider'"
                                                     class="absolute right-1 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted hover:text-cyan disabled:opacity-40">
-                                                <span class="material-symbols-outlined text-[15px]" x-show="!isModelPickerOpen('t:' + target._id)">search</span>
-                                                <span class="material-symbols-outlined text-[15px]" x-show="isModelPickerOpen('t:' + target._id)" x-cloak>keyboard_arrow_up</span>
+                                                <span class="material-symbols-outlined text-[15px]">search</span>
                                             </button>
                                             <!-- 模型下拉弹层 -->
                                             <template x-if="isModelPickerOpen('t:' + target._id)">
