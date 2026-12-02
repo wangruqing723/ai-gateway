@@ -655,6 +655,10 @@ async function main() {
             scope: app.configTransferExportScope,
             exportProviders: [...app.configTransferExportProviders],
             exportRoutes: [...app.configTransferExportRoutes],
+            exportPreview: app.configTransferExportPreview,
+            exportPreviewFilename: app.configTransferExportPreviewFilename,
+            exportCopied: app.configTransferExportCopied,
+            exportNotice: app.configTransferExportNotice,
             importContent: app.configTransferImportContent,
             importToken: app.configTransferImportToken,
             importPreview: app.configTransferImportPreview,
@@ -816,8 +820,64 @@ async function main() {
         ensure(appState.importContent === '', '关闭后应清空导入原文');
         ensure(appState.importToken === '', '关闭后应清空预览凭证');
         ensure(!(await page.evaluate(() => document.body.innerText)).includes(FAKE_EXPORT_SECRET),
-            '明文凭据只应出现在下载文件中，不应渲染到 DOM');
+            '直接下载关闭后明文凭据不应残留在 DOM');
         step('导出附件字节、If-Match、风险确认与对象 URL 清理均符合预期');
+
+        // 导出预览：风险确认、展示明文 YAML、复制、预览区下载（复用不重复请求）、范围变更/切页/关闭清空
+        await providerEntry.click();
+        await dialog.waitFor({ state: 'visible' });
+        await page.evaluate(() => {
+            window.__copiedExportText = '';
+            Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: {
+                    writeText: async (text) => { window.__copiedExportText = String(text); }
+                }
+            });
+        });
+        const exportCountBeforePreview = state.exports.length;
+        await page.locator('[data-testid="config-transfer-export-preview-submit"]').click();
+        await page.locator('[x-ref="confirmOk"]').waitFor({ state: 'visible' });
+        ensure((await page.evaluate(() => window.Alpine.$data(document.body).confirmDialog.title)).includes('预览含凭据'),
+            '生成导出预览前也应先显示含凭据风险确认');
+        await page.locator('[x-ref="confirmOk"]').click();
+        const exportPreviewPanel = page.locator('[data-testid="config-transfer-export-preview-panel"]');
+        await exportPreviewPanel.waitFor({ state: 'visible' });
+        ensure(state.exports.length === exportCountBeforePreview + 1, '导出预览应复用 POST /api/config/export');
+        const previewContent = await page.locator('[data-testid="config-transfer-export-preview-content"]').inputValue();
+        ensure(previewContent === exportYaml(), '导出预览内容应与后端返回 YAML 完全一致');
+        ensure(previewContent.includes(FAKE_EXPORT_SECRET), '导出预览应包含可直接导入的真实凭据');
+
+        await page.locator('[data-testid="config-transfer-export-copy"]').click();
+        await page.waitForFunction(() => window.__copiedExportText.length > 0, null, { timeout: 5000 });
+        ensure(await page.evaluate(() => window.__copiedExportText) === exportYaml(), '复制内容应与导出 YAML 原文一致');
+        ensure((await readApp()).exportCopied === true, '复制成功后应更新已复制反馈状态');
+        ensure((await readApp()).show === true, '预览区复制后应保持弹窗打开');
+
+        const previewDownloadPromise = page.waitForEvent('download');
+        await page.locator('[data-testid="config-transfer-export-preview-download"]').click();
+        const previewDownload = await previewDownloadPromise;
+        const previewDownloadPath = await previewDownload.path();
+        ensure(fs.readFileSync(previewDownloadPath, 'utf8') === exportYaml(), '预览区下载应写出与预览一致的 YAML');
+        ensure(state.exports.length === exportCountBeforePreview + 1, '预览区下载应复用本次预览，不重复请求导出接口');
+        ensure((await readApp()).show === true, '预览区下载后应保持弹窗打开');
+
+        await page.locator('[data-testid="config-transfer-export-scope-selected"]').check();
+        await exportPreviewPanel.waitFor({ state: 'hidden' });
+        ensure((await readApp()).exportPreview === '', '切换导出范围后应立即清空明文预览');
+
+        await page.locator('[data-testid="config-transfer-export-preview-submit"]').click();
+        await page.locator('[x-ref="confirmOk"]').waitFor({ state: 'visible' });
+        await page.locator('[x-ref="confirmOk"]').click();
+        await exportPreviewPanel.waitFor({ state: 'visible' });
+        await importTab.click();
+        appState = await readApp();
+        ensure(appState.exportPreview === '', '切离导出页签时应立即清空导出明文预览');
+        await page.locator('[data-testid="config-transfer-close"]').click();
+        await dialog.waitFor({ state: 'hidden' });
+        ensure(!(await page.evaluate(() => document.body.innerText)).includes(FAKE_EXPORT_SECRET),
+            '关闭弹窗后 DOM 不得残留导出明文凭据');
+        step('导出预览、复制、复用预览下载与范围变更／切页／关闭清空均符合预期');
 
         // 导入：默认 merge / 全部 / keep / after
         await providerEntry.click();

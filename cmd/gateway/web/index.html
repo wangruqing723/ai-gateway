@@ -4772,25 +4772,27 @@
                 </button>
             </div>
             <div class="flex flex-wrap gap-2 border-b border-line px-5 py-3">
-                <button type="button" @click="configTransferTab = 'export'" data-testid="config-transfer-tab-export"
+                <button type="button" @click="setConfigTransferTab('export')" data-testid="config-transfer-tab-export"
                         class="btn px-3 py-2" :class="configTransferTab === 'export' ? 'btn-primary' : 'btn-secondary'">导出</button>
-                <button type="button" @click="configTransferTab = 'import'" data-testid="config-transfer-tab-import"
+                <button type="button" @click="setConfigTransferTab('import')" data-testid="config-transfer-tab-import"
                         class="btn px-3 py-2" :class="configTransferTab === 'import' ? 'btn-primary' : 'btn-secondary'">导入</button>
             </div>
 
             <!-- 导出 -->
             <div x-show="configTransferTab === 'export'" class="space-y-4 p-5">
                 <div class="rounded-lg border border-warn/30 bg-warn/10 p-3 text-xs leading-relaxed text-amber-100">
-                    导出文件包含真实 API Key、列表密钥、代理密码和自定义请求头／请求体。仅在可信本机处理，下载后请妥善保管。
+                    导出与预览内容包含真实 API Key、列表密钥、代理密码和自定义请求头／请求体。仅在可信本机处理，下载或复制后请妥善保管；切换页签或关闭弹窗会自动清空预览。
                 </div>
                 <div class="flex flex-wrap items-center gap-4 text-sm text-text">
                     <label class="flex cursor-pointer items-center gap-2">
                         <input type="radio" value="all" x-model="configTransferExportScope"
+                               @change="onConfigTransferExportSelectionChange()"
                                data-testid="config-transfer-export-scope-all" class="h-4 w-4 text-cyan focus:ring-cyan">
                         全部配置
                     </label>
                     <label class="flex cursor-pointer items-center gap-2">
                         <input type="radio" value="selected" x-model="configTransferExportScope"
+                               @change="onConfigTransferExportSelectionChange()"
                                data-testid="config-transfer-export-scope-selected" class="h-4 w-4 text-cyan focus:ring-cyan">
                         选择部分条目
                     </label>
@@ -4808,6 +4810,7 @@
                             <template x-for="name in configTransferExportProviderNames()" :key="name">
                                 <label class="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 hover:bg-panel2/70">
                                     <input type="checkbox" x-model="configTransferExportProviders" :value="name"
+                                           @change="onConfigTransferExportSelectionChange()"
                                            :data-provider-name="name" data-testid="config-transfer-export-provider"
                                            class="mt-0.5 h-4 w-4 rounded border-line bg-panel text-cyan focus:ring-cyan">
                                     <span class="min-w-0 flex-1">
@@ -4835,6 +4838,7 @@
                             <template x-for="(route, index) in (config.routes || [])" :key="index">
                                 <label class="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 hover:bg-panel2/70">
                                     <input type="checkbox" x-model="configTransferExportRoutes" :value="String(index)"
+                                           @change="onConfigTransferExportSelectionChange()"
                                            :data-route-index="index" data-testid="config-transfer-export-route"
                                            class="mt-0.5 h-4 w-4 rounded border-line bg-panel text-cyan focus:ring-cyan">
                                     <span class="min-w-0 flex-1">
@@ -4852,17 +4856,58 @@
                     <span x-text="configTransferExportScope === 'all' ? '将导出全部提供商与路由。' : '已选 ' + configTransferExportProviders.length + ' 个提供商、' + configTransferExportRoutes.length + ' 条路由；路由依赖的提供商会由后端自动包含。'"></span>
                     <span x-show="configTransferExportHasOAuth()" x-cloak class="tag bg-cyan2/10 text-cyan2">包含 OAuth 提供商，账户令牌需另行迁移</span>
                 </div>
+                <div x-show="configTransferExportPreview" x-cloak data-testid="config-transfer-export-preview-panel"
+                     class="space-y-2 rounded-lg border border-line bg-panel/40 p-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <div class="text-xs font-bold text-text">导出内容预览（YAML）</div>
+                            <div class="mt-0.5 truncate font-mono text-[11px] text-muted"
+                                 data-testid="config-transfer-export-preview-meta"
+                                 x-text="(configTransferExportPreviewFilename || 'ai-gateway-provider-routes.yaml') + ' · ' + configTransferExportPreviewLines() + ' 行 · ' + configTransferExportPreviewBytes() + ' 字节'"></div>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button type="button" @click="copyConfigTransferExportPreview()"
+                                    data-testid="config-transfer-export-copy"
+                                    class="btn btn-secondary px-2.5 py-1.5 text-xs">
+                                <span class="material-symbols-outlined text-[16px]"
+                                      x-text="configTransferExportCopied ? 'check_circle' : 'content_copy'"></span>
+                                <span x-text="configTransferExportCopied ? '已复制' : '复制 YAML'"></span>
+                            </button>
+                            <button type="button" @click="downloadConfigTransferExportPreview()"
+                                    data-testid="config-transfer-export-preview-download"
+                                    class="btn btn-secondary px-2.5 py-1.5 text-xs">下载文件</button>
+                            <button type="button" @click="clearConfigTransferExportPreview()"
+                                    data-testid="config-transfer-export-preview-clear"
+                                    class="btn btn-secondary px-2.5 py-1.5 text-xs">清空预览</button>
+                        </div>
+                    </div>
+                    <textarea readonly rows="12" spellcheck="false"
+                              :value="configTransferExportPreview"
+                              data-testid="config-transfer-export-preview-content"
+                              aria-label="导出 YAML 预览内容"
+                              class="field font-mono text-xs leading-relaxed"></textarea>
+                </div>
+                <p x-show="configTransferExportNotice" x-cloak data-testid="config-transfer-export-notice"
+                   class="text-xs leading-relaxed text-muted" x-text="configTransferExportNotice"></p>
                 <p x-show="configTransferExportError" x-cloak data-testid="config-transfer-export-error"
                    class="break-words text-sm text-danger" x-text="configTransferExportError"></p>
                 <div class="flex flex-wrap justify-end gap-2 border-t border-line pt-4">
                     <button type="button" @click="closeConfigTransferDialog()" :disabled="configTransferExporting"
                             class="btn btn-secondary disabled:opacity-50">取消</button>
+                    <button type="button" @click="previewConfigTransferExport()"
+                            :disabled="configTransferExportPreviewing || !canExportConfigTransfer()"
+                            data-testid="config-transfer-export-preview-submit"
+                            class="btn btn-secondary disabled:cursor-not-allowed disabled:opacity-50">
+                        <span x-show="configTransferExportPreviewing" x-cloak class="material-symbols-outlined gw-spin text-[18px]">progress_activity</span>
+                        <span x-show="!configTransferExportPreviewing" class="material-symbols-outlined text-[18px]">visibility</span>
+                        <span x-text="configTransferExportPreviewing ? '正在生成预览…' : (configTransferExportPreview ? '重新预览' : '预览内容')"></span>
+                    </button>
                     <button type="button" @click="exportConfigTransfer()"
                             :disabled="configTransferExporting || !canExportConfigTransfer()"
                             data-testid="config-transfer-export-submit"
                             class="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50">
                         <span x-show="configTransferExporting" x-cloak class="material-symbols-outlined gw-spin text-[18px]">progress_activity</span>
-                        <span x-text="configTransferExporting ? '正在生成文件…' : '导出配置'"></span>
+                        <span x-text="configTransferExporting ? '正在生成文件…' : '导出文件'"></span>
                     </button>
                 </div>
             </div>
@@ -5484,11 +5529,19 @@
                 configTransferTab: 'export',
                 // 导出：scope=all 时不使用选择项；selected 时路由下标统一存字符串，
                 // 避免 checkbox 的 :value 在不同浏览器里把数字变成字符串后比较失败。
+                // 预览明文同样只在当次弹窗内存中存在，切页、改选、配置变化或关闭时立即清空。
                 configTransferExporting: false,
+                configTransferExportPreviewing: false,
                 configTransferExportScope: 'all',
                 configTransferExportProviders: [],
                 configTransferExportRoutes: [],
+                configTransferExportPreview: '',
+                configTransferExportPreviewFilename: '',
+                configTransferExportCopied: false,
+                configTransferExportNotice: '',
                 configTransferExportError: '',
+                _configTransferExportPreviewController: null,
+                _configTransferExportCopyTimer: null,
                 _configTransferObjectURL: '',
                 // 导入：catalog / preview / token 必须给出完整初始形状，
                 // 弹窗首次渲染时 x-show 就会求值这些字段。
@@ -12219,11 +12272,23 @@
                     this.configTransferExportError = '';
                     this.configTransferImportError = '';
                     this.configTransferImportNotice = '';
+                    this.clearConfigTransferExportPreview();
                     this.resetConfigTransferExportSelection();
                     this.clearConfigTransferImportDraft();
                     this.showConfigTransferDialog = true;
                     // 配置基线与版本变更均使预览失效；watcher 只注册一次。
                     this.$nextTick(() => this.ensureConfigTransferWatchers());
+                },
+
+                setConfigTransferTab(tab) {
+                    const next = tab === 'import' ? 'import' : 'export';
+                    if (next === this.configTransferTab) return;
+                    // 离开导出页签时立即清空含凭据的预览文本，避免明文残留在隐藏页签中。
+                    if (this.configTransferTab === 'export') {
+                        this.clearConfigTransferExportPreview();
+                        this.configTransferExportError = '';
+                    }
+                    this.configTransferTab = next;
                 },
 
                 ensureConfigTransferWatchers() {
@@ -12235,9 +12300,12 @@
                 },
 
                 onConfigTransferExternalStateChange(notice) {
-                    if (this.showConfigTransferDialog
-                        && (this.configTransferImportToken || this.configTransferPreviewing || this.configTransferImportPreview)) {
+                    if (!this.showConfigTransferDialog) return;
+                    if (this.configTransferImportToken || this.configTransferPreviewing || this.configTransferImportPreview) {
                         this.invalidateConfigTransferPreview(notice);
+                    }
+                    if (this.configTransferExportPreview || this.configTransferExportPreviewing) {
+                        this.clearConfigTransferExportPreview(notice);
                     }
                 },
 
@@ -12248,6 +12316,7 @@
                     // 确认框叠在弹窗之上时，ESC 只取消确认，不顺手关掉整个迁移弹窗。
                     if (this.confirmDialog.open) return;
                     this.configTransferRevokeObjectURL();
+                    this.clearConfigTransferExportPreview();
                     this.clearConfigTransferImportDraft();
                     this.resetConfigTransferExportSelection();
                     this.configTransferExportError = '';
@@ -12400,10 +12469,54 @@
 
                 // ── 导出 ────────────────────────────────────────────────
 
+                configTransferAbortExportPreview() {
+                    const controller = this._configTransferExportPreviewController;
+                    this._configTransferExportPreviewController = null;
+                    if (controller) {
+                        try {
+                            controller.abort();
+                        } catch (_) {
+                            // 已结束的请求再次 abort 不会影响结果
+                        }
+                    }
+                    this.configTransferExportPreviewing = false;
+                },
+
+                clearConfigTransferExportPreview(notice = '') {
+                    this.configTransferAbortExportPreview();
+                    if (this._configTransferExportCopyTimer !== null) {
+                        window.clearTimeout(this._configTransferExportCopyTimer);
+                        this._configTransferExportCopyTimer = null;
+                    }
+                    this.configTransferExportPreview = '';
+                    this.configTransferExportPreviewFilename = '';
+                    this.configTransferExportCopied = false;
+                    this.configTransferExportNotice = notice;
+                },
+
+                onConfigTransferExportSelectionChange() {
+                    this.configTransferExportError = '';
+                    if (this.configTransferExportPreview || this.configTransferExportPreviewing) {
+                        this.clearConfigTransferExportPreview('导出范围已更改，请重新预览');
+                    } else {
+                        this.configTransferExportNotice = '';
+                    }
+                },
+
                 resetConfigTransferExportSelection() {
                     this.configTransferExportScope = 'all';
                     this.configTransferExportProviders = Object.keys(this.config?.providers || {}).sort();
                     this.configTransferExportRoutes = (this.config?.routes || []).map((_, index) => String(index));
+                },
+
+                configTransferExportPreviewBytes() {
+                    return new TextEncoder().encode(this.configTransferExportPreview || '').length;
+                },
+
+                configTransferExportPreviewLines() {
+                    const text = this.configTransferExportPreview || '';
+                    if (!text) return 0;
+                    return text.replace(/\r?\n$/, '').split('\n').length;
                 },
 
                 configTransferExportProviderNames() {
@@ -12470,22 +12583,26 @@
 
                 selectAllConfigTransferExportProviders() {
                     this.configTransferExportProviders = this.configTransferExportProviderNames();
+                    this.onConfigTransferExportSelectionChange();
                 },
 
                 clearConfigTransferExportProviders() {
                     this.configTransferExportProviders = [];
+                    this.onConfigTransferExportSelectionChange();
                 },
 
                 selectAllConfigTransferExportRoutes() {
                     this.configTransferExportRoutes = (this.config?.routes || []).map((_, index) => String(index));
+                    this.onConfigTransferExportSelectionChange();
                 },
 
                 clearConfigTransferExportRoutes() {
                     this.configTransferExportRoutes = [];
+                    this.onConfigTransferExportSelectionChange();
                 },
 
                 canExportConfigTransfer() {
-                    if (this.configTransferExporting) return false;
+                    if (this.configTransferExporting || this.configTransferExportPreviewing) return false;
                     if (this.configTransferExportScope === 'all') return true;
                     return this.configTransferExportProviders.length > 0 || this.configTransferExportRoutes.length > 0;
                 },
@@ -12507,8 +12624,127 @@
                     return headers;
                 },
 
+                parseConfigTransferFilename(res) {
+                    const disposition = res?.headers?.get('Content-Disposition') || '';
+                    const matched = disposition.match(/filename\*?=(?:UTF-8''|")?([^;"]+)/i)?.[1] || '';
+                    let filename = 'ai-gateway-provider-routes.yaml';
+                    if (matched) {
+                        try {
+                            filename = decodeURIComponent(matched.replace(/^"|"$/g, ''));
+                        } catch (_) {
+                            filename = matched.replace(/^"|"$/g, '');
+                        }
+                    }
+                    return filename;
+                },
+
+                triggerConfigTransferDownload(blob, filename) {
+                    this.configTransferRevokeObjectURL();
+                    const objectURL = URL.createObjectURL(blob);
+                    this._configTransferObjectURL = objectURL;
+                    const link = document.createElement('a');
+                    link.href = objectURL;
+                    link.download = filename || 'ai-gateway-provider-routes.yaml';
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                    window.setTimeout(() => URL.revokeObjectURL(objectURL), 0);
+                    this._configTransferObjectURL = '';
+                },
+
+                async previewConfigTransferExport() {
+                    if (this.configTransferExporting || this.configTransferExportPreviewing) return;
+                    if (!(await this.guardConfigTransferDraft())) return;
+                    this.configTransferExportError = '';
+                    this.configTransferExportNotice = '';
+                    if (!this.revision) {
+                        this.configTransferExportError = '配置版本未知，请刷新页面后重试';
+                        return;
+                    }
+                    if (!this.canExportConfigTransfer()) {
+                        this.configTransferExportError = '请至少选择一个提供商或路由';
+                        return;
+                    }
+                    // 每次生成明文预览前都单独确认，与下载文件保持同等安全口径。
+                    const ok = await this.askConfirm(
+                        '预览内容与导出文件一致，包含真实 API Key、列表密钥、独立余额查询令牌、代理密码和自定义请求头／请求体等敏感配置。仅在可信本机查看与复制，切换页签或关闭弹窗后会自动清空。',
+                        { title: '预览含凭据的导出配置', confirmText: '确认预览' }
+                    );
+                    if (!ok || !this.showConfigTransferDialog || this.configTransferTab !== 'export') return;
+                    if (!(await this.guardConfigTransferDraft())) return;
+                    this.clearConfigTransferExportPreview();
+                    const controller = new AbortController();
+                    this._configTransferExportPreviewController = controller;
+                    this.configTransferExportPreviewing = true;
+                    try {
+                        const res = await fetch('/api/config/export', {
+                            method: 'POST',
+                            headers: this.configTransferIfMatchHeaders(),
+                            body: JSON.stringify(this.configTransferExportPayload()),
+                            signal: controller.signal
+                        });
+                        if (this._configTransferExportPreviewController !== controller
+                            || !this.showConfigTransferDialog
+                            || this.configTransferTab !== 'export') return;
+                        if (!res.ok) throw new Error(await this.errorText(res, '生成导出预览失败'));
+                        const text = await res.text();
+                        if (this._configTransferExportPreviewController !== controller
+                            || !this.showConfigTransferDialog
+                            || this.configTransferTab !== 'export') return;
+                        this.configTransferExportPreview = text;
+                        this.configTransferExportPreviewFilename = this.parseConfigTransferFilename(res);
+                        this.configTransferExportNotice = '';
+                    } catch (err) {
+                        if (err?.name === 'AbortError' || this._configTransferExportPreviewController !== controller) return;
+                        this.configTransferExportError = err.message;
+                    } finally {
+                        if (this._configTransferExportPreviewController === controller) {
+                            this._configTransferExportPreviewController = null;
+                            this.configTransferExportPreviewing = false;
+                        }
+                    }
+                },
+
+                async copyConfigTransferExportPreview() {
+                    const value = this.configTransferExportPreview || '';
+                    if (!value) return;
+                    this.configTransferExportError = '';
+                    let ok = false;
+                    try {
+                        if (navigator.clipboard?.writeText) {
+                            await navigator.clipboard.writeText(value);
+                            ok = true;
+                        }
+                    } catch (_) {
+                        ok = false;
+                    }
+                    if (!ok) ok = this.copyTextFallback(value);
+                    if (!ok) {
+                        this.configTransferExportError = '复制失败，请手动选中预览内容复制';
+                        return;
+                    }
+                    this.configTransferExportCopied = true;
+                    this.configTransferExportNotice = '已复制导出 YAML 到剪贴板（含真实凭据，请妥善保管）';
+                    window.clearTimeout(this._configTransferExportCopyTimer);
+                    this._configTransferExportCopyTimer = window.setTimeout(() => {
+                        this.configTransferExportCopied = false;
+                        this._configTransferExportCopyTimer = null;
+                    }, 1800);
+                },
+
+                async downloadConfigTransferExportPreview() {
+                    const value = this.configTransferExportPreview || '';
+                    if (!value || this.configTransferExporting || this.configTransferExportPreviewing) return;
+                    if (!(await this.guardConfigTransferDraft())) return;
+                    const filename = this.configTransferExportPreviewFilename || 'ai-gateway-provider-routes.yaml';
+                    const blob = new Blob([value], { type: 'application/yaml; charset=utf-8' });
+                    this.triggerConfigTransferDownload(blob, filename);
+                    this.configTransferExportNotice = `已开始下载：${filename}`;
+                    this.showStatus('配置已导出', 'success');
+                },
+
                 async exportConfigTransfer() {
-                    if (this.configTransferExporting) return;
+                    if (this.configTransferExporting || this.configTransferExportPreviewing) return;
                     // 导出取的是后端已保存快照，页面草稿必须先处理，否则导出内容与眼前看到的不一致。
                     if (!(await this.guardConfigTransferDraft())) return;
                     this.configTransferExportError = '';
@@ -12535,26 +12771,8 @@
                         });
                         if (!res.ok) throw new Error(await this.errorText(res, '导出配置失败'));
                         const blob = await res.blob();
-                        const disposition = res.headers.get('Content-Disposition') || '';
-                        const matched = disposition.match(/filename\*?=(?:UTF-8''|")?([^;"]+)/i)?.[1] || '';
-                        let filename = 'ai-gateway-provider-routes.yaml';
-                        if (matched) {
-                            try {
-                                filename = decodeURIComponent(matched.replace(/^"|"$/g, ''));
-                            } catch (_) {
-                                filename = matched.replace(/^"|"$/g, '');
-                            }
-                        }
-                        const objectURL = URL.createObjectURL(blob);
-                        this._configTransferObjectURL = objectURL;
-                        const link = document.createElement('a');
-                        link.href = objectURL;
-                        link.download = filename;
-                        document.body.appendChild(link);
-                        link.click();
-                        link.remove();
-                        window.setTimeout(() => URL.revokeObjectURL(objectURL), 0);
-                        this._configTransferObjectURL = '';
+                        const filename = this.parseConfigTransferFilename(res);
+                        this.triggerConfigTransferDownload(blob, filename);
                         this.showStatus('配置已导出', 'success');
                         this.configTransferExporting = false;
                         this.closeConfigTransferDialog();

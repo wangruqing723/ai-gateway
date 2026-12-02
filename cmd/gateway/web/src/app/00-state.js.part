@@ -324,11 +324,19 @@
                 configTransferTab: 'export',
                 // 导出：scope=all 时不使用选择项；selected 时路由下标统一存字符串，
                 // 避免 checkbox 的 :value 在不同浏览器里把数字变成字符串后比较失败。
+                // 预览明文同样只在当次弹窗内存中存在，切页、改选、配置变化或关闭时立即清空。
                 configTransferExporting: false,
+                configTransferExportPreviewing: false,
                 configTransferExportScope: 'all',
                 configTransferExportProviders: [],
                 configTransferExportRoutes: [],
+                configTransferExportPreview: '',
+                configTransferExportPreviewFilename: '',
+                configTransferExportCopied: false,
+                configTransferExportNotice: '',
                 configTransferExportError: '',
+                _configTransferExportPreviewController: null,
+                _configTransferExportCopyTimer: null,
                 _configTransferObjectURL: '',
                 // 导入：catalog / preview / token 必须给出完整初始形状，
                 // 弹窗首次渲染时 x-show 就会求值这些字段。

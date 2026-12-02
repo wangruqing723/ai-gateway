@@ -4772,25 +4772,27 @@
                 </button>
             </div>
             <div class="flex flex-wrap gap-2 border-b border-line px-5 py-3">
-                <button type="button" @click="configTransferTab = 'export'" data-testid="config-transfer-tab-export"
+                <button type="button" @click="setConfigTransferTab('export')" data-testid="config-transfer-tab-export"
                         class="btn px-3 py-2" :class="configTransferTab === 'export' ? 'btn-primary' : 'btn-secondary'">导出</button>
-                <button type="button" @click="configTransferTab = 'import'" data-testid="config-transfer-tab-import"
+                <button type="button" @click="setConfigTransferTab('import')" data-testid="config-transfer-tab-import"
                         class="btn px-3 py-2" :class="configTransferTab === 'import' ? 'btn-primary' : 'btn-secondary'">导入</button>
             </div>
 
             <!-- 导出 -->
             <div x-show="configTransferTab === 'export'" class="space-y-4 p-5">
                 <div class="rounded-lg border border-warn/30 bg-warn/10 p-3 text-xs leading-relaxed text-amber-100">
-                    导出文件包含真实 API Key、列表密钥、代理密码和自定义请求头／请求体。仅在可信本机处理，下载后请妥善保管。
+                    导出与预览内容包含真实 API Key、列表密钥、代理密码和自定义请求头／请求体。仅在可信本机处理，下载或复制后请妥善保管；切换页签或关闭弹窗会自动清空预览。
                 </div>
                 <div class="flex flex-wrap items-center gap-4 text-sm text-text">
                     <label class="flex cursor-pointer items-center gap-2">
                         <input type="radio" value="all" x-model="configTransferExportScope"
+                               @change="onConfigTransferExportSelectionChange()"
                                data-testid="config-transfer-export-scope-all" class="h-4 w-4 text-cyan focus:ring-cyan">
                         全部配置
                     </label>
                     <label class="flex cursor-pointer items-center gap-2">
                         <input type="radio" value="selected" x-model="configTransferExportScope"
+                               @change="onConfigTransferExportSelectionChange()"
                                data-testid="config-transfer-export-scope-selected" class="h-4 w-4 text-cyan focus:ring-cyan">
                         选择部分条目
                     </label>
@@ -4808,6 +4810,7 @@
                             <template x-for="name in configTransferExportProviderNames()" :key="name">
                                 <label class="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 hover:bg-panel2/70">
                                     <input type="checkbox" x-model="configTransferExportProviders" :value="name"
+                                           @change="onConfigTransferExportSelectionChange()"
                                            :data-provider-name="name" data-testid="config-transfer-export-provider"
                                            class="mt-0.5 h-4 w-4 rounded border-line bg-panel text-cyan focus:ring-cyan">
                                     <span class="min-w-0 flex-1">
@@ -4835,6 +4838,7 @@
                             <template x-for="(route, index) in (config.routes || [])" :key="index">
                                 <label class="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 hover:bg-panel2/70">
                                     <input type="checkbox" x-model="configTransferExportRoutes" :value="String(index)"
+                                           @change="onConfigTransferExportSelectionChange()"
                                            :data-route-index="index" data-testid="config-transfer-export-route"
                                            class="mt-0.5 h-4 w-4 rounded border-line bg-panel text-cyan focus:ring-cyan">
                                     <span class="min-w-0 flex-1">
@@ -4852,17 +4856,58 @@
                     <span x-text="configTransferExportScope === 'all' ? '将导出全部提供商与路由。' : '已选 ' + configTransferExportProviders.length + ' 个提供商、' + configTransferExportRoutes.length + ' 条路由；路由依赖的提供商会由后端自动包含。'"></span>
                     <span x-show="configTransferExportHasOAuth()" x-cloak class="tag bg-cyan2/10 text-cyan2">包含 OAuth 提供商，账户令牌需另行迁移</span>
                 </div>
+                <div x-show="configTransferExportPreview" x-cloak data-testid="config-transfer-export-preview-panel"
+                     class="space-y-2 rounded-lg border border-line bg-panel/40 p-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <div class="text-xs font-bold text-text">导出内容预览（YAML）</div>
+                            <div class="mt-0.5 truncate font-mono text-[11px] text-muted"
+                                 data-testid="config-transfer-export-preview-meta"
+                                 x-text="(configTransferExportPreviewFilename || 'ai-gateway-provider-routes.yaml') + ' · ' + configTransferExportPreviewLines() + ' 行 · ' + configTransferExportPreviewBytes() + ' 字节'"></div>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button type="button" @click="copyConfigTransferExportPreview()"
+                                    data-testid="config-transfer-export-copy"
+                                    class="btn btn-secondary px-2.5 py-1.5 text-xs">
+                                <span class="material-symbols-outlined text-[16px]"
+                                      x-text="configTransferExportCopied ? 'check_circle' : 'content_copy'"></span>
+                                <span x-text="configTransferExportCopied ? '已复制' : '复制 YAML'"></span>
+                            </button>
+                            <button type="button" @click="downloadConfigTransferExportPreview()"
+                                    data-testid="config-transfer-export-preview-download"
+                                    class="btn btn-secondary px-2.5 py-1.5 text-xs">下载文件</button>
+                            <button type="button" @click="clearConfigTransferExportPreview()"
+                                    data-testid="config-transfer-export-preview-clear"
+                                    class="btn btn-secondary px-2.5 py-1.5 text-xs">清空预览</button>
+                        </div>
+                    </div>
+                    <textarea readonly rows="12" spellcheck="false"
+                              :value="configTransferExportPreview"
+                              data-testid="config-transfer-export-preview-content"
+                              aria-label="导出 YAML 预览内容"
+                              class="field font-mono text-xs leading-relaxed"></textarea>
+                </div>
+                <p x-show="configTransferExportNotice" x-cloak data-testid="config-transfer-export-notice"
+                   class="text-xs leading-relaxed text-muted" x-text="configTransferExportNotice"></p>
                 <p x-show="configTransferExportError" x-cloak data-testid="config-transfer-export-error"
                    class="break-words text-sm text-danger" x-text="configTransferExportError"></p>
                 <div class="flex flex-wrap justify-end gap-2 border-t border-line pt-4">
                     <button type="button" @click="closeConfigTransferDialog()" :disabled="configTransferExporting"
                             class="btn btn-secondary disabled:opacity-50">取消</button>
+                    <button type="button" @click="previewConfigTransferExport()"
+                            :disabled="configTransferExportPreviewing || !canExportConfigTransfer()"
+                            data-testid="config-transfer-export-preview-submit"
+                            class="btn btn-secondary disabled:cursor-not-allowed disabled:opacity-50">
+                        <span x-show="configTransferExportPreviewing" x-cloak class="material-symbols-outlined gw-spin text-[18px]">progress_activity</span>
+                        <span x-show="!configTransferExportPreviewing" class="material-symbols-outlined text-[18px]">visibility</span>
+                        <span x-text="configTransferExportPreviewing ? '正在生成预览…' : (configTransferExportPreview ? '重新预览' : '预览内容')"></span>
+                    </button>
                     <button type="button" @click="exportConfigTransfer()"
                             :disabled="configTransferExporting || !canExportConfigTransfer()"
                             data-testid="config-transfer-export-submit"
                             class="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50">
                         <span x-show="configTransferExporting" x-cloak class="material-symbols-outlined gw-spin text-[18px]">progress_activity</span>
-                        <span x-text="configTransferExporting ? '正在生成文件…' : '导出配置'"></span>
+                        <span x-text="configTransferExporting ? '正在生成文件…' : '导出文件'"></span>
                     </button>
                 </div>
             </div>
