@@ -883,6 +883,11 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			hasCompatibleFormat = true
 			continue
 		}
+		// 视觉翻译会替换 URL 图片；Gemini 的图片兼容性须对翻译后的消息裁决。
+		if needVision && format == "gemini" {
+			hasCompatibleFormat = true
+			continue
+		}
 		if _, checked := checkedFormats[format]; !checked {
 			checkedFormats[format] = struct{}{}
 			conversionErrors[format] = converter.ValidateTargetCompatibility(internal, format)
@@ -955,11 +960,14 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		if !vp.UsesKeyList() {
 			vp.APIKey = router.ResolveAPIKey(vp, r.Header)
 		}
-		// 视觉翻译固定构造 OpenAI Chat 请求，因此按 openai 取全局默认项，而不是按
-		// 视觉 Provider 的配置 format 猜测。Provider 局部 extraHeaders/body 维持
-		// 既有的不参与视觉请求的行为；UA 则仍是 Provider > 全局。
-		visionExtras := vision.RequestExtras{GlobalUserAgent: cfg.GlobalUserAgentForFormat("openai")}
-		if extras := cfg.GlobalUpstreamExtras.ForFormat("openai"); extras != nil {
+		// Gemini 使用原生视觉请求，其余格式沿用 OpenAI Chat；全局扩展按实际出网协议选择。
+		// Provider 局部 extraHeaders/body 仍不参与视觉请求；UA 保持 Provider > 全局。
+		visionFormat := "openai"
+		if vp.Format == "gemini" {
+			visionFormat = "gemini"
+		}
+		visionExtras := vision.RequestExtras{GlobalUserAgent: cfg.GlobalUserAgentForFormat(visionFormat)}
+		if extras := cfg.GlobalUpstreamExtras.ForFormat(visionFormat); extras != nil {
 			visionExtras.GlobalHeaders = extras.ActiveHeaders()
 			visionExtras.GlobalBody = extras.ActiveBody()
 		}
@@ -974,6 +982,12 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		if visionResult.FirstFailure != nil {
 			reqLog.VisionFailCategory = visionResult.FirstFailure.Category
 			reqLog.VisionFailMessage = visionResult.FirstFailure.Message
+		}
+		for _, candidate := range matched.Candidates {
+			if candidate.Provider.Format == "gemini" {
+				conversionErrors["gemini"] = converter.ValidateTargetCompatibility(internal, "gemini")
+				break
+			}
 		}
 	}
 
@@ -2037,6 +2051,8 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			upstreamMap = converter.ToAnthropicBody(in.internal, targetModel)
 		case "openai":
 			upstreamMap = converter.ToOpenAIChatBody(in.internal, targetModel)
+		case "gemini":
+			upstreamMap = converter.ToGeminiBody(in.internal, targetModel)
 		default:
 			upstreamMap = converter.ToOpenAIResponsesBody(in.internal, targetModel)
 		}
@@ -2044,6 +2060,8 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		upstreamMap, err = converter.ToAnthropicBodyChecked(in.internal, targetModel)
 	} else if p.Format == "openai" {
 		upstreamMap, err = converter.ToOpenAIChatBodyChecked(in.internal, targetModel)
+	} else if p.Format == "gemini" {
+		upstreamMap, err = converter.ToGeminiBodyChecked(in.internal, targetModel)
 	} else {
 		upstreamMap, err = converter.ToOpenAIResponsesBodyChecked(in.internal, targetModel)
 	}
@@ -2366,6 +2384,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		ChatGPTAccountID:           chatgptAccountID,
 		ClientFormat:               in.clientFormat,
 		OriginalModel:              in.originalModel,
+		TargetModel:                targetModel,
 		IsStreaming:                in.internal.Stream,
 		Log:                        attemptLog,
 		StartTime:                  in.start,
@@ -2487,7 +2506,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		if in.detail == nil {
 			return
 		}
-		secrets := []string{p.APIKey, oauthAccessToken, r.Header.Get("x-api-key"), clientToken}
+		secrets := []string{p.APIKey, oauthAccessToken, r.Header.Get("x-api-key"), r.Header.Get("x-goog-api-key"), clientToken}
 		in.detail.Error = proxy.SanitizeDiagnostic(in.detail.Error, secrets...)
 		in.reqLog.Error = proxy.SanitizeDiagnostic(in.reqLog.Error, secrets...)
 		if in.detail.ErrorSource == "client" {
@@ -2589,17 +2608,19 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		}
 	}
 	if forwardErr != nil {
-		in.reqLog.Error = proxy.SanitizeDiagnostic(forwardErr.Error(), p.APIKey, oauthAccessToken, clientToken)
+		logSecrets := []string{p.APIKey, oauthAccessToken, r.Header.Get("x-api-key"), r.Header.Get("x-goog-api-key"), clientToken}
+		sanitizedErr := proxy.SanitizeDiagnostic(forwardErr.Error(), logSecrets...)
+		in.reqLog.Error = sanitizedErr
 		if in.detail != nil {
-			in.detail.Error = proxy.SanitizeDiagnostic(forwardErr.Error(), p.APIKey, oauthAccessToken, clientToken)
+			in.detail.Error = sanitizedErr
 		}
 		// 区分客户端断开、超时、其他错误，避免把正常断开误报为异常
 		if errors.Is(forwardErr, context.Canceled) {
 			attemptLog("  客户端断开连接")
 		} else if errors.Is(forwardErr, context.DeadlineExceeded) {
-			attemptLog("  转发超时（%d秒）: %s", timeoutMs/1000, proxy.SanitizeDiagnostic(forwardErr.Error(), p.APIKey, oauthAccessToken, clientToken))
+			attemptLog("  转发超时（%d秒）: %s", timeoutMs/1000, sanitizedErr)
 		} else {
-			attemptLog("  转发结束（异常）: %s", proxy.SanitizeDiagnostic(forwardErr.Error(), p.APIKey, oauthAccessToken, clientToken))
+			attemptLog("  转发结束（异常）: %s", sanitizedErr)
 		}
 	}
 	status := upstreamStatus
@@ -2846,6 +2867,9 @@ func attemptFailureReason(status int, err error) string {
 			return fmt.Sprintf("%d/client", streamErr.Status)
 		}
 	}
+	if isGeminiPromptBlockedError(err) {
+		return "prompt_blocked"
+	}
 	if errors.Is(err, proxy.ErrConversion) {
 		return "conversion_error"
 	}
@@ -2951,14 +2975,25 @@ func continuousFailureRetryable(upstreamCode int, err error) bool {
 	return true
 }
 
+// isGeminiPromptBlockedError 识别 Gemini promptFeedback.blockReason 触发的安全拦截错误。
+// 当前 converter 返回普通错误文本，此处以固定前缀识别，确保安全策略拒绝不计入熔断。
+func isGeminiPromptBlockedError(err error) bool {
+	var blocked *converter.PromptBlockedError
+	return errors.As(err, &blocked)
+}
+
 // breakerOutcomeFor 把一次尝试结果归类成熔断判据。
 //
 // 计入失败：传输错误、超时、5xx、以及「拿到 2xx 响应头之后才失败」（流中途断开、
 // 流式活跃超时、响应体转换失败）。
-// 不计入：所有 4xx（候选转移由 failover 单独控制）、客户端主动断开。
+// 不计入：所有 4xx（候选转移由 failover 单独控制）、客户端主动断开、上游安全策略拒绝。
 //
 // err 在任何状态码下都要参与判定，不能只在 upstreamCode == 0 时看。
 func breakerOutcomeFor(upstreamCode int, err error) breaker.Outcome {
+	// 安全策略拒绝属于请求内容触发的正常拦截，与上游服务健康无关，绝不计入熔断。
+	if isGeminiPromptBlockedError(err) {
+		return breaker.OutcomeIgnored
+	}
 	// 流内失败：上游真实状态码是 200，但失败语义由等效状态码决定。判据与 header
 	// 阶段的同类失败一致——4xx（含限流）不计入熔断，5xx / 未知错误计失败。
 	var streamErr *proxy.UpstreamStreamError
@@ -4269,7 +4304,12 @@ func fetchUpstreamModels(parent context.Context, p *config.Provider, client *htt
 	return models, err
 }
 
+const maxGeminiModelPages = 5
+
 func fetchUpstreamModelsOnce(ctx context.Context, p *config.Provider, client *http.Client) ([]string, int, error) {
+	if p.Format == "gemini" {
+		return fetchGeminiUpstreamModelsOnce(ctx, p, client)
+	}
 	endpoint := modelsEndpoint(p.BaseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -4321,6 +4361,121 @@ func fetchUpstreamModelsOnce(ctx context.Context, p *config.Provider, client *ht
 		}
 	}
 	return models, resp.StatusCode, nil
+}
+
+// fetchGeminiUpstreamModelsOnce 拉取 Gemini /models 列表：按 nextPageToken 翻页（最多 5 页，
+// 共用上层 10s ctx 预算），只保留支持 generateContent 的模型并剥离 models/ 前缀去重。
+func fetchGeminiUpstreamModelsOnce(ctx context.Context, p *config.Provider, client *http.Client) ([]string, int, error) {
+	baseEndpoint := proxy.BuildGeminiBaseURL(p.BaseURL) + "/models"
+	models := make([]string, 0)
+	seen := make(map[string]struct{})
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	lastStatus := http.StatusOK
+
+	for page := 0; page < maxGeminiModelPages; page++ {
+		endpoint := baseEndpoint
+		if pageToken != "" {
+			parsed, err := url.Parse(baseEndpoint)
+			if err != nil {
+				return nil, 0, fmt.Errorf("构建请求失败: %w", err)
+			}
+			query := parsed.Query()
+			query.Set("pageToken", pageToken)
+			parsed.RawQuery = query.Encode()
+			endpoint = parsed.String()
+		}
+		pageModels, nextToken, status, err := fetchGeminiModelsPage(ctx, endpoint, p, client)
+		if err != nil {
+			return nil, status, err
+		}
+		lastStatus = status
+		for _, id := range pageModels {
+			if _, exists := seen[id]; exists {
+				continue
+			}
+			seen[id] = struct{}{}
+			models = append(models, id)
+		}
+		nextToken = strings.TrimSpace(nextToken)
+		if nextToken == "" {
+			break
+		}
+		if _, visited := seenTokens[nextToken]; visited {
+			break
+		}
+		seenTokens[nextToken] = struct{}{}
+		pageToken = nextToken
+	}
+	return models, lastStatus, nil
+}
+
+func fetchGeminiModelsPage(ctx context.Context, endpoint string, p *config.Provider, client *http.Client) ([]string, string, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("构建请求失败: %w", err)
+	}
+	req.Header.Set("accept", "application/json")
+	if p.UserAgent != "" {
+		req.Header.Set("User-Agent", p.UserAgent)
+	}
+	if p.APIKey != "" {
+		proxy.SetUpstreamAuthHeaders(req.Header, p.Format, p.APIKey)
+	}
+	proxy.ApplyExtraHeaders(req.Header, p.ExtraHeaders)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("上游不可达: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := fmt.Sprintf("上游返回 %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			msg = "上游鉴权失败（apiKey 无效或无权访问 /models）"
+		} else if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			msg = "上游不支持 /models 端点"
+		}
+		return nil, "", resp.StatusCode, errors.New(msg)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxConfigBodyBytes))
+	if err != nil {
+		return nil, "", resp.StatusCode, fmt.Errorf("读取上游响应失败: %w", err)
+	}
+
+	var payload struct {
+		Models []struct {
+			Name                       string   `json:"name"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+		} `json:"models"`
+		NextPageToken string `json:"nextPageToken"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, "", resp.StatusCode, fmt.Errorf("解析上游模型列表失败: %w", err)
+	}
+
+	models := make([]string, 0, len(payload.Models))
+	for _, m := range payload.Models {
+		if !supportsGeminiGenerateContent(m.SupportedGenerationMethods) {
+			continue
+		}
+		id := proxy.NormalizeGeminiModel(m.Name)
+		if id != "" {
+			models = append(models, id)
+		}
+	}
+	return models, payload.NextPageToken, resp.StatusCode, nil
+}
+
+func supportsGeminiGenerateContent(methods []string) bool {
+	for _, method := range methods {
+		if method == "generateContent" {
+			return true
+		}
+	}
+	return false
 }
 
 func isProviderKeySwitchStatus(status int) bool {

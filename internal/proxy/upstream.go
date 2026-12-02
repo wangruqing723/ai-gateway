@@ -2,10 +2,43 @@ package proxy
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	"ai-gateway/internal/config"
 )
+
+// BuildGeminiBaseURL 统一保留显式 API 版本，未指定时使用 v1beta。
+func BuildGeminiBaseURL(baseURL string) string {
+	base := baseURL
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = "https://" + base
+	}
+	base = strings.TrimRight(base, "/")
+	for _, version := range []string{"/v1", "/v1beta", "/v1alpha"} {
+		if strings.HasSuffix(base, version) {
+			return base
+		}
+	}
+	return base + "/v1beta"
+}
+
+// NormalizeGeminiModel 去掉模型资源前缀，供各出网路径统一使用。
+func NormalizeGeminiModel(model string) string {
+	return strings.TrimPrefix(strings.TrimSpace(model), "models/")
+}
+
+func buildUpstreamURLForTarget(p *config.Provider, targetModel string, isStreaming bool) (base, path string) {
+	if p.Format == "gemini" {
+		base = BuildGeminiBaseURL(p.BaseURL)
+		path = "/models/" + url.PathEscape(NormalizeGeminiModel(targetModel))
+		if isStreaming {
+			return base, path + ":streamGenerateContent?alt=sse"
+		}
+		return base, path + ":generateContent"
+	}
+	return buildUpstreamURL(p)
+}
 
 // buildUpstreamURL 去掉末尾 /v1，再按 provider format 选择对应的上游 API 端点。
 func buildUpstreamURL(p *config.Provider) (base, path string) {
@@ -73,6 +106,12 @@ func setUpstreamHeadersWithGlobal(req *http.Request, p *config.Provider, clientU
 // 三处都没有出现「鉴权头冲突」这类新错误，官方端点对多余的 Authorization 直接忽略。
 // 此前代码里「两个头都带可能被部分上游判为冲突」的注释是保守推断，已被上述实测证伪。
 func SetUpstreamAuthHeaders(h http.Header, format, apiKey string) {
+	if format == "gemini" {
+		if apiKey != "" {
+			h.Set("x-goog-api-key", apiKey)
+		}
+		return
+	}
 	if format == "anthropic" {
 		h.Set("x-api-key", apiKey)
 		// anthropic-version 官方必填，缺了会 400；中转带上无害。
@@ -117,6 +156,26 @@ func ApplyExtraBody(body map[string]any, extra map[string]any) {
 		name := strings.TrimSpace(key)
 		if name == "" || config.ExtraBodyBlocked(name) {
 			continue
+		}
+		if strings.EqualFold(name, "generationConfig") {
+			if values, ok := value.(map[string]any); ok {
+				// 复制后合并，避免修改请求体或配置快照中共享的嵌套 map。
+				merged := make(map[string]any)
+				if existing, ok := body["generationConfig"].(map[string]any); ok {
+					for subName, subValue := range existing {
+						merged[subName] = subValue
+					}
+				}
+				for subKey, subValue := range values {
+					subName := strings.TrimSpace(subKey)
+					if subName == "" || config.ExtraBodyGenerationConfigBlocked(subName) {
+						continue
+					}
+					merged[subName] = subValue
+				}
+				body["generationConfig"] = merged
+				continue
+			}
 		}
 		body[name] = value
 	}

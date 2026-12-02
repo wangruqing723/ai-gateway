@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -235,5 +237,215 @@ cache:
 `, 1)
 	if _, err := DecodeAndValidate([]byte(raw)); err == nil || !strings.Contains(err.Error(), "disabledHeaders") {
 		t.Fatalf("unknown disabled header error = %v, want disabledHeaders validation error", err)
+	}
+}
+
+func TestGeminiGlobalDefaultsRoundTrip(t *testing.T) {
+	raw := `globalUserAgent:
+  gemini: "gateway-gemini/1.0"
+globalUserAgentEnabled:
+  gemini: false
+globalUpstreamExtras:
+  gemini:
+    headers:
+      X-Gemini: default
+    disabledHeaders: [X-Gemini]
+    body:
+      generationConfig:
+        temperature: 0.5
+    disabledBody: [generationConfig]
+` + validConfigYAML()
+	cfg, err := DecodeAndValidate([]byte(raw))
+	if err != nil {
+		t.Fatalf("配置解析失败：%v", err)
+	}
+	if got := cfg.GlobalUserAgent.ForFormat("gemini"); got != "gateway-gemini/1.0" {
+		t.Fatalf("Gemini 全局 UA 不匹配：%q", got)
+	}
+	if cfg.GlobalUserAgentForFormat("gemini") != "" || cfg.GlobalUserAgentEnabled.IsEnabled("gemini") {
+		t.Fatal("Gemini 全局 UA 未禁用")
+	}
+	extra := cfg.GlobalUpstreamExtras.ForFormat("gemini")
+	if extra == nil || extra.Headers["X-Gemini"] != "default" || len(extra.Body) != 1 || len(extra.ActiveHeaders()) != 0 || len(extra.ActiveBody()) != 0 {
+		t.Fatalf("Gemini 全局扩展不匹配：%#v", extra)
+	}
+	encodedYAML, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("YAML 序列化失败：%v", err)
+	}
+	reloadedYAML, err := DecodeAndValidate(encodedYAML)
+	if err != nil {
+		t.Fatalf("YAML 重新加载失败：%v", err)
+	}
+	if !reflect.DeepEqual(reloadedYAML.GlobalUserAgent, cfg.GlobalUserAgent) || !reflect.DeepEqual(reloadedYAML.GlobalUserAgentEnabled, cfg.GlobalUserAgentEnabled) || !reflect.DeepEqual(reloadedYAML.GlobalUpstreamExtras, cfg.GlobalUpstreamExtras) {
+		t.Fatal("Gemini 全局配置 YAML 往返后发生变化")
+	}
+
+	encodedJSON, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("JSON 序列化失败：%v", err)
+	}
+	var reloadedJSON Config
+	if err := json.Unmarshal(encodedJSON, &reloadedJSON); err != nil {
+		t.Fatalf("JSON 反序列化失败：%v", err)
+	}
+	if !reflect.DeepEqual(reloadedJSON.GlobalUserAgent, cfg.GlobalUserAgent) || !reflect.DeepEqual(reloadedJSON.GlobalUserAgentEnabled, cfg.GlobalUserAgentEnabled) || !reflect.DeepEqual(reloadedJSON.GlobalUpstreamExtras, cfg.GlobalUpstreamExtras) {
+		t.Fatal("Gemini 全局配置 JSON 往返后发生变化")
+	}
+}
+
+func TestGeminiGlobalDefaultsNormalize(t *testing.T) {
+	for _, block := range []string{
+		"globalUserAgent: {gemini: ''}\n",
+		"globalUserAgentEnabled: {gemini: true}\n",
+		"globalUpstreamExtras: {gemini: {headers: {}, body: {}, disabledHeaders: [], disabledBody: []}}\n",
+	} {
+		cfg, err := DecodeAndValidate([]byte(block + validConfigYAML()))
+		if err != nil {
+			t.Fatalf("空配置解析失败：%v", err)
+		}
+		if cfg.GlobalUserAgent != nil || cfg.GlobalUserAgentEnabled != nil || cfg.GlobalUpstreamExtras != nil {
+			t.Fatalf("空 Gemini 全局项未归一化：%s", block)
+		}
+		if !cfg.GlobalUserAgentEnabled.IsEnabled("gemini") {
+			t.Fatal("未配置 Gemini UA 开关时应默认启用")
+		}
+	}
+	cfg, err := DecodeAndValidate([]byte("globalUserAgent: legacy-agent\n" + validConfigYAML()))
+	if err != nil {
+		t.Fatalf("旧 UA 配置解析失败：%v", err)
+	}
+	for _, format := range []string{"anthropic", "openai", "openai-responses", "gemini"} {
+		if cfg.GlobalUserAgentForFormat(format) != "legacy-agent" {
+			t.Errorf("旧 UA 未迁移到 %s", format)
+		}
+	}
+}
+
+func TestGeminiGlobalDefaultsValidation(t *testing.T) {
+	for _, tt := range []struct{ name, block, want string }{
+		{"UA 超长", "globalUserAgent: {gemini: '" + strings.Repeat("名", maxProviderUserAgentRunes+1) + "'}\n", "globalUserAgent.gemini 长度"},
+		{"UA 控制字符", "globalUserAgent: {gemini: \"bad\\nagent\"}\n", "globalUserAgent.gemini 不能包含"},
+		{"UA 值类型", "globalUserAgent: {gemini: []}\n", "globalUserAgent.gemini 应为字符串"},
+		{"UA 容器类型", "globalUserAgent: []\n", "gemini"},
+		{"UA 未知格式", "globalUserAgent: {geminii: agent}\n", "未知上游格式"},
+		{"开关类型", "globalUserAgentEnabled: {gemini: []}\n", "配置解析失败"},
+		{"扩展未知字段", "globalUpstreamExtras: {gemini: {unknown: true}}\n", "unknown"},
+		{"受保护鉴权头", "globalUpstreamExtras: {gemini: {headers: {X-Goog-Api-Key: secret}}}\n", "globalUpstreamExtras.gemini.headers"},
+		{"受保护正文", "globalUpstreamExtras: {gemini: {body: {contents: []}}}\n", "globalUpstreamExtras.gemini.body"},
+		{"受保护输出预算", "globalUpstreamExtras: {gemini: {body: {generationConfig: {maxOutputTokens: 1}}}}\n", "generationConfig.maxOutputTokens"},
+		{"不存在的禁用头", "globalUpstreamExtras: {gemini: {disabledHeaders: [X-Missing]}}\n", "disabledHeaders"},
+		{"不存在的禁用正文", "globalUpstreamExtras: {gemini: {disabledBody: [missing]}}\n", "disabledBody"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := DecodeAndValidate([]byte(tt.block + validConfigYAML()))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("校验错误 = %v，应包含 %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestGeminiProviderFormatValidation(t *testing.T) {
+	for _, format := range []string{"anthropic", "openai", "openai-responses", "gemini"} {
+		t.Run(format, func(t *testing.T) {
+			p := &Provider{BaseURL: "https://example.invalid", Format: format}
+			if err := ValidateProbeProvider("test", p); err != nil {
+				t.Fatalf("合法格式被拒绝：%v", err)
+			}
+			p.AuthType = "chatgptOAuth"
+			p.BaseURL = "https://chatgpt.com/backend-api/codex"
+			p.AccountID = "test-account"
+			err := ValidateProbeProvider("test", p)
+			if format == "openai-responses" {
+				if err != nil {
+					t.Fatalf("Responses OAuth 被拒绝：%v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "必须为 openai-responses") {
+				t.Fatalf("非 Responses OAuth 校验错误：%v", err)
+			}
+		})
+	}
+	if err := ValidateProbeProvider("test", &Provider{BaseURL: "https://example.invalid", Format: "unknown"}); err == nil || !strings.Contains(err.Error(), "gemini") {
+		t.Fatalf("未知格式错误应列出 Gemini：%v", err)
+	}
+	cfg, err := DecodeAndValidate([]byte(strings.ReplaceAll(validConfigYAML(), "format: openai", "format: gemini")))
+	if err != nil {
+		t.Fatalf("Gemini 配置加载失败：%v", err)
+	}
+	found := false
+	for _, provider := range cfg.Providers {
+		if provider.Format == "gemini" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("配置未保留 Gemini 格式")
+	}
+}
+
+func TestGeminiExtraBodyProtectedFields(t *testing.T) {
+	for _, key := range []string{"maxOutputTokens", "MAXOUTPUTTOKENS", " maxOutputTokens ", "\tMaxOutputTokens\n"} {
+		if !ExtraBodyGenerationConfigBlocked(key) {
+			t.Errorf("未阻止受保护子字段 %q", key)
+		}
+		for _, parent := range []string{"generationConfig", "GENERATIONCONFIG", " generationConfig "} {
+			err := validateExtraBody("test.extraBody", map[string]any{parent: map[string]any{key: 1}})
+			if err == nil || !strings.Contains(err.Error(), "test.extraBody") || !strings.Contains(err.Error(), "generationConfig.maxOutputTokens") {
+				t.Errorf("未阻止嵌套字段 %q.%q：%v", parent, key, err)
+			}
+		}
+	}
+	for _, key := range []string{"temperature", "maxOutputTokensExtra", ""} {
+		if ExtraBodyGenerationConfigBlocked(key) {
+			t.Errorf("错误阻止非保护子字段 %q", key)
+		}
+	}
+	for _, value := range []any{map[string]any{"temperature": 0.5}, map[string]any{}, nil, "custom", []any{1}} {
+		if err := validateExtraBody("test.extraBody", map[string]any{"generationConfig": value}); err != nil {
+			t.Errorf("非受保护值被拒绝：%#v，%v", value, err)
+		}
+	}
+	for _, key := range []string{"contents", "CONTENTS", " contents "} {
+		if !ExtraBodyBlocked(key) {
+			t.Errorf("未阻止正文 %q", key)
+		}
+		if err := validateExtraBody("test.extraBody", map[string]any{key: []any{}}); err == nil {
+			t.Errorf("未校验正文 %q", key)
+		}
+	}
+	for _, key := range []string{"x-goog-api-key", "X-Goog-Api-Key", " x-goog-api-key "} {
+		if !ExtraHeaderBlocked(key) {
+			t.Errorf("未阻止鉴权头 %q", key)
+		}
+		if err := validateExtraHeaders("test", map[string]string{key: "secret"}); err == nil {
+			t.Errorf("未校验鉴权头 %q", key)
+		}
+	}
+	for _, scope := range []string{"provider", "route", "target"} {
+		t.Run(scope, func(t *testing.T) {
+			cfg, err := DecodeAndValidate([]byte(validConfigYAML()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocked := map[string]any{"generationConfig": map[string]any{"maxOutputTokens": 1}}
+			switch scope {
+			case "provider":
+				for _, p := range cfg.Providers {
+					p.ExtraBody = blocked
+					break
+				}
+			case "route":
+				cfg.Routes[0].ExtraBody = blocked
+			case "target":
+				route := &cfg.Routes[0]
+				route.Targets = route.TargetList()
+				route.Provider, route.Model = "", ""
+				route.Targets[0].ExtraBody = blocked
+			}
+			if err := validate(cfg); err == nil || !strings.Contains(err.Error(), "generationConfig.maxOutputTokens") {
+				t.Fatalf("未阻止 %s 扩展：%v", scope, err)
+			}
+		})
 	}
 }

@@ -223,7 +223,7 @@ func (c *Checker) checkAll(ctx context.Context, cfg *config.Config, resolve Clie
 			}
 			client, err := resolve(provider.Proxy)
 			if err != nil {
-				results <- result{name: provider.Name, status: errorStatus(provider.Name, modelsEndpoint(provider.BaseURL), err.Error(), 0), fingerprint: fingerprint}
+				results <- result{name: provider.Name, status: errorStatus(provider.Name, modelsEndpointForProvider(&provider), err.Error(), 0), fingerprint: fingerprint}
 				return
 			}
 			results <- result{name: provider.Name, status: c.checkOne(ctx, &provider, client), fingerprint: fingerprint}
@@ -307,7 +307,7 @@ func (c *Checker) CheckProvider(ctx context.Context, cfg *config.Config, resolve
 
 	client, err := resolve(pCopy.Proxy)
 	if err != nil {
-		status := errorStatus(pCopy.Name, modelsEndpoint(pCopy.BaseURL), err.Error(), 0)
+		status := errorStatus(pCopy.Name, modelsEndpointForProvider(&pCopy), err.Error(), 0)
 		c.storeStatus(name, status, fingerprint, generation)
 		return status, true
 	}
@@ -334,7 +334,7 @@ func (c *Checker) ProbeAdHoc(ctx context.Context, p *config.Provider, resolve Cl
 	}
 	client, err := resolve(pCopy.Proxy)
 	if err != nil {
-		return errorStatus(pCopy.Name, modelsEndpoint(pCopy.BaseURL), err.Error(), 0), true
+		return errorStatus(pCopy.Name, modelsEndpointForProvider(&pCopy), err.Error(), 0), true
 	}
 	return checkOne(ctx, &pCopy, client), true
 }
@@ -492,7 +492,7 @@ func checkOneWithPool(parent context.Context, p *config.Provider, client *http.C
 				if lastStatus != nil {
 					return *lastStatus
 				}
-				return noSelectableKeyStatus(p.Name, modelsEndpoint(p.BaseURL))
+				return noSelectableKeyStatus(p.Name, modelsEndpointForProvider(p))
 			}
 			key = ticket.Key
 		} else {
@@ -512,7 +512,7 @@ func checkOneWithPool(parent context.Context, p *config.Provider, client *http.C
 				if lastStatus != nil {
 					return *lastStatus
 				}
-				return noSelectableKeyStatus(p.Name, modelsEndpoint(p.BaseURL))
+				return noSelectableKeyStatus(p.Name, modelsEndpointForProvider(p))
 			}
 		}
 
@@ -555,7 +555,7 @@ func isKeyRelatedStatus(status int) bool {
 }
 
 func checkOneRequest(ctx context.Context, p *config.Provider, client *http.Client) Status {
-	endpoint := modelsEndpoint(p.BaseURL)
+	endpoint := modelsEndpointForProvider(p)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -622,6 +622,17 @@ func errorStatus(name, endpoint, message string, latencyMs int64) Status {
 		Message:   message,
 		CheckedAt: time.Now().Format(time.RFC3339),
 	}
+}
+
+// modelsEndpointForProvider 按上游协议选择轻量模型列表探测端点。
+func modelsEndpointForProvider(p *config.Provider) string {
+	if p == nil {
+		return modelsEndpoint("")
+	}
+	if p.Format == "gemini" {
+		return proxy.BuildGeminiBaseURL(p.BaseURL) + "/models?pageSize=1"
+	}
+	return modelsEndpoint(p.BaseURL)
 }
 
 func modelsEndpoint(baseURL string) string {

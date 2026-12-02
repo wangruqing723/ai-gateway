@@ -82,7 +82,7 @@
                 globalUserAgentPayload() {
                     const source = this.config.globalUserAgent || {};
                     const out = {};
-                    ['anthropic', 'openai', 'openai-responses'].forEach((format) => {
+                    ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         if (source[format]) out[format] = source[format];
                     });
                     return Object.keys(out).length ? out : undefined;
@@ -92,7 +92,7 @@
                 globalUserAgentEnabledPayload() {
                     const source = this.config.globalUserAgentEnabled || {};
                     const out = {};
-                    ['anthropic', 'openai', 'openai-responses'].forEach((format) => {
+                    ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         if (source[format] === false) out[format] = false;
                     });
                     return Object.keys(out).length ? out : undefined;
@@ -117,7 +117,7 @@
                 globalUpstreamExtrasPayload() {
                     const source = this.config.globalUpstreamExtras || {};
                     const out = {};
-                    ['anthropic', 'openai', 'openai-responses'].forEach((format) => {
+                    ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         const entry = source[format] || {};
                         const headers = this.rowsToHeaders(entry.headers);
                         const body = this.rowsToBody(entry.body);

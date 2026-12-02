@@ -24,6 +24,12 @@
 
 **可选择密钥**：既未停用、也未处于冷却中的 Provider 密钥。可选择只表示网关会使用它，不代表它已验证有效。_避免_：可用密钥、健康密钥。
 
+**Gemini 上游协议**：面向 Google Gemini Developer API（及同形态第三方中转）的上游接入格式，在配置中统一标识为 `gemini`。仅用于上游 Provider 转发、模型列表查询、健康检测与图片识别，不对外暴露 Gemini 客户端入口。_避免_：Vertex 协议、google-gemini、Gemini 客户端格式。
+
+**思维签名**：Gemini 思考模型在输出 `functionCall` 时附带的加密不透明字段 `thoughtSignature`，用于在多轮工具调用中向 Gemini 证明该调用延续自模型的有效推理状态。_避免_：Anthropic 签名、推理摘要。
+
+**思维签名兜底哨兵值**：在无法取得原始 **思维签名** 时（如进程重启、故障转移或跨模型历史延续），回填到 Gemini `functionCall` 的官方绕过字符串 `context_engineering_is_the_way_to_go`，用于避免 Gemini 3 严格校验返回 400。_避免_：伪造签名、空签名。
+
 ## 请求质量与图片识别
 
 **图片识别失败**：网关尝试把请求中的图片转换为文字描述时，该张图片未能得到有效识别结果；它不等同于网关请求失败。

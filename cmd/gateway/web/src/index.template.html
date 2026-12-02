@@ -671,7 +671,8 @@
                                     globalUpstreamFormats: [
                                         { key: 'anthropic', label: 'Anthropic Messages', hint: 'anthropic' },
                                         { key: 'openai', label: 'OpenAI Chat Completions', hint: 'openai' },
-                                        { key: 'openai-responses', label: 'OpenAI Responses', hint: 'openai-responses' }
+                                        { key: 'openai-responses', label: 'OpenAI Responses', hint: 'openai-responses' },
+                                        { key: 'gemini', label: 'Gemini', hint: 'gemini' }
                                     ]
                                 }" class="mt-4 space-y-3 border-t border-line/70 pt-4">
                                     <div>
@@ -679,7 +680,7 @@
                                             <span class="text-xs font-bold text-muted">上游请求格式</span>
                                             <span class="text-[11px] text-muted">每种格式单独保存一组默认项</span>
                                         </div>
-                                        <div class="grid grid-cols-1 gap-2 sm:grid-cols-3" role="group" aria-label="上游请求格式">
+                                        <div class="grid grid-cols-1 gap-2 sm:grid-cols-2" role="group" aria-label="上游请求格式">
                                             <template x-for="format in globalUpstreamFormats" :key="format.key">
                                                 <button type="button" @click="activeGlobalUpstreamFormat = format.key"
                                                         :aria-pressed="String(activeGlobalUpstreamFormat === format.key)"
@@ -695,7 +696,7 @@
                                         </div>
                                     </div>
 
-                                    <p class="rounded-lg border border-line bg-panel/70 px-3 py-2 text-xs leading-5 text-muted">这些默认项只用于对应格式的模型推理请求。鉴权、内容类型、模型、消息、流式和输出上限字段由网关控制。</p>
+                                    <p class="rounded-lg border border-line bg-panel/70 px-3 py-2 text-xs leading-5 text-muted">这些默认项只用于对应格式的模型推理请求。鉴权、内容类型、模型、消息、流式和输出上限字段由网关控制；请求头不能覆盖 x-api-key / x-goog-api-key / authorization / content-type / User-Agent，请求体不能覆盖 contents 或 generationConfig.maxOutputTokens 等受保护字段。</p>
 
                                     <template x-for="format in globalUpstreamFormats" :key="format.key + '-settings'">
                                         <section x-show="activeGlobalUpstreamFormat === format.key" x-cloak :aria-label="format.label + ' 默认项'" class="rounded-lg border border-line bg-ink/70 p-3 sm:p-4">
@@ -750,7 +751,7 @@
                                                         <template x-for="(row, bi) in (config.globalUpstreamExtras[format.key].body || [])" :key="format.key + '-body-' + bi">
                                                             <div class="flex flex-col gap-2 rounded-lg" :class="row.enabled === false ? 'opacity-50' : ''">
                                                                 <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
-                                                                    <input autocomplete="off" type="text" x-model="row.key" :disabled="row.enabled === false" :aria-label="format.label + ' 请求体字段名 ' + (bi + 1)" placeholder="字段名" class="field min-w-0 flex-1 font-mono text-xs" :class="extraBodyBlocked(row.key) ? 'border-danger' : ''">
+                                                                    <input autocomplete="off" type="text" x-model="row.key" :disabled="row.enabled === false" :aria-label="format.label + ' 请求体字段名 ' + (bi + 1)" placeholder="字段名" class="field min-w-0 flex-1 font-mono text-xs" :class="extraBodyBlocked(row.key, row.value) ? 'border-danger' : ''">
                                                                     <input autocomplete="off" type="text" x-model="row.value" :disabled="row.enabled === false" :aria-label="format.label + ' 请求体字段值 ' + (bi + 1)" placeholder='JSON 值，例如 true、20、{"key":"value"}' class="field min-w-0 flex-1 font-mono text-xs">
                                                                     <div class="flex h-11 shrink-0 items-center justify-end gap-1 self-end sm:self-auto">
                                                                         <label class="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs text-muted hover:bg-white/[.04] hover:text-text">
@@ -1170,13 +1171,14 @@
                                                              ChatGPT OAuth 的格式由账户类型固定，不可改。 -->
                                                         <select autocomplete="off" :value="provider.format" @change="commitProviderFormat(name, $event)"
                                                                 :disabled="loading || provider.authType === 'chatgptOAuth'"
-                                                                :class="provider.format === 'anthropic' ? 'bg-violet/10 text-violet' : 'bg-good/10 text-good'"
+                                                                :class="provider.format === 'anthropic' ? 'bg-violet/10 text-violet' : provider.format === 'gemini' ? 'bg-cyan2/10 text-cyan2' : 'bg-good/10 text-good'"
                                                                 :title="provider.authType === 'chatgptOAuth' ? 'ChatGPT OAuth 固定为 openai-responses' : '修改格式（选完立即保存）'"
                                                                 :aria-label="'修改「' + name + '」的格式'"
                                                                 class="tag-select">
                                                             <option value="anthropic">anthropic</option>
                                                             <option value="openai">openai</option>
                                                             <option value="openai-responses">openai-responses</option>
+                                                            <option value="gemini">gemini</option>
                                                         </select>
                                                     </td>
                                                     <!-- URL 列预算由 colgroup 统一控制，长地址仍可悬停查看和复制。 -->
@@ -2377,7 +2379,7 @@
                                                         </button>
                                                     </span>
                                                 </td>
-                                                <!-- 格式缩写成 ANT / OAI / OAI-R：全称在这列纯占宽度，
+                                                <!-- 格式缩写成 ANT / OAI / OAI-R / GEM：全称在这列纯占宽度，
                                                      全称由即时 tooltip 展示。 -->
                                                 <td class="whitespace-nowrap px-2 py-2 text-center">
                                                     <span class="font-mono text-[11px] font-semibold text-muted"
@@ -2385,7 +2387,7 @@
                                                           @mouseleave="hideTip()"
                                                           @focus="showTip(row.format, $event)"
                                                           @blur="hideTip()" tabindex="0" aria-describedby="immediate-tooltip"
-                                                          x-text="row.format === 'anthropic' ? 'ANT' : row.format === 'openai-responses' ? 'OAI-R' : 'OAI'"></span>
+                                                          x-text="row.format === 'anthropic' ? 'ANT' : row.format === 'gemini' ? 'GEM' : row.format === 'openai-responses' ? 'OAI-R' : 'OAI'"></span>
                                                 </td>
                                                 <!-- 运行中 / 排队合成一列：两个数各占一列时表头「运行中」「排队」
                                                      比数值本身宽得多，而它们总是一起看的。排队 > 0 才高亮。 -->
@@ -3171,13 +3173,14 @@
                                 <option value="anthropic">Anthropic</option>
                                 <option value="openai">OpenAI Chat Completions</option>
                                 <option value="openai-responses">OpenAI Responses</option>
+                                <option value="gemini">Gemini</option>
                             </select>
                         </label>
                         <label class="block">
                             <span class="mb-1.5 block text-xs font-bold text-muted">认证方式</span>
                             <select autocomplete="off" x-model="providerForm.authType" @change="providerAuthTypeChanged()" class="field">
                                 <option value="">API Key / 客户端请求头</option>
-                                <option value="chatgptOAuth">ChatGPT OAuth（Codex）</option>
+                                <option value="chatgptOAuth" :disabled="providerForm.format === 'gemini'">ChatGPT OAuth（Codex）</option>
                             </select>
                             <span class="mt-1 block text-xs text-muted">ChatGPT OAuth 令牌由网关安全保存，Provider 只关联账户 ID。</span>
                         </label>
@@ -3316,7 +3319,7 @@
                         </div>
                         <label class="block sm:col-span-2">
                             <span class="mb-1.5 block text-xs font-bold text-muted">Base URL</span>
-                            <input autocomplete="off" type="text" x-model="providerForm.baseUrl" :disabled="providerForm.authType === 'chatgptOAuth'" placeholder="https://api.example.com" class="field disabled:cursor-not-allowed disabled:opacity-60">
+                            <input autocomplete="off" type="text" x-model="providerForm.baseUrl" :disabled="providerForm.authType === 'chatgptOAuth'" :placeholder="providerForm.format === 'gemini' ? 'https://generativelanguage.googleapis.com' : 'https://api.example.com'" class="field disabled:cursor-not-allowed disabled:opacity-60">
                         </label>
                     </div>
                 </section>
@@ -3462,7 +3465,7 @@
                                     </div>
                                 </template>
                                 <span class="mt-1 block text-xs text-muted">在网关自设的头之后写入，可覆盖 anthropic-version / accept。转发、模型列表查询、健康检测三条路径都会带上。</span>
-                                <span class="mt-1 block text-xs text-warn">不要在这里放密钥（密钥用 API Key 字段）：该值会由 /api/config 明文返回。x-api-key / authorization / content-type / User-Agent 会被忽略。</span>
+                                <span class="mt-1 block text-xs text-warn">不要在这里放密钥（密钥用 API Key 字段）：该值会由 /api/config 明文返回。x-api-key / x-goog-api-key / authorization / content-type / User-Agent 会被忽略。</span>
                             </div>
                             <div class="mt-4">
                                 <div class="mb-1.5 flex items-center justify-between">
@@ -3472,7 +3475,7 @@
                                 <template x-for="(row, bi) in (providerForm.extraBody || [])" :key="bi">
                                     <div class="mb-2 flex items-center gap-2">
                                         <input autocomplete="off" type="text" x-model="row.key" placeholder="字段名"
-                                               class="field flex-1" :class="extraBodyBlocked(row.key) ? 'border-danger' : ''">
+                                               class="field flex-1" :class="extraBodyBlocked(row.key, row.value) ? 'border-danger' : ''">
                                         <input autocomplete="off" type="text" x-model="row.value" placeholder="值（如 true / 20 / &quot;文本&quot;）" class="field flex-1">
                                         <button type="button" @click="removeExtraBodyRow(bi)" class="btn btn-ghost btn-ghost-danger shrink-0" title="删除这一行" aria-label="删除这一行请求体字段">
                                             <span class="material-symbols-outlined text-[18px]">delete</span>
@@ -3480,7 +3483,7 @@
                                     </div>
                                 </template>
                                 <span class="mt-1 block text-xs text-muted">合并进转发的请求体，用于上游要求而标准格式不产出的私有字段，如 enable_thinking 填 true。值按 JSON 解析：true 是布尔、20 是数字、裸词按字符串。</span>
-                                <span class="mt-1 block text-xs text-warn">model / messages / input / stream / max_tokens 系列由网关维护，填了会被忽略。只对转发生效，模型列表查询与健康检测不带。</span>
+                                <span class="mt-1 block text-xs text-warn">model / messages / input / contents / stream / max_tokens 系列及 generationConfig.maxOutputTokens由网关维护，填了会被忽略。只对转发生效，模型列表查询与健康检测不带。</span>
                             </div>
                         </section>
                     </div>
@@ -3776,7 +3779,7 @@
                                             <template x-for="(row, bi) in (target.extraBody || [])" :key="bi">
                                                 <div class="mb-1.5 flex items-center gap-2">
                                                     <input autocomplete="off" type="text" x-model="row.key" placeholder="字段名"
-                                                           class="field flex-1 py-0.5 font-mono text-xs" :class="extraBodyBlocked(row.key) ? 'border-danger' : ''">
+                                                           class="field flex-1 py-0.5 font-mono text-xs" :class="extraBodyBlocked(row.key, row.value) ? 'border-danger' : ''">
                                                     <input autocomplete="off" type="text" x-model="row.value" placeholder="值（true / 20 / &quot;文本&quot;）" class="field flex-1 py-0.5 font-mono text-xs">
                                                     <button type="button" @click="removeRouteTargetBodyRow(ti, bi)" class="btn btn-ghost btn-ghost-danger shrink-0 p-1" title="删除这一行">
                                                         <span class="material-symbols-outlined text-[15px]">delete</span>
@@ -3949,7 +3952,7 @@
                             <template x-for="(row, bi) in (routeForm.extraBody || [])" :key="bi">
                                 <div class="mb-1.5 flex items-center gap-2">
                                     <input autocomplete="off" type="text" x-model="row.key" placeholder="字段名"
-                                           class="field flex-1 py-1 font-mono text-xs" :class="extraBodyBlocked(row.key) ? 'border-danger' : ''">
+                                           class="field flex-1 py-1 font-mono text-xs" :class="extraBodyBlocked(row.key, row.value) ? 'border-danger' : ''">
                                     <input autocomplete="off" type="text" x-model="row.value" placeholder="值（如 true / 20 / &quot;文本&quot;）" class="field flex-1 py-1 font-mono text-xs">
                                     <button type="button" @click="removeRouteBodyRow(bi)" class="btn btn-ghost btn-ghost-danger shrink-0 p-1" title="删除这一行">
                                         <span class="material-symbols-outlined text-[16px]">delete</span>

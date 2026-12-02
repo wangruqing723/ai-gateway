@@ -2037,7 +2037,7 @@
                 // 用于在表单里即时标红，避免用户填完保存才被后端拒。
                 extraHeaderBlocked(key) {
                     const name = (key || '').trim().toLowerCase();
-                    return ['x-api-key', 'authorization', 'content-type', 'user-agent'].includes(name);
+                    return ['x-api-key', 'x-goog-api-key', 'authorization', 'content-type', 'user-agent'].includes(name);
                 },
 
                 // bodyToRows 把配置里的 extraBody map 摊成有序行数组。值不是字符串时
@@ -2109,10 +2109,17 @@
                     this.globalUpstreamExtraForm(format).body.splice(index, 1);
                 },
 
-                // extraBodyBlocked 与后端 config.extraBodyBlocklist 同名单，表单里即时标红。
-                extraBodyBlocked(key) {
+                // 同步保护顶层字段与 Gemini 输出预算，表单里即时标红。
+                extraBodyBlocked(key, rawValue) {
                     const name = (key || '').trim().toLowerCase();
-                    return ['model', 'messages', 'input', 'stream', 'max_tokens', 'max_output_tokens', 'max_completion_tokens'].includes(name);
+                    if (['model', 'messages', 'input', 'contents', 'stream', 'max_tokens', 'max_output_tokens', 'max_completion_tokens'].includes(name)) return true;
+                    if (name !== 'generationconfig') return false;
+                    let value = rawValue;
+                    if (typeof value === 'string') {
+                        try { value = JSON.parse(value); } catch (_) { return false; }
+                    }
+                    return !!value && typeof value === 'object' && !Array.isArray(value) &&
+                        Object.keys(value).some(key => key.trim().toLowerCase() === 'maxoutputtokens');
                 },
 
                 proxyHost(proxy) {

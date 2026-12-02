@@ -128,14 +128,15 @@ var (
 
 // extraHeaderBlocklist 是 extraHeaders 禁止设置的头（键为小写形式）。
 //
-// 鉴权（x-api-key / authorization）与正文类型（content-type）由网关按 provider
+// 鉴权（x-api-key / authorization / x-goog-api-key）与正文类型（content-type）由网关按 provider
 // format 决定，配置覆盖它们只会把请求改坏；User-Agent 已有专门的 userAgent 字段，
 // 两处都能写会让优先级无从判断，故一并挡在这里。
 var extraHeaderBlocklist = map[string]struct{}{
-	"x-api-key":     {},
-	"authorization": {},
-	"content-type":  {},
-	"user-agent":    {},
+	"x-api-key":      {},
+	"authorization":  {},
+	"content-type":   {},
+	"user-agent":     {},
+	"x-goog-api-key": {},
 }
 
 // ExtraHeaderBlocked 判断该头名是否禁止由 extraHeaders 设置（大小写不敏感）。
@@ -150,12 +151,14 @@ func ExtraHeaderBlocked(name string) bool {
 //
 // 这些字段由网关按客户端请求与 provider format 维护：model / messages / input
 // 是路由与转换的产物，stream 决定网关走透传还是逐行转换（改了会与 SSE 处理错位），
-// max_tokens 系列由 maxTokens / contextWindow 逻辑统一裁决。放开任一项都会让
+// max_tokens 系列由 maxTokens / contextWindow 逻辑统一裁决。Gemini 的
+// contents 与 generationConfig.maxOutputTokens 同样由网关维护，不能由扩展覆盖。放开任一项都会让
 // extraBody 把网关自己的决策改坏，且错误现场跑到上游侧才暴露。
 var extraBodyBlocklist = map[string]struct{}{
 	"model":                 {},
 	"messages":              {},
 	"input":                 {},
+	"contents":              {},
 	"stream":                {},
 	"max_tokens":            {},
 	"max_output_tokens":     {},
@@ -167,6 +170,11 @@ var extraBodyBlocklist = map[string]struct{}{
 func ExtraBodyBlocked(key string) bool {
 	_, blocked := extraBodyBlocklist[strings.ToLower(strings.TrimSpace(key))]
 	return blocked
+}
+
+// ExtraBodyGenerationConfigBlocked 判断 Gemini generationConfig 子字段是否由网关维护。
+func ExtraBodyGenerationConfigBlocked(subKey string) bool {
+	return strings.EqualFold(strings.TrimSpace(subKey), "maxOutputTokens")
 }
 
 // LocalRetry 是单个候选的本地重试配置。数值项使用指针区分「继承」与「显式关闭」。
@@ -206,7 +214,7 @@ type Provider struct {
 	APIKey        string           `yaml:"apiKey" json:"apiKey"`    // 密钥，留空则从客户端请求头提取
 	APIKeys       []ProviderKey    `yaml:"apiKeys,omitempty" json:"apiKeys,omitempty"`
 	KeyCooldown   *KeyCooldown     `yaml:"keyCooldown,omitempty" json:"keyCooldown,omitempty"`
-	Format        string           `yaml:"format" json:"format"`                           // anthropic | openai | openai-responses
+	Format        string           `yaml:"format" json:"format"`                           // anthropic | openai | openai-responses | gemini
 	AuthType      string           `yaml:"authType,omitempty" json:"authType,omitempty"`   // 空值使用 API Key；chatgptOAuth 使用 ChatGPT OAuth 账户
 	AccountID     string           `yaml:"accountId,omitempty" json:"accountId,omitempty"` // chatgptOAuth 账户管理器中的 ID
 	UserAgent     string           `yaml:"userAgent,omitempty" json:"userAgent,omitempty"` // 上游请求 UA，留空则转发客户端值；两处 omitempty 见 validate 注释
@@ -240,7 +248,7 @@ type Provider struct {
 	ExtraHeaders map[string]string `yaml:"extraHeaders,omitempty" json:"extraHeaders,omitempty"`
 	// ExtraBody 是转发给该上游时合并进请求体的自定义字段，nil 表示不附加。
 	//
-	// 用于上游要求的、三种标准格式（anthropic / openai / openai-responses）都不产出
+	// 用于上游要求的、四种标准格式（anthropic / openai / openai-responses / gemini）都不产出
 	// 的私有字段，典型如 Qwen / DashScope 系中转要求的 enable_thinking: true。
 	// 在网关构建完请求体（含 maxTokens 覆盖）之后浅合并，配置值最终生效；但
 	// model / messages / input / stream / max_tokens 系列由 extraBodyBlocklist 挡住，
@@ -321,9 +329,10 @@ type GlobalUserAgents struct {
 	Anthropic       string `yaml:"anthropic,omitempty" json:"anthropic,omitempty"`
 	OpenAI          string `yaml:"openai,omitempty" json:"openai,omitempty"`
 	OpenAIResponses string `yaml:"openai-responses,omitempty" json:"openai-responses,omitempty"`
+	Gemini          string `yaml:"gemini,omitempty" json:"gemini,omitempty"`
 }
 
-// UnmarshalYAML 同时接收先前开发版本写入的单字符串，并按旧语义迁移到三种格式。
+// UnmarshalYAML 同时接收先前开发版本写入的单字符串，并按旧语义迁移到四种格式。
 // 新配置使用格式映射；这里显式检查键，保留顶层 KnownFields 的严格校验效果。
 func (g *GlobalUserAgents) UnmarshalYAML(node *yaml.Node) error {
 	if node == nil || node.Tag == "!!null" {
@@ -334,11 +343,11 @@ func (g *GlobalUserAgents) UnmarshalYAML(node *yaml.Node) error {
 		if err := node.Decode(&legacy); err != nil {
 			return fmt.Errorf("globalUserAgent 应为格式映射或字符串: %w", err)
 		}
-		g.Anthropic, g.OpenAI, g.OpenAIResponses = legacy, legacy, legacy
+		g.Anthropic, g.OpenAI, g.OpenAIResponses, g.Gemini = legacy, legacy, legacy, legacy
 		return nil
 	}
 	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("globalUserAgent 应为包含 anthropic、openai、openai-responses 的映射")
+		return fmt.Errorf("globalUserAgent 应为包含 anthropic、openai、openai-responses、gemini 的映射")
 	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i], node.Content[i+1]
@@ -353,6 +362,8 @@ func (g *GlobalUserAgents) UnmarshalYAML(node *yaml.Node) error {
 			target = &g.OpenAI
 		case "openai-responses":
 			target = &g.OpenAIResponses
+		case "gemini":
+			target = &g.Gemini
 		default:
 			return fmt.Errorf("globalUserAgent 包含未知上游格式 %q", key.Value)
 		}
@@ -375,13 +386,15 @@ func (g *GlobalUserAgents) ForFormat(format string) string {
 		return g.OpenAI
 	case "openai-responses":
 		return g.OpenAIResponses
+	case "gemini":
+		return g.Gemini
 	default:
 		return ""
 	}
 }
 
 func (g *GlobalUserAgents) empty() bool {
-	return g == nil || (g.Anthropic == "" && g.OpenAI == "" && g.OpenAIResponses == "")
+	return g == nil || (g.Anthropic == "" && g.OpenAI == "" && g.OpenAIResponses == "" && g.Gemini == "")
 }
 
 // GlobalUserAgentEnablement 记录按格式的全局 User-Agent 开关。
@@ -390,6 +403,7 @@ type GlobalUserAgentEnablement struct {
 	Anthropic       *bool `yaml:"anthropic,omitempty" json:"anthropic,omitempty"`
 	OpenAI          *bool `yaml:"openai,omitempty" json:"openai,omitempty"`
 	OpenAIResponses *bool `yaml:"openai-responses,omitempty" json:"openai-responses,omitempty"`
+	Gemini          *bool `yaml:"gemini,omitempty" json:"gemini,omitempty"`
 }
 
 // IsEnabled 返回对应格式是否启用；未知格式默认禁用，避免跨格式误用。
@@ -405,6 +419,8 @@ func (e *GlobalUserAgentEnablement) IsEnabled(format string) bool {
 		enabled = e.OpenAI
 	case "openai-responses":
 		enabled = e.OpenAIResponses
+	case "gemini":
+		enabled = e.Gemini
 	default:
 		return false
 	}
@@ -424,10 +440,13 @@ func (e *GlobalUserAgentEnablement) normalize() {
 	if e.OpenAIResponses != nil && *e.OpenAIResponses {
 		e.OpenAIResponses = nil
 	}
+	if e.Gemini != nil && *e.Gemini {
+		e.Gemini = nil
+	}
 }
 
 func (e *GlobalUserAgentEnablement) empty() bool {
-	return e == nil || (e.Anthropic == nil && e.OpenAI == nil && e.OpenAIResponses == nil)
+	return e == nil || (e.Anthropic == nil && e.OpenAI == nil && e.OpenAIResponses == nil && e.Gemini == nil)
 }
 
 // GlobalUpstreamExtras 是顶层、按实际发往上游的协议格式选择的默认请求扩展。
@@ -439,6 +458,7 @@ type GlobalUpstreamExtras struct {
 	Anthropic       *UpstreamExtras `yaml:"anthropic,omitempty" json:"anthropic,omitempty"`
 	OpenAI          *UpstreamExtras `yaml:"openai,omitempty" json:"openai,omitempty"`
 	OpenAIResponses *UpstreamExtras `yaml:"openai-responses,omitempty" json:"openai-responses,omitempty"`
+	Gemini          *UpstreamExtras `yaml:"gemini,omitempty" json:"gemini,omitempty"`
 }
 
 // ForFormat 返回指定上游格式的默认扩展。格式值已由 Provider 校验；未知格式返回 nil，
@@ -454,6 +474,8 @@ func (g *GlobalUpstreamExtras) ForFormat(format string) *UpstreamExtras {
 		return g.OpenAI
 	case "openai-responses":
 		return g.OpenAIResponses
+	case "gemini":
+		return g.Gemini
 	default:
 		return nil
 	}
@@ -464,7 +486,7 @@ func (g *GlobalUpstreamExtras) normalize() {
 	if g == nil {
 		return
 	}
-	for _, extra := range []*UpstreamExtras{g.Anthropic, g.OpenAI, g.OpenAIResponses} {
+	for _, extra := range []*UpstreamExtras{g.Anthropic, g.OpenAI, g.OpenAIResponses, g.Gemini} {
 		if extra == nil {
 			continue
 		}
@@ -490,6 +512,9 @@ func (g *GlobalUpstreamExtras) normalize() {
 	if g.OpenAIResponses != nil && g.OpenAIResponses.empty() {
 		g.OpenAIResponses = nil
 	}
+	if g.Gemini != nil && g.Gemini.empty() {
+		g.Gemini = nil
+	}
 }
 
 func (e *UpstreamExtras) empty() bool {
@@ -497,7 +522,7 @@ func (e *UpstreamExtras) empty() bool {
 }
 
 func (g *GlobalUpstreamExtras) empty() bool {
-	return g == nil || (g.Anthropic == nil && g.OpenAI == nil && g.OpenAIResponses == nil)
+	return g == nil || (g.Anthropic == nil && g.OpenAI == nil && g.OpenAIResponses == nil && g.Gemini == nil)
 }
 
 // GlobalUserAgentForFormat 返回启用状态下对应格式的全局 UA；禁用时返回空值。
@@ -1564,8 +1589,8 @@ func validateProvider(name string, p *Provider, validateLimits bool) error {
 	if err != nil || parsedURL.Host == "" || parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
 		return fmt.Errorf("providers.%s.baseUrl 须为有效的 http/https URL", name)
 	}
-	if p.Format != "anthropic" && p.Format != "openai" && p.Format != "openai-responses" {
-		return fmt.Errorf("providers.%s.format 须为 anthropic、openai 或 openai-responses", name)
+	if p.Format != "anthropic" && p.Format != "openai" && p.Format != "openai-responses" && p.Format != "gemini" {
+		return fmt.Errorf("providers.%s.format 须为 anthropic、openai、openai-responses 或 gemini", name)
 	}
 	if p.APIKey != "" && p.UsesKeyList() {
 		return fmt.Errorf("providers.%s 不能同时配置 apiKey 与 apiKeys", name)
@@ -1786,6 +1811,7 @@ func validateGlobalUserAgents(all *GlobalUserAgents) error {
 		{format: "anthropic", value: all.Anthropic},
 		{format: "openai", value: all.OpenAI},
 		{format: "openai-responses", value: all.OpenAIResponses},
+		{format: "gemini", value: all.Gemini},
 	} {
 		if err := validateUserAgent("globalUserAgent."+item.format, item.value); err != nil {
 			return err
@@ -1807,6 +1833,7 @@ func validateGlobalUpstreamExtras(all *GlobalUpstreamExtras) error {
 		{format: "anthropic", extra: all.Anthropic},
 		{format: "openai", extra: all.OpenAI},
 		{format: "openai-responses", extra: all.OpenAIResponses},
+		{format: "gemini", extra: all.Gemini},
 	} {
 		if item.extra == nil {
 			continue
@@ -1913,7 +1940,6 @@ func validateExtraHeadersAt(label string, headers map[string]string) error {
 }
 
 // validateExtraBody 校验自定义请求体字段的数量、字段名与值大小。
-// validateExtraBody 校验自定义请求体字段的数量、字段名与值大小。
 // label 是错误信息里的完整路径前缀（如 providers.foo.extraBody / route "x".extraBody），
 // 供 provider / route / target 三处共用同一套校验。
 func validateExtraBody(label string, body map[string]any) error {
@@ -1932,7 +1958,16 @@ func validateExtraBody(label string, body map[string]any) error {
 			return fmt.Errorf("%s[%s] 字段名长度应不超过 %d 个字符（当前 %d）", label, trimmed, maxExtraBodyKeyRunes, n)
 		}
 		if ExtraBodyBlocked(trimmed) {
-			return fmt.Errorf("%s 不能设置 %s（model / messages / input / stream / max_tokens 系列由网关维护）", label, trimmed)
+			return fmt.Errorf("%s 不能设置 %s（model / messages / input / contents / stream / max_tokens 系列由网关维护）", label, trimmed)
+		}
+		if strings.EqualFold(trimmed, "generationConfig") {
+			if generation, ok := value.(map[string]any); ok {
+				for subKey := range generation {
+					if ExtraBodyGenerationConfigBlocked(subKey) {
+						return fmt.Errorf("%s 不能设置 generationConfig.maxOutputTokens（由网关的 maxTokens / contextWindow 统一裁决）", label)
+					}
+				}
+			}
 		}
 		// 值序列化一次校验大小：既确认它可编码进上游 JSON 请求体，又挡住把巨大对象
 		// 塞进配置。map[string]any 里出现不可编码类型的概率极低，出现即视为非法。

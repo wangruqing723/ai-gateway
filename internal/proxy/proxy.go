@@ -108,6 +108,7 @@ type Options struct {
 	ChatGPTAccountID      string
 	ClientFormat          string // anthropic | openai-chat | openai-responses
 	OriginalModel         string
+	TargetModel           string // 上游目标模型名；Gemini 用于拼装模型端点
 	IsStreaming           bool
 	Log                   LogFunc
 	StartTime             time.Time
@@ -462,7 +463,11 @@ func Forward(opts *Options) (resultErr error) {
 	}
 	opts.Log = diagnosticLog(opts.Log, opts)
 	defer func() { classifyDiagnosticError(opts, resultErr) }()
-	upstreamURL, upstreamPath := buildUpstreamURL(opts.Provider)
+	targetModel := opts.TargetModel
+	if targetModel == "" {
+		targetModel = opts.OriginalModel
+	}
+	upstreamURL, upstreamPath := buildUpstreamURLForTarget(opts.Provider, targetModel, opts.IsStreaming)
 
 	// 请求超时用 context 控制；流式响应的活跃超时单独处理（见 handleStream）
 	ctx, cancel := context.WithCancel(opts.ClientReq.Context())
@@ -679,10 +684,18 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 		result, conversionErr = converter.ConvertAnthropicResponseChecked(data, opts.ClientFormat, opts.OriginalModel)
 	} else if opts.Provider.Format == "openai" {
 		result, conversionErr = converter.ConvertOpenAIChatResponseChecked(data, opts.ClientFormat, opts.OriginalModel)
+	} else if opts.Provider.Format == "gemini" {
+		result, conversionErr = converter.ConvertGeminiResponseChecked(data, opts.ClientFormat, opts.OriginalModel)
 	} else {
 		result, conversionErr = converter.ConvertOpenAIResponsesResponseChecked(data, opts.ClientFormat, opts.OriginalModel)
 	}
 	if conversionErr != nil {
+		var blocked *converter.PromptBlockedError
+		if errors.As(conversionErr, &blocked) {
+			markResponseStarted(opts)
+			writeJSONError(opts.ClientRes, http.StatusBadGateway, "content_blocked", blocked.Error())
+			return blocked
+		}
 		opts.Log("上游响应转换失败: %s", conversionErr.Error())
 		markResponseStarted(opts)
 		writeJSONError(opts.ClientRes, http.StatusBadGateway, "conversion_error", "上游响应转换失败: "+conversionErr.Error())
@@ -1109,6 +1122,13 @@ func writeTransformedLine(transform converter.StreamTransformer, line string, ca
 	out := transform.Transform(line)
 	if err := converter.StreamError(transform); err != nil {
 		cancel()
+		var blocked *converter.PromptBlockedError
+		if errors.As(err, &blocked) {
+			if writeErr := writeStreamFailure(opts.ClientRes, flusher, writeTimeout, opts.ClientFormat, "content_blocked", blocked.Error()); writeErr != nil {
+				return true, finishStreamWrite(writeErr, cancel, opts)
+			}
+			return true, blocked
+		}
 		opts.Log("上游流式响应转换失败: %s", err.Error())
 		failure := converter.StreamFailure(transform)
 		if len(failure) == 0 {

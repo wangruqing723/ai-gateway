@@ -588,7 +588,7 @@ func sanitizeDebugUpstreamRequest(sequence int, candidate router.Candidate, meth
 func sensitiveDebugHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "authorization", "x-api-key", "api-key", "cookie", "proxy-authorization":
+	case "authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie", "proxy-authorization":
 		return true
 	}
 	if strings.Contains(lower, "chatgpt") && strings.Contains(lower, "account") {

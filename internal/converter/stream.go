@@ -30,6 +30,16 @@ func NewStreamTransformer(providerFormat, clientFormat string) StreamTransformer
 		reasonings: make(map[int]*streamReasoning),
 	}
 	switch {
+	case providerFormat == "gemini":
+		gemini := &geminiStream{s: st, format: clientFormat}
+		switch clientFormat {
+		case "openai-chat":
+			return &geminiToChat{geminiStream: gemini}
+		case "anthropic":
+			return &geminiToAnthropic{geminiStream: gemini}
+		case "openai-responses":
+			return &geminiToResponses{geminiStream: gemini}
+		}
 	case providerFormat == "anthropic" && clientFormat == "openai-chat":
 		return &anthropicToChat{s: st, toolIndexes: make(map[int]int), reasoningBlocks: make(map[int]string)}
 	case providerFormat == "anthropic" && clientFormat == "openai-responses":

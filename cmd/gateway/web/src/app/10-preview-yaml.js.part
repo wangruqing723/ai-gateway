@@ -95,7 +95,7 @@
                     const values = this.globalUserAgentPayload();
                     if (!values) return '';
                     const lines = ['globalUserAgent:'];
-                    ['anthropic', 'openai', 'openai-responses'].forEach((format) => {
+                    ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         if (values[format]) lines.push(`  ${format}: ${JSON.stringify(values[format])}`);
                     });
                     return lines.join('\n');
@@ -116,7 +116,7 @@
                     const extras = this.globalUpstreamExtrasPayload();
                     if (!extras) return '';
                     const lines = ['globalUpstreamExtras:'];
-                    ['anthropic', 'openai', 'openai-responses'].forEach((format) => {
+                    ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         const entry = extras[format];
                         if (!entry) return;
                         lines.push(`  ${format}:`);

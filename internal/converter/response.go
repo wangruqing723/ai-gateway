@@ -10,6 +10,15 @@ func nowUnix() int64 { return time.Now().Unix() }
 
 // ── 非流式响应转换 ────────────────────────────
 
+// ConvertGeminiResponse 保持其他非检查式响应转换器的兼容语义。
+func ConvertGeminiResponse(data map[string]any, clientFormat, originalModel string) map[string]any {
+	converted, err := ConvertGeminiResponseChecked(data, clientFormat, originalModel)
+	if err != nil {
+		return data
+	}
+	return converted
+}
+
 // ConvertAnthropicResponse Anthropic 响应 → 指定客户端格式。
 // 兼容旧调用方；无法无损转换时原样返回，错误由 Checked 版本提供。
 func ConvertAnthropicResponse(data map[string]any, clientFormat, originalModel string) map[string]any {

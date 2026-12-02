@@ -16,8 +16,185 @@ import (
 
 	"ai-gateway/internal/cache"
 	"ai-gateway/internal/config"
+	"ai-gateway/internal/keypool"
 	"ai-gateway/internal/queue"
 )
+
+func TestGeminiVisionRequestAndGlobalDefaults(t *testing.T) {
+	for _, providerUA := range []string{"", "provider-agent"} {
+		t.Run(providerUA, func(t *testing.T) {
+			var gotBody map[string]any
+			var gotHeader http.Header
+			var gotURI string
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				gotHeader = r.Header.Clone()
+				gotURI = r.URL.RequestURI()
+				if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+					t.Fatalf("解析视觉请求失败: %v", err)
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"thought":true,"text":"思考"},{"text":"图片"},{"text":"描述"}]}}]}`))}, nil
+			})}
+			translator := &Translator{resolve: func(string) (*http.Client, error) { return client, nil }}
+			p := &config.Provider{BaseURL: "https://vision.example", Format: "gemini", APIKey: "gemini-test-key", UserAgent: providerUA}
+			extras := RequestExtras{
+				GlobalUserAgent: "global-agent",
+				GlobalHeaders:   map[string]string{"x-global": "enabled", "x-goog-api-key": "hijacked", "Authorization": "hijacked", "User-Agent": "hijacked"},
+				GlobalBody: map[string]any{
+					"contents":         "hijacked",
+					"generationConfig": map[string]any{"temperature": 0.25, "maxOutputTokens": 1, "MAXOUTPUTTOKENS": 2},
+					"safetySettings":   []any{map[string]any{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"}},
+				},
+			}
+			text, err := translator.doRecognize(context.Background(), imageBlock("aGVsbG8="), p, "models/gemini/model name", extras)
+			if err != nil || text != "图片描述" {
+				t.Fatalf("识别结果 = %q，错误 = %v", text, err)
+			}
+			if gotURI != "/v1beta/models/gemini%2Fmodel%20name:generateContent" {
+				t.Errorf("视觉端点 = %q", gotURI)
+			}
+			if gotHeader.Get("x-goog-api-key") != p.APIKey || gotHeader.Get("Authorization") != "" || gotHeader.Get("Content-Type") != "application/json" || gotHeader.Get("x-global") != "enabled" {
+				t.Error("视觉请求头不正确或受保护头被覆盖")
+			}
+			wantUA := providerUA
+			if wantUA == "" {
+				wantUA = "global-agent"
+			}
+			if gotHeader.Get("User-Agent") != wantUA {
+				t.Errorf("User-Agent = %q，期望 %q", gotHeader.Get("User-Agent"), wantUA)
+			}
+			generation, _ := gotBody["generationConfig"].(map[string]any)
+			if generation["maxOutputTokens"] != float64(3000) || generation["temperature"] != 0.25 || generation["MAXOUTPUTTOKENS"] != nil {
+				t.Errorf("生成参数未正确合并或预算被覆盖: %#v", generation)
+			}
+			contents, _ := gotBody["contents"].([]any)
+			if len(contents) != 1 {
+				t.Fatalf("视觉 contents = %#v", gotBody["contents"])
+			}
+			content := contents[0].(map[string]any)
+			parts := content["parts"].([]any)
+			inline := parts[0].(map[string]any)["inlineData"].(map[string]any)
+			if content["role"] != "user" || inline["mimeType"] != "image/png" || inline["data"] != "aGVsbG8=" || parts[1].(map[string]any)["text"] != visionPrompt || gotBody["safetySettings"] == nil {
+				t.Errorf("视觉请求内容不正确: %#v", gotBody)
+			}
+		})
+	}
+}
+
+func TestExtractGeminiVisionText(t *testing.T) {
+	for _, tt := range []struct{ body, want string }{
+		{`{"candidates":[{"content":{"parts":[{"thought":true,"text":"思考一"},{"thought":true,"text":"思考二"}]}}]}`, "思考一思考二"},
+		{`{"candidates":[{"content":{"parts":[{"thought":true,"text":"思考"},{"text":"正文"}]}}]}`, "正文"},
+		{`{"candidates":[{"content":{"parts":[{"text":""},{"thought":true,"text":"兜底"}]}}]}`, "兜底"},
+		{`{"candidates":[]}`, ""},
+		{`{"candidates":[{"content":{"parts":[{"functionCall":{}}]}}]}`, ""},
+	} {
+		var body map[string]any
+		if err := json.Unmarshal([]byte(tt.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		if got := extractGeminiVisionText(body); got != tt.want {
+			t.Errorf("提取文本 = %q，期望 %q", got, tt.want)
+		}
+	}
+}
+
+func TestGeminiVisionInvalidResponseSoftDegrades(t *testing.T) {
+	for _, body := range []string{`{"candidates":[]}`, `not-json`, strings.Repeat("x", maxVisionResponseBodyBytes+1)} {
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		translator := &Translator{resolve: func(string) (*http.Client, error) { return client, nil }}
+		p := &config.Provider{BaseURL: "https://vision.example", Format: "gemini", APIKey: "test-key"}
+		if _, err := translator.doRecognize(context.Background(), imageBlock("invalid-response"), p, "gemini-model"); err == nil || ClassifyFailure(err) != "response_parse" {
+			t.Fatalf("无有效正文或超大响应未触发解析失败: %v", err)
+		}
+	}
+}
+
+func TestGeminiVisionURLImageSoftDegrades(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	translator, p := newTestTranslator(t, server, true)
+	p.Format = "gemini"
+	block := map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": "https://image.example/picture.png"}}
+	_, err := translator.doRecognize(context.Background(), block, p, "gemini-model")
+	if err == nil || !strings.Contains(err.Error(), "不支持外部图片 URL，仅支持 base64 图片") || ClassifyFailure(err) != "image_format" {
+		t.Fatalf("外部图片错误 = %v，期望明确提示并归类 image_format", err)
+	}
+	messages := []any{map[string]any{"role": "user", "content": []any{block}}}
+	out, result := translator.Translate(context.Background(), messages, p, "gemini-model", discardLog)
+	if result.Failed != 1 || result.Recognized != 0 || result.FirstFailure == nil || result.FirstFailure.Category != "image_format" {
+		t.Fatalf("软降级统计 = %#v", result)
+	}
+	content := out[0].(map[string]any)["content"].([]any)
+	if content[0].(map[string]any)["type"] != "text" || !strings.Contains(content[0].(map[string]any)["text"].(string), "识别失败") || requests.Load() != 0 {
+		t.Fatalf("外部图片未正确软降级或发送了上游请求: %#v", out)
+	}
+}
+
+func TestGeminiVisionKeySwitchAndCooldown(t *testing.T) {
+	for _, code := range []int{401, 402, 403, 429} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var keys []string
+			var mu sync.Mutex
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				key := r.Header.Get("x-goog-api-key")
+				mu.Lock()
+				keys = append(keys, key)
+				mu.Unlock()
+				if r.Header.Get("Authorization") != "" {
+					t.Error("Gemini 请求不得携带 Bearer 头")
+				}
+				if r.URL.RequestURI() != "/v1/models/gemini-model:generateContent" {
+					t.Errorf("显式版本视觉端点 = %q", r.URL.RequestURI())
+				}
+				if key == "primary-test-key" {
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(code)
+					return
+				}
+				_, _ = io.WriteString(w, `{"candidates":[{"content":{"parts":[{"thought":true,"text":"备用识别结果"}]}}]}`)
+			}))
+			defer server.Close()
+			p := &config.Provider{Name: "gemini", Format: "gemini", BaseURL: server.URL + "/v1", MaxConcurrent: 1, MaxQueueWait: 1000, APIKeys: []config.ProviderKey{{ID: "primary", Value: "primary-test-key"}, {ID: "backup", Value: "backup-test-key"}}}
+			cfg := &config.Config{Providers: map[string]*config.Provider{p.Name: p}}
+			now := time.Now()
+			pool := keypool.New(func() time.Time { return now })
+			pool.Reconcile(cfg)
+			translator := New(nil, queue.NewManager(), func(string) (*http.Client, error) { return server.Client(), nil }, false)
+			translator.SetKeyPool(pool)
+			text, err := translator.doRecognize(context.Background(), imageBlock("key-switch"), p, "gemini-model")
+			if err != nil || text != "备用识别结果" {
+				t.Fatalf("切换结果 = %q，错误 = %v", text, err)
+			}
+			mu.Lock()
+			gotKeys := strings.Join(keys, ",")
+			mu.Unlock()
+			if gotKeys != "primary-test-key,backup-test-key" {
+				t.Fatalf("密钥顺序 = %q", gotKeys)
+			}
+			if ticket, _ := pool.Select(p.Name, p, map[string]struct{}{"backup": {}}); ticket != nil {
+				t.Fatal("失败的主密钥未进入冷却")
+			}
+			wantReason := "auth"
+			wantRemaining := int64(300000)
+			if code == 402 {
+				wantReason, wantRemaining = "quota", 60000
+			} else if code == 429 {
+				wantReason, wantRemaining = "rateLimit", 60000
+			}
+			for _, state := range pool.Snapshot(cfg)[p.Name] {
+				if state.ID == "primary" && (state.Reason != wantReason || state.RemainingMs != wantRemaining) {
+					t.Errorf("主密钥冷却 = %#v，期望 %s / %dms", state, wantReason, wantRemaining)
+				}
+			}
+		})
+	}
+}
 
 func TestDoRecognizeRejectsOversizedResponse(t *testing.T) {
 	const responseLimit = 4 << 20

@@ -46,7 +46,7 @@ func diagnosticSecrets(opts *Options) []string {
 		secrets = append(secrets, opts.Provider.APIKey)
 	}
 	if opts.ClientReq != nil {
-		secrets = append(secrets, opts.ClientReq.Header.Get("x-api-key"))
+		secrets = append(secrets, opts.ClientReq.Header.Get("x-api-key"), opts.ClientReq.Header.Get("x-goog-api-key"))
 		auth := opts.ClientReq.Header.Get("Authorization")
 		if _, token, ok := strings.Cut(auth, " "); ok {
 			secrets = append(secrets, token)
@@ -177,7 +177,7 @@ func (o *streamErrorObserver) dispatch() {
 		return
 	}
 	format := o.opts.Provider.Format
-	if format != "anthropic" && format != "openai" && format != "openai-chat" && format != "openai-responses" {
+	if format != "anthropic" && format != "openai" && format != "openai-chat" && format != "openai-responses" && format != "gemini" {
 		return
 	}
 	var data map[string]any

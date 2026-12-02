@@ -209,6 +209,8 @@ go test ./internal/<pkg>/ -run TestName -v
 
 ## Key Mechanisms
 
+- **Gemini 上游协议**：`format: gemini` 接入 Gemini Developer API，不新增客户端入口、不支持 Vertex AI。保留 baseUrl 末尾 `/v1`、`/v1beta`、`/v1alpha`，未指定时补 `/v1beta`；模型放入 generateContent / streamGenerateContent URL，认证仅用 `x-goog-api-key` 并脱敏。三个现有客户端格式均支持流式与非流式转换。工具思维签名使用进程内有界 TTL/LRU 缓存，缺失时使用官方迁移哨兵；Prompt 策略拒绝通过类型化错误识别，不计熔断。`generationConfig` 按子键合并，`maxOutputTokens` 受网关预算保护。模型列表最多翻页 5 次并过滤 generateContent；健康探测使用 models?pageSize=1；Gemini vision 只接受 base64 图片，URL 图片走既有软降级。详细设计见 `docs/2026-12-02-gemini-protocol/DESIGN.md`。
+
 - **直通模式**：`config.DirectMode=true` 时跳过队列，限流交给上游 429 透传，仅保留 `directTimeout*` 三档超时。
 - **队列模式**：默认模式，使用 per-provider 动态 FIFO admission、滑动窗口限速和覆盖完整等待阶段的 `maxQueueWait`。
 - **负载均衡**：路由级 `strategy` 字段，与 `failover.enabled` 正交——策略决定「先试谁」，failover 决定「失败了还能试谁」，`round-robin` + failover 关闭是合法组合（纯分流、不转移）。`round-robin` 按 per-route 计数器轮转起点；`least-queue` 按 `queue.StatusOf` 的 `running+queued` 升序，相同负载按轮转顺序打散。directMode 无队列，负载恒为 0，`least-queue` 因此自然退化成 `round-robin`，而不是静默退回配置顺序。单候选路由写非 `failover` 策略在启动校验时直接报错，不静默忽略。

@@ -1,6 +1,9 @@
 package converter
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // UpstreamError 保留上游明确失败的最小证据，不包含成功输出或工具参数。
 type UpstreamError struct {
@@ -38,6 +41,14 @@ func ParseUpstreamError(data map[string]any, format string) *UpstreamError {
 	}
 	str := func(key string) string { v, _ := obj[key].(string); return v }
 	e := &UpstreamError{EventType: event, Type: str("type"), Code: str("code"), Message: str("message")}
+	if format == "gemini" {
+		if e.Type == "" {
+			e.Type = str("status")
+		}
+		if code, ok := maxTokensNumber(obj["code"]); ok {
+			e.Code = fmt.Sprint(code)
+		}
+	}
 	if flat {
 		e.Type = ""
 	}

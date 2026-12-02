@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,7 +39,7 @@ type LogFunc func(format string, args ...any)
 // ClientResolver 按视觉 provider 的代理配置返回该用的 HTTP client。
 type ClientResolver func(proxyURL string) (*http.Client, error)
 
-// RequestExtras 是网关为一次视觉 OpenAI Chat 请求传入的全局默认层。
+// RequestExtras 是网关按视觉协议传入的全局默认层。
 // Provider 自己的 extraHeaders / extraBody 过去从未用于视觉识别，因此这里有意只接收
 // 新增的全局项，避免改变既有 Provider 局部扩展的作用范围。
 type RequestExtras struct {
@@ -412,7 +413,7 @@ func (t *Translator) leaveRecognition(hash string, r *recognition) {
 	}
 }
 
-// doRecognize 实际调用视觉模型（OpenAI /chat/completions 格式）。
+// doRecognize 实际调用视觉模型，按 Provider 格式选择 Gemini 或 OpenAI Chat 协议。
 func (t *Translator) doRecognize(ctx context.Context, imageBlock map[string]any, vision *config.Provider, visionModel string, values ...RequestExtras) (string, error) {
 	extras := RequestExtras{}
 	if len(values) > 0 {
@@ -464,35 +465,65 @@ func (t *Translator) recognizeWithKey(ctx context.Context, imageBlock map[string
 }
 
 func (t *Translator) doRecognizeRequest(ctx context.Context, imageBlock map[string]any, vision *config.Provider, visionModel, apiKey string, keyListMode bool, extras RequestExtras) (string, error) {
-	openAIBlock, err := toOpenAIImageBlock(imageBlock)
-	if err != nil {
-		return "", err
+	var body map[string]any
+	endpoint := buildVisionURL(vision.BaseURL)
+	if vision.Format == "gemini" {
+		source, _ := imageBlock["source"].(map[string]any)
+		if source == nil {
+			return "", fmt.Errorf("图片块缺少 source")
+		}
+		if source["type"] != "base64" {
+			if source["type"] == "url" {
+				// 保留既有分类关键字，让 ClassifyFailure 将来源限制计入 image_format。
+				return "", fmt.Errorf("不支持的图片 source 类型: Gemini 视觉接口不支持外部图片 URL，仅支持 base64 图片")
+			}
+			return "", fmt.Errorf("不支持的图片 source 类型: %v", source["type"])
+		}
+		mediaType, _ := source["media_type"].(string)
+		data, _ := source["data"].(string)
+		body = map[string]any{
+			"contents": []any{map[string]any{
+				"role": "user",
+				"parts": []any{
+					map[string]any{"inlineData": map[string]any{"mimeType": mediaType, "data": data}},
+					map[string]any{"text": visionPrompt},
+				},
+			}},
+			"generationConfig": map[string]any{"maxOutputTokens": 3000},
+		}
+		endpoint = proxy.BuildGeminiBaseURL(vision.BaseURL) + "/models/" + url.PathEscape(proxy.NormalizeGeminiModel(visionModel)) + ":generateContent"
+	} else {
+		openAIBlock, err := toOpenAIImageBlock(imageBlock)
+		if err != nil {
+			return "", err
+		}
+		body = map[string]any{
+			"model":                 visionModel,
+			"max_completion_tokens": 3000,
+			"messages": []any{map[string]any{
+				"role":    "user",
+				"content": []any{openAIBlock, map[string]any{"type": "text", "text": visionPrompt}},
+			}},
+		}
 	}
-
-	body := map[string]any{
-		"model":                 visionModel,
-		"max_completion_tokens": 3000,
-		"messages": []any{map[string]any{
-			"role":    "user",
-			"content": []any{openAIBlock, map[string]any{"type": "text", "text": visionPrompt}},
-		}},
-	}
-	// 视觉请求固定使用 OpenAI Chat 协议；调用方已据此选择全局 openai body。全局层
-	// 放在网关维护字段之后，仍由 ApplyExtraBody 的运行时黑名单保护。
+	// 调用方按视觉协议选择全局扩展；网关维护字段由运行时黑名单保护。
 	proxy.ApplyExtraBody(body, extras.GlobalBody)
 	reqBody, err := json.Marshal(body)
 	if err != nil {
 		return "", fmt.Errorf("视觉 API 请求体序列化失败: %w", err)
 	}
 
-	url := buildVisionURL(vision.BaseURL)
 	// 超时由共享识别 context 控制，无需在 HTTP 层重复叠加。
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return "", fmt.Errorf("视觉 API 网络请求失败: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("authorization", "Bearer "+apiKey)
+	if vision.Format == "gemini" {
+		proxy.SetUpstreamAuthHeaders(req.Header, "gemini", apiKey)
+	} else {
+		req.Header.Set("authorization", "Bearer "+apiKey)
+	}
 	// 视觉识别也是网关自己发起的上游请求，同样受 UA 门禁型 provider 影响。
 	// 优先级与主转发一致：Provider > 全局；两者都空时不设头，交给 Go 默认值。
 	if vision.UserAgent != "" {
@@ -551,7 +582,12 @@ func (t *Translator) doRecognizeRequest(ctx context.Context, imageBlock map[stri
 		return "", fmt.Errorf("解析视觉响应失败: %w", err)
 	}
 
-	text := extractVisionText(response)
+	var text string
+	if vision.Format == "gemini" {
+		text = extractGeminiVisionText(response)
+	} else {
+		text = extractVisionText(response)
+	}
 	if text == "" {
 		snippet := string(raw)
 		if len(snippet) > 200 {
@@ -608,6 +644,31 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		}
 	}
 	return 0
+}
+
+// extractGeminiVisionText 优先拼接正文，无正文时才使用思考文本。
+func extractGeminiVisionText(response map[string]any) string {
+	candidates, _ := response["candidates"].([]any)
+	if len(candidates) == 0 {
+		return ""
+	}
+	candidate, _ := candidates[0].(map[string]any)
+	content, _ := candidate["content"].(map[string]any)
+	parts, _ := content["parts"].([]any)
+	var text, thought strings.Builder
+	for _, raw := range parts {
+		part, _ := raw.(map[string]any)
+		value, _ := part["text"].(string)
+		if part["thought"] == true {
+			thought.WriteString(value)
+		} else {
+			text.WriteString(value)
+		}
+	}
+	if text.Len() > 0 {
+		return text.String()
+	}
+	return thought.String()
 }
 
 // extractVisionText 优先 content，其次 reasoning_content（对齐 Node 版兼容逻辑）。

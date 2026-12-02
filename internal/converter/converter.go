@@ -395,6 +395,14 @@ func ValidateTargetCompatibility(in *Internal, targetFormat string) error {
 			return err
 		}
 		return validateResponsesTargetExtras(in.Extra)
+	case "gemini":
+		if err := validateGeminiTargetMessages(in.Messages); err != nil {
+			return err
+		}
+		if err := validateToolAdditionReferences(in.Messages, in.Tools); err != nil {
+			return err
+		}
+		return validateGeminiTargetExtras(in.Extra)
 	default:
 		return fmt.Errorf("unsupported target format %q", targetFormat)
 	}
@@ -417,6 +425,8 @@ func OverrideMaxTokens(body map[string]any, providerFormat string, maxTokens int
 		return
 	}
 	switch providerFormat {
+	case "gemini":
+		geminiGenerationConfig(body)["maxOutputTokens"] = maxTokens
 	case "openai-responses":
 		body["max_output_tokens"] = maxTokens
 	case "openai":
@@ -446,6 +456,11 @@ func EnsureMaxTokens(body map[string]any, providerFormat string) {
 		return
 	}
 	switch providerFormat {
+	case "gemini":
+		config := geminiGenerationConfig(body)
+		if _, exists := config["maxOutputTokens"]; !exists {
+			config["maxOutputTokens"] = DefaultMaxTokens
+		}
 	case "openai-responses":
 		if _, exists := body["max_output_tokens"]; exists {
 			return
@@ -476,6 +491,9 @@ func LimitMaxTokens(body map[string]any, providerFormat string, budget int) {
 	if body == nil || budget <= 0 {
 		return
 	}
+	if providerFormat == "gemini" {
+		body = geminiGenerationConfig(body)
+	}
 	key := maxTokensField(body, providerFormat)
 	value, exists := body[key]
 	if !exists {
@@ -495,6 +513,8 @@ func LimitMaxTokens(body map[string]any, providerFormat string, budget int) {
 
 func maxTokensField(body map[string]any, providerFormat string) string {
 	switch providerFormat {
+	case "gemini":
+		return "maxOutputTokens"
 	case "openai-responses":
 		return "max_output_tokens"
 	case "openai":

@@ -137,7 +137,7 @@
                         directTimeoutStreamHeader: pick(data, 'directTimeoutStreamHeader', 'DirectTimeoutStreamHeader') || 60000,
                         directTimeoutStreamActive: pick(data, 'directTimeoutStreamActive', 'DirectTimeoutStreamActive') || 120000,
                         contextSafetyMargin: pick(data, 'contextSafetyMargin', 'ContextSafetyMargin') ?? 4096,
-                        // 全局 UA 按实际上游格式保存；兼容早期开发版的单字符串并迁移到三种格式。
+                        // 全局 UA 按实际上游格式保存；兼容早期开发版的单字符串并迁移到四种格式。
                         globalUserAgent: this.normalizeGlobalUserAgent(pick(data, 'globalUserAgent', 'GlobalUserAgent')),
                         // 缺省等同启用，保证没有开关字段的存量配置继续生效。
                         globalUserAgentEnabled: this.normalizeGlobalUserAgentEnabled(pick(data, 'globalUserAgentEnabled', 'GlobalUserAgentEnabled')),
@@ -161,7 +161,7 @@
                 },
 
                 normalizeGlobalUserAgent(raw) {
-                    const formats = ['anthropic', 'openai', 'openai-responses'];
+                    const formats = ['anthropic', 'openai', 'openai-responses', 'gemini'];
                     if (typeof raw === 'string') {
                         return Object.fromEntries(formats.map(format => [format, raw]));
                     }
@@ -170,7 +170,7 @@
                 },
 
                 normalizeGlobalUserAgentEnabled(raw) {
-                    const formats = ['anthropic', 'openai', 'openai-responses'];
+                    const formats = ['anthropic', 'openai', 'openai-responses', 'gemini'];
                     const value = raw && typeof raw === 'object' ? raw : {};
                     return Object.fromEntries(formats.map(format => [format, value[format] !== false]));
                 },
@@ -179,7 +179,7 @@
                     const value = raw && typeof raw === 'object' ? raw : {};
                     const pick = (obj, lower, upper) => obj?.[lower] ?? obj?.[upper];
                     const out = {};
-                    ['anthropic', 'openai', 'openai-responses'].forEach((format) => {
+                    ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         const entry = value[format] && typeof value[format] === 'object' ? value[format] : {};
                         const disabledHeaders = new Set((pick(entry, 'disabledHeaders', 'DisabledHeaders') || []).map(key => String(key).toLowerCase()));
                         const disabledBody = new Set(pick(entry, 'disabledBody', 'DisabledBody') || []);
@@ -301,7 +301,7 @@
                     if (this.config.providerHealth.checkIntervalSeconds == null) this.config.providerHealth.checkIntervalSeconds = 0;
                     this.config.chatgptBackground = this.config.chatgptBackground || this.normalizeChatGPTBackground(null);
                     const globalExtras = this.config.globalUpstreamExtras || {};
-                    ['anthropic', 'openai', 'openai-responses'].forEach((format) => {
+                    ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         const entry = globalExtras[format] || {};
                         if (!Array.isArray(entry.headers)) entry.headers = this.headersToRows(entry.headers);
                         if (!Array.isArray(entry.body)) entry.body = this.bodyToRows(entry.body);

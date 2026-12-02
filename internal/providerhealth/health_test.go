@@ -3,6 +3,7 @@ package providerhealth
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,7 +13,107 @@ import (
 	"time"
 
 	"ai-gateway/internal/config"
+	"ai-gateway/internal/keypool"
 )
+
+func TestGeminiHealthEndpointAndStatuses(t *testing.T) {
+	for _, suffix := range []string{"", "/v1"} {
+		for _, code := range []int{200, 401, 403, 404, 500} {
+			t.Run(fmt.Sprintf("%s/%d", suffix, code), func(t *testing.T) {
+				path := "/v1beta/models?pageSize=1"
+				if suffix != "" {
+					path = "/v1/models?pageSize=1"
+				}
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet || r.URL.RequestURI() != path {
+						t.Errorf("探测请求 = %s %s，期望 GET %s", r.Method, r.URL.RequestURI(), path)
+					}
+					if r.Header.Get("x-goog-api-key") != "gemini-test-key" || r.Header.Get("Authorization") != "" || r.Header.Get("x-api-key") != "" {
+						t.Errorf("Gemini 鉴权头不正确")
+					}
+					if r.Header.Get("User-Agent") != "health-agent" || r.Header.Get("x-health") != "enabled" {
+						t.Errorf("探测请求未保留 UA 或自定义头")
+					}
+					w.WriteHeader(code)
+				}))
+				defer server.Close()
+				p := &config.Provider{Name: "gemini", Format: "gemini", BaseURL: server.URL + suffix, APIKey: "gemini-test-key", UserAgent: "health-agent", ExtraHeaders: map[string]string{"x-health": "enabled"}}
+				status := checkOne(context.Background(), p, server.Client())
+				want := "error"
+				if code == 200 {
+					want = "ok"
+				} else if code == 404 {
+					want = "warn"
+				}
+				if status.Status != want || status.HTTPCode != code || status.Endpoint != server.URL+path {
+					t.Fatalf("健康状态 = %#v，期望 %s / %d / %s", status, want, code, server.URL+path)
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiHealthKeySwitchAndNoSelectableEndpoint(t *testing.T) {
+	for _, withPool := range []bool{false, true} {
+		t.Run(fmt.Sprint(withPool), func(t *testing.T) {
+			var keys []string
+			var mu sync.Mutex
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				key := r.Header.Get("x-goog-api-key")
+				mu.Lock()
+				keys = append(keys, key)
+				mu.Unlock()
+				if r.URL.RequestURI() != "/v1beta/models?pageSize=1" || r.Header.Get("Authorization") != "" {
+					t.Error("Gemini 多密钥探测 URL 或鉴权头错误")
+				}
+				if key == "primary-test-key" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			p := &config.Provider{Name: "gemini", Format: "gemini", BaseURL: server.URL, APIKeys: []config.ProviderKey{{ID: "primary", Value: "primary-test-key"}, {ID: "backup", Value: "backup-test-key"}}}
+			var pool *keypool.Pool
+			if withPool {
+				pool = keypool.New(nil)
+				pool.Reconcile(&config.Config{Providers: map[string]*config.Provider{p.Name: p}})
+			}
+			status := checkOneWithPool(context.Background(), p, server.Client(), pool)
+			if status.Status != "ok" || !strings.Contains(status.Message, "primary") {
+				t.Fatalf("切换后的健康状态 = %#v", status)
+			}
+			mu.Lock()
+			gotKeys := strings.Join(keys, ",")
+			mu.Unlock()
+			if gotKeys != "primary-test-key,backup-test-key" {
+				t.Fatalf("密钥顺序 = %q", gotKeys)
+			}
+			if pool != nil {
+				if ticket, _ := pool.Select(p.Name, p, nil); ticket == nil || ticket.Key.ID != "primary" {
+					t.Fatal("健康探测不应更新密钥冷却")
+				}
+			}
+			disabled := false
+			for i := range p.APIKeys {
+				p.APIKeys[i].Enabled = &disabled
+			}
+			status = checkOneWithPool(context.Background(), p, server.Client(), pool)
+			if status.Status != "warn" || status.HTTPCode != 0 || status.Endpoint != server.URL+"/v1beta/models?pageSize=1" {
+				t.Fatalf("无可选密钥状态 = %#v", status)
+			}
+		})
+	}
+}
+
+func TestProviderFingerprintIncludesGeminiFormat(t *testing.T) {
+	p := &config.Provider{BaseURL: "https://health.example", Format: "openai", APIKey: "test-key"}
+	before := providerFingerprint("p", p)
+	p.Format = "gemini"
+	if providerFingerprint("p", p) == before {
+		t.Fatal("协议变化未使健康缓存指纹失效")
+	}
+}
 
 func testResolver(client *http.Client) ClientResolver {
 	return func(string) (*http.Client, error) { return client, nil }

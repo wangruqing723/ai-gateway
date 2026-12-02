@@ -221,13 +221,14 @@
                     contextSafetyMargin: 4096,
                     // 按上游格式的全局默认扩展。表单用有序行数组，保存时再还原成 map；
                     // 空数组等同未配置，不会在 YAML 里产生空对象。
-                    globalUserAgent: { anthropic: '', openai: '', 'openai-responses': '' },
-                    // 与 normalizeGlobalUserAgentEnabled 的缺省语义一致：三种格式默认启用。
-                    globalUserAgentEnabled: { anthropic: true, openai: true, 'openai-responses': true },
+                    globalUserAgent: { anthropic: '', openai: '', 'openai-responses': '', gemini: '' },
+                    // 与 normalizeGlobalUserAgentEnabled 的缺省语义一致：四种格式默认启用。
+                    globalUserAgentEnabled: { anthropic: true, openai: true, 'openai-responses': true, gemini: true },
                     globalUpstreamExtras: {
                         anthropic: { headers: [], body: [] },
                         openai: { headers: [], body: [] },
-                        'openai-responses': { headers: [], body: [] }
+                        'openai-responses': { headers: [], body: [] },
+                        gemini: { headers: [], body: [] }
                     },
                     providers: {},
                     routes: [],

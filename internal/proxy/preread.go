@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -174,6 +175,31 @@ func (p *streamPreamble) feed(chunk []byte) (bool, *UpstreamStreamError) {
 
 func (p *streamPreamble) classify(data map[string]any, raw []byte) (bool, *UpstreamStreamError) {
 	switch p.format {
+	case "gemini":
+		if obj, ok := data["error"].(map[string]any); ok {
+			return false, geminiStreamError(obj, raw)
+		}
+		candidates, _ := data["candidates"].([]any)
+		if feedback, ok := data["promptFeedback"].(map[string]any); ok && len(candidates) == 0 && prereadString(feedback, "blockReason") != "" {
+			return true, nil
+		}
+		for _, candidate := range candidates {
+			obj, _ := candidate.(map[string]any)
+			if prereadString(obj, "finishReason") != "" {
+				return true, nil
+			}
+			content, _ := obj["content"].(map[string]any)
+			parts, _ := content["parts"].([]any)
+			for _, part := range parts {
+				value, _ := part.(map[string]any)
+				// 空白也是有效生成文本，不能因 TrimSpace 而丢掉提交信号。
+				text, _ := value["text"].(string)
+				if _, ok := value["functionCall"].(map[string]any); ok || text != "" {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
 	case "openai-responses":
 		switch prereadString(data, "type") {
 		case "response.created", "response.in_progress":
@@ -278,6 +304,50 @@ func anthropicStreamError(data map[string]any, raw []byte) *UpstreamStreamError 
 		e.Message = "Anthropic 上游流式响应失败"
 	}
 	e.Status = upstreamStreamStatus(e.Type, "")
+	return e
+}
+
+// geminiStreamError 优先采用合法 HTTP 整数码，否则按 Google RPC 状态映射。
+func geminiStreamError(obj map[string]any, raw []byte) *UpstreamStreamError {
+	status := prereadString(obj, "status")
+	e := &UpstreamStreamError{Raw: raw, Type: status, Code: status, Message: prereadString(obj, "message")}
+	if e.Type == "" {
+		e.Type = "error"
+	}
+	code := 0
+	switch value := obj["code"].(type) {
+	case int:
+		if value >= 400 && value <= 599 {
+			code = value
+		}
+	case float64:
+		if value >= 400 && value <= 599 && value == float64(int(value)) {
+			code = int(value)
+		}
+	}
+	if code != 0 {
+		e.Status = code
+		e.Code = strconv.Itoa(code)
+		return e
+	}
+	switch status {
+	case "RESOURCE_EXHAUSTED":
+		e.Status = http.StatusTooManyRequests
+	case "UNAVAILABLE":
+		e.Status = http.StatusServiceUnavailable
+	case "DEADLINE_EXCEEDED":
+		e.Status = http.StatusGatewayTimeout
+	case "INTERNAL":
+		e.Status = http.StatusInternalServerError
+	case "UNAUTHENTICATED":
+		e.Status = http.StatusUnauthorized
+	case "PERMISSION_DENIED":
+		e.Status = http.StatusForbidden
+	case "INVALID_ARGUMENT":
+		e.Status = http.StatusBadRequest
+	default:
+		e.Status = http.StatusBadGateway
+	}
 	return e
 }
 

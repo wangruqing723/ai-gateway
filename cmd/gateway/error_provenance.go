@@ -72,6 +72,6 @@ func finalizeErrorProvenance(record *metrics.RequestLog, request *http.Request) 
 			record.ErrorCategory = "client_disconnected"
 		}
 		_, token, _ := strings.Cut(request.Header.Get("Authorization"), " ")
-		record.Error = proxy.SanitizeDiagnostic(record.Error, request.Header.Get("x-api-key"), token)
+		record.Error = proxy.SanitizeDiagnostic(record.Error, request.Header.Get("x-api-key"), request.Header.Get("x-goog-api-key"), token)
 	}
 }
