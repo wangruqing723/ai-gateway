@@ -17,6 +17,143 @@ import (
 	"ai-gateway/internal/providerhealth"
 )
 
+func TestProviderModelsFormatValidationBeforeNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name, authType, format, provider string
+		status                           int
+	}{
+		{"非法协议", "", "unknown", "models", http.StatusBadRequest},
+		{"空格不是继承", "", "%20", "models", http.StatusBadRequest},
+		{"OAuth拒绝跨协议", "chatgptOAuth", "gemini", "models", http.StatusBadRequest},
+		{"不存在保持404", "", "unknown", "missing", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+			}))
+			defer upstream.Close()
+			srv := newBoundaryTestServer()
+			srv.cfg = &config.Config{Providers: map[string]*config.Provider{"models": {
+				Format: "openai-responses", AuthType: tc.authType, BaseURL: upstream.URL, APIKey: "test-key",
+			}}}
+			rec := httptest.NewRecorder()
+			srv.handleProviderModels(rec, httptest.NewRequest(http.MethodGet, "/api/providers/models?provider="+tc.provider+"&format="+tc.format, nil))
+			if rec.Code != tc.status || calls.Load() != 0 {
+				t.Fatalf("响应=%d/%s，出网次数=%d", rec.Code, rec.Body.String(), calls.Load())
+			}
+		})
+	}
+}
+
+func TestProviderModelsFormatOverrideIsolation(t *testing.T) {
+	var received []http.Header
+	var paths []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = append(received, r.Header.Clone())
+		paths = append(paths, r.URL.RequestURI())
+		if r.ContentLength > 0 {
+			t.Error("模型查询不应发送全局请求体")
+		}
+		if r.URL.Path == "/v1beta/models" {
+			if r.URL.Query().Get("pageToken") == "next" {
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-second","supportedGenerationMethods":["generateContent"]}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-first","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"next"}`))
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"default-model"}]}`))
+	}))
+	defer upstream.Close()
+	provider := &config.Provider{Format: "openai", BaseURL: upstream.URL, APIKey: "test-key", UserAgent: "provider-agent",
+		ExtraHeaders: map[string]string{"X-Provider-Only": "private"}, ExtraBody: map[string]any{"private": true}}
+	disabled := false
+	srv := newBoundaryTestServer()
+	srv.cfg = &config.Config{
+		Providers:       map[string]*config.Provider{"models": provider},
+		GlobalUserAgent: &config.GlobalUserAgents{Gemini: "gemini-global-agent"},
+		GlobalUpstreamExtras: &config.GlobalUpstreamExtras{Gemini: &config.UpstreamExtras{
+			Headers: map[string]string{"X-Global": "gemini", "X-Disabled": "hidden"}, DisabledHeaders: []string{"X-Disabled"},
+			Body: map[string]any{"generationConfig": map[string]any{"temperature": 1}},
+		}},
+	}
+	srv.resolveHTTPClient = testClientResolver(upstream.Client())
+	for _, format := range []string{"", "openai", "gemini", "openai"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/providers/models?provider=models&format="+format, nil)
+		req.Header.Set("User-Agent", "browser-agent")
+		srv.handleProviderModels(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("协议 %q 响应=%d/%s", format, rec.Code, rec.Body.String())
+		}
+		if format == "gemini" && (!strings.Contains(rec.Body.String(), "gemini-first") || !strings.Contains(rec.Body.String(), "gemini-second") || strings.Contains(rec.Body.String(), "default-model")) {
+			t.Fatalf("跨协议目录或分页错误：%s", rec.Body.String())
+		}
+	}
+	if len(received) != 5 || paths[2] != "/v1beta/models" || paths[3] != "/v1beta/models?pageToken=next" {
+		t.Fatalf("实际查询路径=%v", paths)
+	}
+	for index, headers := range received {
+		if index == 2 || index == 3 {
+			if headers.Get("User-Agent") != "gemini-global-agent" || headers.Get("X-Global") != "gemini" || headers.Get("X-Provider-Only") != "" || headers.Get("X-Disabled") != "" || headers.Get("X-Goog-Api-Key") != "test-key" || headers.Get("Authorization") != "" {
+				t.Fatalf("跨协议请求头隔离失败：%v", headers)
+			}
+		} else if headers.Get("User-Agent") != "provider-agent" || headers.Get("X-Provider-Only") != "private" || headers.Get("Authorization") != "Bearer test-key" || headers.Get("X-Global") != "" {
+			t.Fatalf("默认／同协议行为变化：%v", headers)
+		}
+	}
+	srv.cfg.GlobalUserAgentEnabled = &config.GlobalUserAgentEnablement{Gemini: &disabled}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/providers/models?provider=models&format=gemini", nil)
+	req.Header.Set("User-Agent", "browser-agent")
+	srv.handleProviderModels(rec, req)
+	if rec.Code != http.StatusOK || received[len(received)-1].Get("User-Agent") != "Go-http-client/1.1" {
+		t.Fatalf("禁用全局 UA 后不应转发浏览器 UA：%d，%v", rec.Code, received[len(received)-1])
+	}
+	p, err := srv.providerModelsSnapshot("models", "gemini")
+	if err != nil || p.UserAgent != "" || len(p.ExtraBody) != 0 {
+		t.Fatalf("跨协议快照没有隔离请求体或遵守 UA 开关：%+v，%v", p, err)
+	}
+	if provider.Format != "openai" || provider.UserAgent != "provider-agent" || provider.ExtraBody["private"] != true || provider.ExtraHeaders["X-Provider-Only"] != "private" {
+		t.Fatalf("查询修改了保存配置：%+v", provider)
+	}
+	if providerCatalogConnection(provider) == providerCatalogConnection(p) {
+		t.Fatal("不同有效协议的目录连接指纹不应相同")
+	}
+}
+
+func TestProviderModelsOverrideSharesKeyCooldown(t *testing.T) {
+	var received []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = append(received, r.Header.Get("X-Api-Key"))
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer upstream.Close()
+	provider := modelsTestProvider(upstream.URL)
+	cfg := &config.Config{Providers: map[string]*config.Provider{"models": provider}}
+	pool := keypool.New(nil)
+	pool.Reconcile(cfg)
+	primary, _ := pool.Select("models", provider, nil)
+	if primary == nil {
+		t.Fatal("未取得首个密钥")
+	}
+	pool.Report(primary, http.StatusTooManyRequests, time.Minute)
+	srv := newBoundaryTestServer()
+	srv.cfg = cfg
+	srv.keyPool = pool
+	srv.resolveHTTPClient = testClientResolver(upstream.Client())
+	rec := httptest.NewRecorder()
+	srv.handleProviderModels(rec, httptest.NewRequest(http.MethodGet, "/api/providers/models?provider=models&format=anthropic", nil))
+	if rec.Code != http.StatusBadGateway || !reflect.DeepEqual(received, []string{"models-backup-test-secret"}) {
+		t.Fatalf("跨协议查询未共享冷却：%d/%s，密钥=%v", rec.Code, rec.Body.String(), received)
+	}
+	backup, _ := pool.Select("models", provider, nil)
+	if backup == nil || backup.Key.ID != "backup" {
+		t.Fatalf("查询失败不得更新冷却或重置原有冷却：%+v", backup)
+	}
+}
+
 func TestProviderModelsUsesBackupAfterPrimary401(t *testing.T) {
 	var received []string
 	var receivedMu sync.Mutex

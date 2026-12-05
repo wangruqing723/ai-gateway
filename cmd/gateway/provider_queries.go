@@ -221,6 +221,31 @@ func (s *server) providerQuerySnapshot(name string) (*config.Provider, string) {
 	return cloneQueryProvider(s.cfg.Providers[name]), s.revision
 }
 
+// providerModelsSnapshot 在同一保存快照内解析查询协议及其全局默认项。
+// 仅跨协议查询使用全局 UA／请求头，保留原有提供商查询行为，不使用浏览器 UA。
+func (s *server) providerModelsSnapshot(name, format string) (*config.Provider, error) {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.cfg == nil || s.cfg.Providers[name] == nil {
+		return nil, nil
+	}
+	original := s.cfg.Providers[name]
+	if err := config.ValidateProviderFormatOverride(original, format); err != nil {
+		return nil, err
+	}
+	p := cloneQueryProvider(config.ProviderWithFormat(original, format))
+	if p.Format != original.Format {
+		p.UserAgent = s.cfg.GlobalUserAgentForFormat(p.Format)
+		if extras := s.cfg.GlobalUpstreamExtras.ForFormat(p.Format); extras != nil {
+			p.ExtraHeaders = make(map[string]string)
+			for key, value := range extras.ActiveHeaders() {
+				p.ExtraHeaders[key] = value
+			}
+		}
+	}
+	return p, nil
+}
+
 func (s *server) providerCatalogCurrent(name, connection string) bool {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()

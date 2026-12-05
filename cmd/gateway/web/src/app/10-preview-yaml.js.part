@@ -242,6 +242,7 @@
                             r.targets.forEach((t) => {
                                 base.push(`      - provider: ${t.provider || ''}`);
                                 base.push(`        model: "${t.model || ''}"`);
+                                if (t.format) base.push(`        format: ${t.format}`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
                                 if (t.contextWindow != null) base.push(`        contextWindow: ${t.contextWindow}`);

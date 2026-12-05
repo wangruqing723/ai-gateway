@@ -207,6 +207,8 @@ type KeyCooldown struct {
 
 // Provider 上游 provider 定义
 type Provider struct {
+	// RuntimeSource 保留请求级协议视图对应的已保存配置，仅用于共享运行资源身份。
+	RuntimeSource *Provider        `yaml:"-" json:"-"`
 	Balance       *ProviderBalance `yaml:"balance,omitempty" json:"balance,omitempty"`
 	ModelCatalog  *ModelCatalog    `yaml:"modelCatalog,omitempty" json:"modelCatalog,omitempty"`
 	Name          string           `yaml:"-" json:"name,omitempty"` // 运行时填充（map 的 key）
@@ -544,6 +546,8 @@ type Vision struct {
 type Target struct {
 	Provider string `yaml:"provider" json:"provider"`
 	Model    string `yaml:"model" json:"model"`
+	// Format 覆盖提供商默认上游协议；空值继承，且不参与候选身份去重。
+	Format string `yaml:"format,omitempty" json:"format,omitempty"`
 	// TimeoutMode 覆盖 route.timeoutMode；省略时继承。
 	TimeoutMode string `yaml:"timeoutMode,omitempty" json:"timeoutMode,omitempty"`
 	// MaxTokens 覆盖该目标的输出上限，nil 表示不覆盖。优先级 target > route > provider。
@@ -2044,6 +2048,39 @@ func validateRoute(c *Config, r *Route) error {
 	return nil
 }
 
+// ValidateProviderFormatOverride 校验可选上游协议覆盖；provider 为 nil 时只校验枚举，供迁移片段复用。
+func ValidateProviderFormatOverride(provider *Provider, format string) error {
+	if format == "" {
+		return nil
+	}
+	if format != "anthropic" && format != "openai" && format != "openai-responses" && format != "gemini" {
+		return fmt.Errorf("format 须为 anthropic、openai、openai-responses 或 gemini")
+	}
+	if provider != nil && provider.AuthType == "chatgptOAuth" && format != "openai-responses" {
+		return fmt.Errorf("format 必须为 openai-responses 才能使用 ChatGPT OAuth")
+	}
+	return nil
+}
+
+// ProviderWithFormat 返回请求级提供商值拷贝；跨协议时不继承提供商的协议私有扩展。
+// 保留的 map 与其他引用字段只读共享，调用方不得就地修改共享配置。
+func ProviderWithFormat(provider *Provider, format string) *Provider {
+	if provider == nil {
+		return nil
+	}
+	view := *provider
+	if view.RuntimeSource == nil {
+		view.RuntimeSource = provider
+	}
+	if format != "" && format != provider.Format {
+		view.Format = format
+		view.ExtraBody = nil
+		view.ExtraHeaders = nil
+		view.UserAgent = ""
+	}
+	return &view
+}
+
 // validateRouteTargets 校验单条路由的目标写法：单目标（provider/model）与多目标（targets）互斥。
 func validateRouteTargets(c *Config, r *Route) error {
 	hasSingle := strings.TrimSpace(r.Provider) != ""
@@ -2084,10 +2121,16 @@ func validateRouteTargets(c *Config, r *Route) error {
 		if strings.TrimSpace(t.Provider) == "" {
 			return fmt.Errorf("route %q.targets[%d] 缺少 provider 字段", r.Match, i)
 		}
+		var provider *Provider
 		if c != nil {
-			if _, ok := c.Providers[t.Provider]; !ok {
+			var ok bool
+			provider, ok = c.Providers[t.Provider]
+			if !ok {
 				return fmt.Errorf("route %q.targets[%d] 引用了未定义的 provider: %s", r.Match, i, t.Provider)
 			}
+		}
+		if err := ValidateProviderFormatOverride(provider, t.Format); err != nil {
+			return fmt.Errorf("route %q.targets[%d].%w", r.Match, i, err)
 		}
 		if strings.TrimSpace(t.Model) == "" {
 			return fmt.Errorf("route %q.targets[%d] 缺少 model 字段", r.Match, i)

@@ -448,6 +448,10 @@ func credentialHash(value string) string {
 }
 
 func connectionFingerprint(provider *config.Provider) string {
+	// 请求级协议覆盖不改变密钥冷却身份；配置变更仍按保存配置的连接指纹隔离。
+	if provider.RuntimeSource != nil {
+		provider = provider.RuntimeSource
+	}
 	keys := make([]string, 0, len(provider.ExtraHeaders))
 	for key := range provider.ExtraHeaders {
 		keys = append(keys, key)

@@ -96,6 +96,8 @@
                                     model: pick(t, 'model', 'Model') || '',
                                     localRetry: this.normalizeLocalRetry(pick(t, 'localRetry', 'LocalRetry'), true)
                                 };
+                                const targetFormat = pick(t, 'format', 'Format');
+                                if (targetFormat) tgt.format = targetFormat;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
                                 if (targetTimeoutMode) tgt.timeoutMode = targetTimeoutMode;
                                 const tMax = pick(t, 'maxTokens', 'MaxTokens') ?? null;

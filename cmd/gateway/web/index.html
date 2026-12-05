@@ -535,6 +535,7 @@
                                                                           :title="'点击修改模型名（当前: ' + (target.model || '沿用请求模型') + '）'"
                                                                           x-text="target.model || '(沿用)'"></span>
                                                                 </template>
+                                                                <span x-show="target.format && !isInlineModel(index, ti)" x-cloak class="text-xs text-cyan" x-text="target.format" title="候选上游协议覆盖"></span>
 
                                                                 <!-- 模型就地编辑态 -->
                                                                 <template x-if="isInlineModel(index, ti)">
@@ -3700,6 +3701,7 @@
                                     </div>
 
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
+                                        <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
                                             <span class="mx-1 text-line">·</span>
@@ -3716,6 +3718,29 @@
                                     <!-- 候选级参数调优展开区 (Limits Open) -->
                                     <div x-show="target.limitsOpen" x-transition x-cloak :id="'route-target-limits-' + ti"
                                          class="mt-3 border-t border-line/60 pt-3">
+                                        <fieldset class="mb-3">
+                                            <legend class="mb-1 text-xs text-muted">
+                                                候选上游协议
+                                                <button type="button" class="btn btn-ghost px-2 py-1 text-xs" aria-label="候选上游协议说明" aria-describedby="immediate-tooltip"
+                                                        data-tip="未设置时使用 Provider 默认协议；显式选择同协议仍保留 Provider 配置。&#10;跨协议不继承 Provider 手填请求体扩展、额外请求头及 UA；路由／候选参数需自行确保兼容。&#10;模型查询使用已保存 Provider 的连接信息与当前候选协议，不改变已填模型名。&#10;健康或目录查询成功不保证模型生成可用，可用已保存候选调试确认。&#10;ChatGPT OAuth 仅支持 openai-responses。"
+                                                        @mouseenter="showTip($el.dataset.tip, $event)" @mouseleave="hideTip()"
+                                                        @focus="showTip($el.dataset.tip, $event)" @blur="hideTip()"
+                                                        @click="showTip($el.dataset.tip, $event)" @keydown.escape.stop="hideTip()">Tips</button>
+                                            </legend>
+                                            <div class="flex flex-wrap items-center gap-3">
+                                                <template x-for="format in ['anthropic', 'openai', 'openai-responses', 'gemini']" :key="format">
+                                                    <label class="flex items-center gap-1 text-xs">
+                                                        <input type="radio" :name="'route-target-format-' + target._id" :value="format"
+                                                               x-model="target.format" @change="onRouteTargetFormatChange(ti)"
+                                                               :disabled="targetFormatInfo(target).oauth && format !== 'openai-responses'">
+                                                        <span x-text="format"></span>
+                                                    </label>
+                                                </template>
+                                                <button type="button" @click="target.format = ''; onRouteTargetFormatChange(ti)" :disabled="!target.format"
+                                                        class="btn btn-ghost px-2 py-1 text-xs disabled:opacity-40">清除覆盖</button>
+                                            </div>
+                                            <p class="mt-1 text-xs text-muted" x-text="targetFormatInfo(target).summary"></p>
+                                        </fieldset>
                                         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                             <label :for="'route-target-timeout-mode-' + ti" class="block">
                                                 <span class="mb-1 block text-xs text-muted">超时模式</span>
@@ -5206,6 +5231,27 @@
     <script>
         function gatewayApp() {
             return {
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  �_�f{_{
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
+    Mac OS X            	   2   q      �                                      ATTR       �   �                     �     com.apple.provenance  =��m�ބ�
                 providerBalances: {},
                 providerBalanceResults: {},
                 providerBalancesSupported: true,
@@ -5872,6 +5918,8 @@
                                     model: pick(t, 'model', 'Model') || '',
                                     localRetry: this.normalizeLocalRetry(pick(t, 'localRetry', 'LocalRetry'), true)
                                 };
+                                const targetFormat = pick(t, 'format', 'Format');
+                                if (targetFormat) tgt.format = targetFormat;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
                                 if (targetTimeoutMode) tgt.timeoutMode = targetTimeoutMode;
                                 const tMax = pick(t, 'maxTokens', 'MaxTokens') ?? null;
@@ -8392,6 +8440,7 @@
                             r.targets.forEach((t) => {
                                 base.push(`      - provider: ${t.provider || ''}`);
                                 base.push(`        model: "${t.model || ''}"`);
+                                if (t.format) base.push(`        format: ${t.format}`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
                                 if (t.contextWindow != null) base.push(`        contextWindow: ${t.contextWindow}`);
@@ -10773,7 +10822,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '')),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '')),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -10805,7 +10854,7 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '')),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '')),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
@@ -10833,9 +10882,9 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '') {
+                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '') {
                     const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                    return { _id: ++this._routeTargetSeq, provider, model, format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -10958,6 +11007,7 @@
                     if (this.numOrNull(t.maxTokens) !== null) n++;
                     if (this.numOrNull(t.contextWindow) !== null) n++;
                     if (t.timeoutMode) n++;
+                    if (t.format) n++;
                     if (this.localRetryHasValue(t.localRetry)) n++;
                     if ((t.extraBody || []).some((r) => (r?.key || '').trim())) n++;
                     return n;
@@ -10975,6 +11025,17 @@
                 onRouteTargetProviderChange(ti) {
                     const target = this.routeForm.targets[ti];
                     if (target && this.modelPicker.key === 't:' + target._id) this.resetModelPicker();
+                },
+
+                targetFormatInfo(target) {
+                    const provider = this.config.providers?.[target?.provider];
+                    const effective = target?.format || provider?.format || 'anthropic';
+                    return { effective, oauth: provider?.authType === 'chatgptOAuth',
+                        summary: target?.format ? `上游协议：${target.format}（候选覆盖）` : `未设置，使用提供商默认协议（${effective}）` };
+                },
+
+                onRouteTargetFormatChange(ti) {
+                    this.onRouteTargetProviderChange(ti);
                 },
 
                 // 同 onRouteTargetProviderChange 的理由，作用于视觉字段。
@@ -11022,14 +11083,18 @@
 
                 // 已保存 Provider 的统一目录入口；普通目录保留一天浏览器缓存，OAuth 只用服务端身份缓存。
                 // 失败只给固定安全提示，保持手填值；显式刷新携带 revision，不查询草稿。
-                async fetchModelsFor(providerName, refresh = false, signal, savedOnly = false) {
+                async fetchModelsFor(providerName, refresh = false, signal, savedOnly = false, format = null) {
                     const getProvider = () => savedOnly ? this._debugConfigSnapshot?.providers?.[providerName]
                         : (this.activeTab === 'debug' && this._debugConfigSnapshot?.providers?.[providerName]) || this.config.providers?.[providerName];
                     const provider = getProvider();
                     if (!provider) return { models: null, message: '找不到这个 Provider，请先保存配置' };
                     const identity = JSON.stringify([this.revision, provider]);
                     const oauth = provider.authType === 'chatgptOAuth';
-                    const cacheKey = 'gw.models|' + [providerName, provider.baseUrl, provider.format].join('|');
+                    const effectiveFormat = format || provider.format;
+                    if (format !== null && (!['anthropic', 'openai', 'openai-responses', 'gemini'].includes(effectiveFormat) || (oauth && effectiveFormat !== 'openai-responses'))) {
+                        return { models: null, message: '候选上游协议无效；ChatGPT OAuth 仅支持 openai-responses' };
+                    }
+                    const cacheKey = 'gw.models|' + [providerName, provider.baseUrl, effectiveFormat].join('|');
                     const empty = '上游返回了空的模型列表，可直接输入模型名';
                     if (!oauth && !refresh) {
                         const cached = this.readModelCache(cacheKey);
@@ -11037,8 +11102,10 @@
                     }
                     try {
                         if (refresh && !savedOnly && this.isDirty()) return { models: null, message: '请先保存配置，再刷新已保存提供商的目录；手填值保留' };
-                        const res = await fetch(refresh ? '/api/providers/models/refresh' : `/api/providers/models?provider=${encodeURIComponent(providerName)}`,
-                            refresh ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: providerName, revision: this.revision }), signal } : { signal, cache: 'no-store' });
+                        const candidateQuery = format !== null;
+                        const url = `/api/providers/models?provider=${encodeURIComponent(providerName)}` + (candidateQuery ? `&format=${encodeURIComponent(effectiveFormat)}` : '');
+                        const res = await fetch(refresh && !candidateQuery ? '/api/providers/models/refresh' : url,
+                            refresh && !candidateQuery ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: providerName, revision: this.revision }), signal } : { signal, cache: 'no-store' });
                         if (!res.ok) return { models: null, message: `模型目录查询失败（HTTP ${res.status}），可继续手动填写` };
                         const data = await res.json();
                         const currentProvider = getProvider();
@@ -11102,9 +11169,12 @@
 
                 async openModelPicker(key, provider, value, refresh = false) {
                     const current = this.modelPicker;
-                    if (current.key !== key || JSON.stringify(current.provider) !== JSON.stringify(provider)) {
+                    const target = key.startsWith('t:') ? this.routeForm.targets.find(t => 't:' + t._id === key) : null;
+                    const format = target ? (target.format || '') : null;
+                    const effectiveFormat = target ? (format || this._debugConfigSnapshot?.providers?.[provider]?.format) : null;
+                    if (current.key !== key || current.format !== effectiveFormat || JSON.stringify(current.provider) !== JSON.stringify(provider)) {
                         this._modelPickerController?.abort();
-                        this.modelPicker = { key, provider, models: [], loading: false, message: '', open: true, active: -1, typed: false, token: current.token + 1 };
+                        this.modelPicker = { key, provider, format: effectiveFormat, models: [], loading: false, message: '', open: true, active: -1, typed: false, token: current.token + 1 };
                     } else {
                         current.open = true;
                     }
@@ -11121,7 +11191,7 @@
                         picker.loading = true;
                         picker.message = '';
                         try {
-                            const { models, message } = await (provider?.type === 'account' ? this.fetchChatGPTAccountModels(provider.accountId, refresh, controller.signal) : this.fetchModelsFor(provider, refresh, controller.signal, refresh && key.startsWith('t:')));
+                            const { models, message } = await (provider?.type === 'account' ? this.fetchChatGPTAccountModels(provider.accountId, refresh, controller.signal) : this.fetchModelsFor(provider, refresh, controller.signal, !!target, format));
                             if (controller.signal.aborted || this.modelPicker.token !== token) return;
                             if (models !== null) this.modelPicker.models = models;
                             this.modelPicker.message = message;
@@ -11263,6 +11333,7 @@
                             localRetry: this.localRetryPayload(t.localRetry, true)
                         };
                         if (t.timeoutMode) out.timeoutMode = t.timeoutMode;
+                        if (t.format) out.format = t.format;
                         // 只在真配了才落盘：*int 字段带 null 进 yaml 会落一行 maxTokens: null，
                         // 后端解成 nil 虽无害，但预览和磁盘上多出一堆噪音。
                         const max = this.numOrNull(t.maxTokens);
@@ -11281,6 +11352,11 @@
                     // 后端拒绝完全重复的 (provider, model) 对，这里先挡一层
                     const seen = new Set();
                     for (const t of targets) {
+                        const info = this.targetFormatInfo(t);
+                        if (!['anthropic', 'openai', 'openai-responses', 'gemini'].includes(info.effective) || (info.oauth && info.effective !== 'openai-responses')) {
+                            this.showStatus('候选上游协议无效；ChatGPT OAuth 仅支持 openai-responses', 'error');
+                            return;
+                        }
                         const key = t.provider + '\u0000' + t.model;
                         if (seen.has(key)) {
                             this.showStatus(`候选重复: ${t.provider} / ${t.model}`, 'error');
@@ -11301,7 +11377,8 @@
                     }
 
                     // 单候选沿用 provider/model 写法，避免把用户配置擅自改成 targets 形态
-                    const route = targets.length === 1
+                    const flattenTarget = targets.length === 1 && !targets[0].format;
+                    const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
                     if (this.routeForm.enabled === false) route.enabled = false;
@@ -11315,15 +11392,15 @@
                     // quotaAware 同 strategy：只对多候选有效，单候选写 true 会被后端拒绝。
                     if (targets.length > 1 && this.routeForm.quotaAware === true) route.quotaAware = true;
                     // 单候选写法会折叠 target；保留更具体的 target 超时模式，否则继承 route。
-                    const timeoutMode = targets.length === 1
+                    const timeoutMode = flattenTarget
                         ? (targets[0].timeoutMode || this.routeForm.timeoutMode)
                         : this.routeForm.timeoutMode;
                     if (timeoutMode) route.timeoutMode = timeoutMode;
                     // 多候选保留路由级默认与每个候选覆盖；单候选采用扁平 provider/model 形状，
                     // 因此按字段把 target 值合入 route，target 非空值优先，空值继续继承 route。
                     const routeLocalRetry = this.localRetryPayload(this.routeForm.localRetry, true);
-                    const targetLocalRetry = targets.length === 1 ? targets[0].localRetry : undefined;
-                    const mergedLocalRetry = targets.length === 1
+                    const targetLocalRetry = flattenTarget ? targets[0].localRetry : undefined;
+                    const mergedLocalRetry = flattenTarget
                         ? this.localRetryPayload({
                             mode: targetLocalRetry?.mode ?? routeLocalRetry?.mode ?? '',
                             maxRetries: targetLocalRetry?.maxRetries ?? routeLocalRetry?.maxRetries ?? null,
@@ -11334,13 +11411,13 @@
                     // 路由级 maxTokens 同样只在配了时才落盘。
                     // 单候选写法（provider/model）下 targets 数组不落盘，候选级的值会随之丢失，
                     // 所以把它折进路由级——两者在单候选下语义完全等价，优先取候选级（更具体）。
-                    const routeMaxTokens = targets.length === 1 && targets[0].maxTokens != null
+                    const routeMaxTokens = flattenTarget && targets[0].maxTokens != null
                         ? targets[0].maxTokens
                         : this.numOrNull(this.routeForm.maxTokens);
                     if (routeMaxTokens !== null) route.maxTokens = routeMaxTokens;
                     // 单候选没有 targets 数组，候选级窗口折进路由级后语义不变；多候选则保留
                     // 各 target 的窗口覆盖，并另外保留路由级窗口作为中间层。
-                    const routeContextWindow = targets.length === 1 && targets[0].contextWindow != null
+                    const routeContextWindow = flattenTarget && targets[0].contextWindow != null
                         ? targets[0].contextWindow
                         : this.numOrNull(this.routeForm.contextWindow);
                     if (routeContextWindow !== null) route.contextWindow = routeContextWindow;
@@ -11349,7 +11426,7 @@
                     // 各 target 的覆盖已随 targets 数组一并落盘。
                     const routeExtraForm = this.rowsToBody(this.routeForm.extraBody);
                     let routeExtraBody = routeExtraForm;
-                    if (targets.length === 1 && targets[0].extraBody) {
+                    if (flattenTarget && targets[0].extraBody) {
                         routeExtraBody = Object.assign({}, routeExtraForm || {}, targets[0].extraBody);
                     }
                     if (routeExtraBody && Object.keys(routeExtraBody).length) route.extraBody = routeExtraBody;
@@ -11596,7 +11673,10 @@
                     this.inlineModel.modelsLoading = true;
                     this.inlineModel.message = '';
                     try {
-                        const { models, message } = await this.fetchModelsFor(provider, refresh, controller.signal, refresh && this.inlineModel.targetIndex !== 'v');
+                        const state = this.inlineModel;
+                        const candidate = state.targetIndex !== 'v';
+                        const target = this.routeTargets(this.config?.routes?.[state.routeIndex])[state.targetIndex];
+                        const { models, message } = await this.fetchModelsFor(provider, refresh, controller.signal, candidate, candidate ? (target?.format || '') : null);
                         // 取消、换格或换身份后丢弃迟到结果，不能覆盖新输入。
                         if (controller.signal.aborted || this.inlineModel.token !== token) return;
                         if (models !== null) this.inlineModel.models = models;

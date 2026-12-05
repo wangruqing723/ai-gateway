@@ -118,8 +118,8 @@ func CandidateForProvider(provider *config.Provider, model string) Candidate {
 }
 
 func buildCandidate(target config.Target, route config.Route, provider *config.Provider, upstreamModel, oneMMarker string, hasOneM bool) Candidate {
-	// 复制 Provider，避免并发请求修改共享指针字段（如 APIKey）。
-	pCopy := *provider
+	// 先形成有效协议视图，再合并扩展，避免跨协议重新带入提供商私有字段。
+	pCopy := config.ProviderWithFormat(provider, target.Format)
 	targetModel := target.Model
 	if targetModel == "" {
 		targetModel = upstreamModel
@@ -136,12 +136,12 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 	localRetryMax, localRetryIntervalMs := resolveLocalRetry(target, route, provider)
 	localRetryMode := resolveLocalRetryMode(target, route)
 	return Candidate{
-		Provider:             &pCopy,
+		Provider:             pCopy,
 		TargetModel:          targetModel,
 		TimeoutMode:          resolveTimeoutMode(target, route),
 		MaxTokens:            resolveMaxTokens(target, route, provider),
 		ContextWindow:        contextWindow,
-		ExtraBody:            resolveExtraBody(target, route, provider),
+		ExtraBody:            resolveExtraBody(target, route, pCopy),
 		LocalRetryMax:        localRetryMax,
 		LocalRetryIntervalMs: localRetryIntervalMs,
 		LocalRetryMode:       localRetryMode,

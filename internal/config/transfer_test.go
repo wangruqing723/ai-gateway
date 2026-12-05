@@ -12,6 +12,71 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestTargetFormatValidationAndTransfer(t *testing.T) {
+	for _, format := range []string{"", "anthropic", "openai", "openai-responses", "gemini", "unknown", " openai"} {
+		t.Run(format, func(t *testing.T) {
+			current := transferTestConfig(t)
+			current.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", Format: format}}}}
+			data, err := yaml.Marshal(current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = DecodeAndValidate(data)
+			invalid := format == "unknown" || format == " openai"
+			if (err != nil) != invalid {
+				t.Fatalf("配置校验结果错误：%v", err)
+			}
+			if invalid {
+				if err := validateRoute(nil, &current.Routes[0]); err == nil {
+					t.Fatal("迁移片段未校验非法协议")
+				}
+				return
+			}
+			data, err = ExportTransfer(current, TransferExportRequest{Scope: "all"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := PlanTransfer(transferTestConfig(t), data, TransferOptions{Mode: "replace"}, nil)
+			if err != nil || !plan.CanApply {
+				t.Fatalf("迁移失败：%v %#v", err, plan)
+			}
+			if got := plan.Config.Routes[0].Targets[0].Format; got != format {
+				t.Fatalf("迁移丢失协议：%q != %q", got, format)
+			}
+			encoded, err := json.Marshal(plan.Config.Routes[0].Targets[0])
+			if err != nil || (bytes.Contains(encoded, []byte(`"format"`)) != (format != "")) {
+				t.Fatalf("JSON 可选字段不正确：%s %v", encoded, err)
+			}
+		})
+	}
+}
+
+func TestTargetFormatOAuthAndDuplicateIdentity(t *testing.T) {
+	provider := &Provider{Format: "openai-responses", AuthType: "chatgptOAuth"}
+	for _, format := range []string{"", "openai-responses", "anthropic", "openai", "gemini", "unknown"} {
+		route := Route{Match: "*", Targets: []Target{{Provider: "oauth", Model: "m", Format: format}}}
+		cfg := &Config{Providers: map[string]*Provider{"oauth": provider}}
+		err := validateRouteTargets(cfg, &route)
+		if (err != nil) != (format != "" && format != "openai-responses") {
+			t.Fatalf("OAuth 协议 %q 校验错误：%v", format, err)
+		}
+	}
+	route := Route{Match: "*", Targets: []Target{{Provider: "p", Model: "m", Format: "openai"}, {Provider: "p", Model: "m", Format: "gemini"}}}
+	if err := validateRouteTargets(nil, &route); err == nil || !strings.Contains(err.Error(), "重复候选") {
+		t.Fatalf("协议改变了重复身份：%v", err)
+	}
+}
+
+func TestTransferTargetFormatChecksMergedOAuthProvider(t *testing.T) {
+	current := transferTestConfig(t)
+	current.Providers["oauth"] = &Provider{BaseURL: "https://chatgpt.com/backend-api/codex", Format: "openai-responses", AuthType: "chatgptOAuth", AccountID: "fake-account", MaxConcurrent: 5, MaxQueueWait: 30000}
+	content := transferTestBundle(t, nil, []Route{{Match: "new-*", Targets: []Target{{Provider: "oauth", Model: "m", Format: "gemini"}}}})
+	plan, err := PlanTransfer(current, content, TransferOptions{}, map[string]bool{"fake-account": true})
+	if err == nil && plan.CanApply {
+		t.Fatal("迁移合并后未校验 OAuth 协议限制")
+	}
+}
+
 func transferTestConfig(t *testing.T) *Config {
 	t.Helper()
 	cfg, err := DecodeAndValidate([]byte(validConfigYAML()))

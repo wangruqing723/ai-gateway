@@ -7,6 +7,57 @@ import (
 	"ai-gateway/internal/config"
 )
 
+func TestCandidateFormatOverrideIsolation(t *testing.T) {
+	for _, format := range []string{"", "anthropic", "openai", "openai-responses", "gemini"} {
+		t.Run(format, func(t *testing.T) {
+			cfg := baseConfig()
+			provider := cfg.Providers["alpha"]
+			provider.APIKey = "fake-key"
+			provider.Proxy = "http://proxy.invalid:8080"
+			provider.UserAgent = "private-agent"
+			provider.ExtraHeaders = map[string]string{"X-Private": "private"}
+			provider.ExtraBody = map[string]any{"provider_only": true, "priority": "provider"}
+			cfg.Routes = []config.Route{{Match: "*", ExtraBody: map[string]any{"route_only": true, "priority": "route"}, Targets: []config.Target{{Provider: "alpha", Model: "m", Format: format, ExtraBody: map[string]any{"priority": "target"}}}}}
+			candidate := MatchRoute("client", cfg).Candidates[0]
+			view := candidate.Provider
+			cross := format != "" && format != provider.Format
+			wantFormat := format
+			if wantFormat == "" {
+				wantFormat = provider.Format
+			}
+			if view == provider || view.Format != wantFormat || view.Name != provider.Name || view.BaseURL != provider.BaseURL || view.Proxy != provider.Proxy || view.APIKey != provider.APIKey || candidate.TargetModel != "m" {
+				t.Fatalf("有效视图未保留连接、身份或覆盖协议：%#v", view)
+			}
+			if cross {
+				if view.ExtraBody != nil || view.ExtraHeaders != nil || view.UserAgent != "" || candidate.ExtraBody["provider_only"] != nil {
+					t.Fatalf("跨协议带入提供商私有扩展：%#v %#v", view, candidate.ExtraBody)
+				}
+			} else if view.ExtraBody["provider_only"] != true || view.ExtraHeaders["X-Private"] != "private" || view.UserAgent != "private-agent" || candidate.ExtraBody["provider_only"] != true {
+				t.Fatal("继承或显式同协议丢失提供商扩展")
+			}
+			if candidate.ExtraBody["route_only"] != true || candidate.ExtraBody["priority"] != "target" {
+				t.Fatalf("路由和候选扩展优先级错误：%#v", candidate.ExtraBody)
+			}
+			view.APIKey = "request-only"
+			candidate.ExtraBody["priority"] = "request-only"
+			if provider.Format != "anthropic" || provider.APIKey != "fake-key" || provider.UserAgent != "private-agent" || provider.ExtraHeaders["X-Private"] != "private" || provider.ExtraBody["priority"] != "provider" || cfg.Routes[0].ExtraBody["priority"] != "route" || cfg.Routes[0].Targets[0].ExtraBody["priority"] != "target" {
+				t.Fatal("构造或修改请求级字段污染源配置")
+			}
+			isolated := CandidateForProvider(provider, "m")
+			if isolated.Provider.Format != "anthropic" || isolated.Provider.UserAgent != "private-agent" || isolated.ExtraBody["provider_only"] != true {
+				t.Fatal("候选协议影响提供商隔离调试")
+			}
+			if cross {
+				provider.Format = format
+				updated := MatchRoute("client", cfg).Candidates[0]
+				if updated.Provider.UserAgent != "private-agent" || updated.Provider.ExtraHeaders["X-Private"] != "private" || updated.ExtraBody["provider_only"] != true {
+					t.Fatal("提供商默认协议改变后未恢复同协议继承")
+				}
+			}
+		})
+	}
+}
+
 // baseConfig 构造带三个 provider 的最小配置，供候选顺序与隔离测试复用。
 func baseConfig() *config.Config {
 	return &config.Config{

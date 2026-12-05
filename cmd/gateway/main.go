@@ -3449,7 +3449,11 @@ func (s *server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "gateway_error", "缺少 provider 参数")
 		return
 	}
-	provider, _ := s.providerQuerySnapshot(name)
+	provider, err := s.providerModelsSnapshot(name, r.URL.Query().Get("format"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_provider_format", err.Error())
+		return
+	}
 	if provider == nil {
 		writeJSONError(w, http.StatusNotFound, "gateway_error", "未找到指定提供商")
 		return
