@@ -115,7 +115,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '')),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true)),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -147,7 +147,7 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '')),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true)),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
@@ -175,9 +175,9 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '') {
+                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false) {
                     const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -323,7 +323,7 @@
                 targetFormatInfo(target) {
                     const provider = this.config.providers?.[target?.provider];
                     const effective = target?.format || provider?.format || 'anthropic';
-                    return { effective, oauth: provider?.authType === 'chatgptOAuth',
+                    return { effective, crossFormat: !!target?.format && target.format !== provider?.format, oauth: provider?.authType === 'chatgptOAuth',
                         summary: target?.format ? `上游协议：${target.format}（候选覆盖）` : `未设置，使用提供商默认协议（${effective}）` };
                 },
 
@@ -376,7 +376,7 @@
 
                 // 已保存 Provider 的统一目录入口；普通目录保留一天浏览器缓存，OAuth 只用服务端身份缓存。
                 // 失败只给固定安全提示，保持手填值；显式刷新携带 revision，不查询草稿。
-                async fetchModelsFor(providerName, refresh = false, signal, savedOnly = false, format = null) {
+                async fetchModelsFor(providerName, refresh = false, signal, savedOnly = false, format = null, inheritProviderHeaders = false) {
                     const getProvider = () => savedOnly ? this._debugConfigSnapshot?.providers?.[providerName]
                         : (this.activeTab === 'debug' && this._debugConfigSnapshot?.providers?.[providerName]) || this.config.providers?.[providerName];
                     const provider = getProvider();
@@ -387,7 +387,8 @@
                     if (format !== null && (!['anthropic', 'openai', 'openai-responses', 'gemini'].includes(effectiveFormat) || (oauth && effectiveFormat !== 'openai-responses'))) {
                         return { models: null, message: '候选上游协议无效；ChatGPT OAuth 仅支持 openai-responses' };
                     }
-                    const cacheKey = 'gw.models|' + [providerName, provider.baseUrl, effectiveFormat].join('|');
+                    const inheritHeaders = effectiveFormat !== provider.format && inheritProviderHeaders === true;
+                    const cacheKey = 'gw.models|' + [providerName, provider.baseUrl, effectiveFormat, inheritHeaders ? 'inherit-headers' : 'default-headers'].join('|');
                     const empty = '上游返回了空的模型列表，可直接输入模型名';
                     if (!oauth && !refresh) {
                         const cached = this.readModelCache(cacheKey);
@@ -396,7 +397,7 @@
                     try {
                         if (refresh && !savedOnly && this.isDirty()) return { models: null, message: '请先保存配置，再刷新已保存提供商的目录；手填值保留' };
                         const candidateQuery = format !== null;
-                        const url = `/api/providers/models?provider=${encodeURIComponent(providerName)}` + (candidateQuery ? `&format=${encodeURIComponent(effectiveFormat)}` : '');
+                        const url = `/api/providers/models?provider=${encodeURIComponent(providerName)}` + (candidateQuery ? `&format=${encodeURIComponent(effectiveFormat)}&inheritProviderHeaders=${inheritHeaders}` : '');
                         const res = await fetch(refresh && !candidateQuery ? '/api/providers/models/refresh' : url,
                             refresh && !candidateQuery ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: providerName, revision: this.revision }), signal } : { signal, cache: 'no-store' });
                         if (!res.ok) return { models: null, message: `模型目录查询失败（HTTP ${res.status}），可继续手动填写` };
@@ -465,9 +466,10 @@
                     const target = key.startsWith('t:') ? this.routeForm.targets.find(t => 't:' + t._id === key) : null;
                     const format = target ? (target.format || '') : null;
                     const effectiveFormat = target ? (format || this._debugConfigSnapshot?.providers?.[provider]?.format) : null;
-                    if (current.key !== key || current.format !== effectiveFormat || JSON.stringify(current.provider) !== JSON.stringify(provider)) {
+                    const inheritHeaders = target?.inheritProviderHeaders === true;
+                    if (current.key !== key || current.inheritHeaders !== inheritHeaders || current.format !== effectiveFormat || JSON.stringify(current.provider) !== JSON.stringify(provider)) {
                         this._modelPickerController?.abort();
-                        this.modelPicker = { key, provider, format: effectiveFormat, models: [], loading: false, message: '', open: true, active: -1, typed: false, token: current.token + 1 };
+                        this.modelPicker = { key, provider, inheritHeaders, format: effectiveFormat, models: [], loading: false, message: '', open: true, active: -1, typed: false, token: current.token + 1 };
                     } else {
                         current.open = true;
                     }
@@ -484,7 +486,7 @@
                         picker.loading = true;
                         picker.message = '';
                         try {
-                            const { models, message } = await (provider?.type === 'account' ? this.fetchChatGPTAccountModels(provider.accountId, refresh, controller.signal) : this.fetchModelsFor(provider, refresh, controller.signal, !!target, format));
+                            const { models, message } = await (provider?.type === 'account' ? this.fetchChatGPTAccountModels(provider.accountId, refresh, controller.signal) : this.fetchModelsFor(provider, refresh, controller.signal, !!target, format, inheritHeaders));
                             if (controller.signal.aborted || this.modelPicker.token !== token) return;
                             if (models !== null) this.modelPicker.models = models;
                             this.modelPicker.message = message;
@@ -627,6 +629,8 @@
                         };
                         if (t.timeoutMode) out.timeoutMode = t.timeoutMode;
                         if (t.format) out.format = t.format;
+                        if (t.inheritProviderHeaders) out.inheritProviderHeaders = true;
+                        if (t.inheritProviderBody) out.inheritProviderBody = true;
                         // 只在真配了才落盘：*int 字段带 null 进 yaml 会落一行 maxTokens: null，
                         // 后端解成 nil 虽无害，但预览和磁盘上多出一堆噪音。
                         const max = this.numOrNull(t.maxTokens);
@@ -670,7 +674,7 @@
                     }
 
                     // 单候选沿用 provider/model 写法，避免把用户配置擅自改成 targets 形态
-                    const flattenTarget = targets.length === 1 && !targets[0].format;
+                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody;
                     const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
@@ -969,7 +973,7 @@
                         const state = this.inlineModel;
                         const candidate = state.targetIndex !== 'v';
                         const target = this.routeTargets(this.config?.routes?.[state.routeIndex])[state.targetIndex];
-                        const { models, message } = await this.fetchModelsFor(provider, refresh, controller.signal, candidate, candidate ? (target?.format || '') : null);
+                        const { models, message } = await this.fetchModelsFor(provider, refresh, controller.signal, candidate, candidate ? (target?.format || '') : null, target?.inheritProviderHeaders === true);
                         // 取消、换格或换身份后丢弃迟到结果，不能覆盖新输入。
                         if (controller.signal.aborted || this.inlineModel.token !== token) return;
                         if (models !== null) this.inlineModel.models = models;

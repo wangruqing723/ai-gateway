@@ -366,6 +366,10 @@ routes:
   #   targets:
   #     - provider: mimo
   #       model: "mimo-v2.5-pro"
+  #       format: openai            # 可选：覆盖默认上游协议；OAuth 只允许 openai-responses
+  #       inheritProviderHeaders: true # 跨协议继承提供商 UA 与额外头；默认 false
+  #       inheritProviderBody: false   # 跨协议继承提供商 extraBody；默认 false
+  #                                    # 同协议始终继承；体扩展需自行确保兼容
   #       maxTokens: 16384          # 候选级：只覆盖这一个候选，优先于路由级
   #       contextWindow: 200000     # 候选级：只覆盖这一个候选，优先级最高
   #       extraBody:                # 候选级：叠加/覆盖路由与上游的同名键

@@ -548,6 +548,9 @@ type Target struct {
 	Model    string `yaml:"model" json:"model"`
 	// Format 覆盖提供商默认上游协议；空值继承，且不参与候选身份去重。
 	Format string `yaml:"format,omitempty" json:"format,omitempty"`
+	// 跨协议时分别保留提供商的请求头（含 UA）与请求体扩展；同协议始终继承。
+	InheritProviderHeaders bool `yaml:"inheritProviderHeaders,omitempty" json:"inheritProviderHeaders,omitempty"`
+	InheritProviderBody    bool `yaml:"inheritProviderBody,omitempty" json:"inheritProviderBody,omitempty"`
 	// TimeoutMode 覆盖 route.timeoutMode；省略时继承。
 	TimeoutMode string `yaml:"timeoutMode,omitempty" json:"timeoutMode,omitempty"`
 	// MaxTokens 覆盖该目标的输出上限，nil 表示不覆盖。优先级 target > route > provider。
@@ -2065,6 +2068,11 @@ func ValidateProviderFormatOverride(provider *Provider, format string) error {
 // ProviderWithFormat 返回请求级提供商值拷贝；跨协议时不继承提供商的协议私有扩展。
 // 保留的 map 与其他引用字段只读共享，调用方不得就地修改共享配置。
 func ProviderWithFormat(provider *Provider, format string) *Provider {
+	return ProviderWithInheritance(provider, format, false, false)
+}
+
+// ProviderWithInheritance 按候选策略构造只读请求视图，不改变共享运行资源身份。
+func ProviderWithInheritance(provider *Provider, format string, inheritHeaders, inheritBody bool) *Provider {
 	if provider == nil {
 		return nil
 	}
@@ -2074,9 +2082,13 @@ func ProviderWithFormat(provider *Provider, format string) *Provider {
 	}
 	if format != "" && format != provider.Format {
 		view.Format = format
-		view.ExtraBody = nil
-		view.ExtraHeaders = nil
-		view.UserAgent = ""
+		if !inheritBody {
+			view.ExtraBody = nil
+		}
+		if !inheritHeaders {
+			view.ExtraHeaders = nil
+			view.UserAgent = ""
+		}
 	}
 	return &view
 }

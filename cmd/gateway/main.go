@@ -3449,7 +3449,15 @@ func (s *server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "gateway_error", "缺少 provider 参数")
 		return
 	}
-	provider, err := s.providerModelsSnapshot(name, r.URL.Query().Get("format"))
+	inheritHeaders := false
+	if values, present := r.URL.Query()["inheritProviderHeaders"]; present {
+		if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+			writeJSONError(w, http.StatusBadRequest, "invalid_provider_inheritance", "inheritProviderHeaders 必须为 true 或 false")
+			return
+		}
+		inheritHeaders = values[0] == "true"
+	}
+	provider, err := s.providerModelsSnapshot(name, r.URL.Query().Get("format"), inheritHeaders)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid_provider_format", err.Error())
 		return

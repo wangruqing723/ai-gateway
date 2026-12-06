@@ -97,7 +97,7 @@ test('候选目录 GET 使用草稿协议及保存连接，协议缓存隔离，
         await app.fetchModelsFor('p', true, undefined, true, 'gemini');
         await app.fetchModelsFor('p', false, undefined, true, 'openai');
         assert.equal(calls.length, 2);
-        assert.match(calls[0][0], /provider=p&format=gemini$/);
+        assert.match(calls[0][0], /provider=p&format=gemini&inheritProviderHeaders=false$/);
         assert.equal(calls[0][1].method, undefined);
         assert.equal(cache.size, 2);
         assert.ok([...cache.keys()].every(key => key.includes('https://saved.invalid')));
@@ -130,3 +130,33 @@ test('切换候选协议隔离在途结果、加载与错误状态', async () =>
     assert.equal(app.modelPicker.loading, false);
     assert.equal(app.routeForm.targets[0].model, '手填');
 });
+
+ test('继承开关往返保留且不会折叠单候选', async () => {
+    const app = createApp();
+    app.config = app.normalizeConfig({ providers: { p: { format: 'anthropic' } }, routes: [{match: '*', targets: [{provider: 'p', model: 'm', format: 'gemini', inheritProviderHeaders: true, inheritProviderBody: true}]}] });
+    app.editRoute(0);
+    assert.equal(app.routeForm.targets[0].inheritProviderHeaders, true);
+    app.routeForm.targets[0].format = '';
+    await app.saveRoute();
+    assert.equal(app.configPayload().routes[0].targets[0].inheritProviderBody, true);
+    assert.match(app.routesYaml(), /inheritProviderHeaders: true/);
+    app.duplicateRoute(0);
+    assert.equal(app.routeForm.targets[0].inheritProviderHeaders, true);
+ });
+ test('头继承开关隔离缓存与迟到响应', async () => {
+    const app = createApp();
+    app.config = {providers: {p: {format: 'anthropic'}}};
+    app._debugConfigSnapshot = structuredClone(app.config);
+    app.routeForm = {targets: [{_id: 1, provider: 'p', format: 'gemini'}]};
+    const pending = [];
+    app.fetchModelsFor = (...args) => new Promise(resolve => pending.push({args, resolve}));
+    const old = app.openModelPicker('t:1', 'p', 'm');
+    app.routeForm.targets[0].inheritProviderHeaders = true;
+    app.onRouteTargetFormatChange(0);
+    const current = app.openModelPicker('t:1', 'p', 'm');
+    assert.equal(pending[0].args[5], false);
+    assert.equal(pending[1].args[5], true);
+    pending[1].resolve({models: ['new'], message: ''}); await current;
+    pending[0].resolve({models: ['old'], message: '旧错误'}); await old;
+    assert.deepEqual(app.modelPicker.models, ['new']);
+ });

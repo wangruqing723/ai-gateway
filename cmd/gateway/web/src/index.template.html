@@ -3722,7 +3722,7 @@
                                             <legend class="mb-1 text-xs text-muted">
                                                 候选上游协议
                                                 <button type="button" class="btn btn-ghost px-2 py-1 text-xs" aria-label="候选上游协议说明" aria-describedby="immediate-tooltip"
-                                                        data-tip="未设置时使用 Provider 默认协议；显式选择同协议仍保留 Provider 配置。&#10;跨协议不继承 Provider 手填请求体扩展、额外请求头及 UA；路由／候选参数需自行确保兼容。&#10;模型查询使用已保存 Provider 的连接信息与当前候选协议，不改变已填模型名。&#10;健康或目录查询成功不保证模型生成可用，可用已保存候选调试确认。&#10;ChatGPT OAuth 仅支持 openai-responses。"
+                                                        data-tip="未设置时使用 Provider 默认协议；显式选择同协议仍保留 Provider 配置。&#10;跨协议默认隔离 Provider 请求头（含 UA）与请求体扩展，可用下方开关分别继承；同协议始终继承。继承的 Provider UA 优先于有效协议全局 UA，体参数需自行确保兼容。&#10;模型查询使用已保存 Provider 的连接信息与当前候选协议，不改变已填模型名。&#10;健康或目录查询成功不保证模型生成可用，可用已保存候选调试确认。&#10;ChatGPT OAuth 仅支持 openai-responses。"
                                                         @mouseenter="showTip($el.dataset.tip, $event)" @mouseleave="hideTip()"
                                                         @focus="showTip($el.dataset.tip, $event)" @blur="hideTip()"
                                                         @click="showTip($el.dataset.tip, $event)" @keydown.escape.stop="hideTip()">Tips</button>
@@ -3738,6 +3738,16 @@
                                                 </template>
                                                 <button type="button" @click="target.format = ''; onRouteTargetFormatChange(ti)" :disabled="!target.format"
                                                         class="btn btn-ghost px-2 py-1 text-xs disabled:opacity-40">清除覆盖</button>
+                                            </div>
+                                            <div x-show="targetFormatInfo(target).crossFormat" class="mt-3 flex flex-wrap items-center gap-3">
+                                                <label class="flex items-center gap-1 text-xs">
+                                                    <input type="checkbox" x-model="target.inheritProviderHeaders" @change="onRouteTargetFormatChange(ti)">
+                                                    <span>继承提供商请求头（含 UA）</span>
+                                                </label>
+                                                <label class="flex items-center gap-1 text-xs">
+                                                    <input type="checkbox" x-model="target.inheritProviderBody">
+                                                    <span>继承提供商请求体扩展</span>
+                                                </label>
                                             </div>
                                             <p class="mt-1 text-xs text-muted" x-text="targetFormatInfo(target).summary"></p>
                                         </fieldset>

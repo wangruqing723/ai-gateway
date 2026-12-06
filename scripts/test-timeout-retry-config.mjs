@@ -350,7 +350,7 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
     try {
         httpPort = await listen(server);
     } catch (error) {
-        rmSync(fixtureDir, { recursive: true, force: true });
+        rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
         throw error;
     }
     let cdpPort;
@@ -358,7 +358,7 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         cdpPort = await freePort();
     } catch (error) {
         await new Promise((resolve) => server.close(() => resolve()));
-        rmSync(fixtureDir, { recursive: true, force: true });
+        rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
         throw error;
     }
     const chromePath = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -382,7 +382,7 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
     if (chromeError || !target) {
         chrome.kill('SIGTERM');
         await new Promise((resolve) => server.close(() => resolve()));
-        rmSync(fixtureDir, { recursive: true, force: true });
+        rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
         if (chromeError) throw chromeError;
         assert.ok(target, `系统 Chrome 未在 10 秒内启动 CDP；路径：${chromePath}`);
     }
@@ -624,13 +624,15 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         t.diagnostic(`Chrome CDP 使用正式产物 ${join(webRoot, 'index.html')}；本地假 API 请求 ${fixtureAPIRequests.length} 次，无真实 config.yaml/data/上游访问。`);
     } finally {
         try { ws.close(); } catch {}
-        chrome.kill('SIGTERM');
-        await new Promise((resolve) => {
+        // 必须确认本次启动的 Chrome 已退出，不能超时后继续删除仍在写入的配置目录。
+        const exited = new Promise((resolve, reject) => {
             if (chrome.exitCode !== null || chrome.signalCode !== null) return resolve();
-            chrome.once('exit', resolve);
-            setTimeout(resolve, 1000).unref?.();
+            const timer = setTimeout(() => reject(new Error('测试 Chrome 在 10 秒内未退出，保留临时目录')), 10000);
+            chrome.once('exit', () => { clearTimeout(timer); resolve(); });
         });
+        chrome.kill('SIGTERM');
+        await exited;
         await new Promise((resolve) => server.close(() => resolve()));
-        rmSync(fixtureDir, { recursive: true, force: true });
+        rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
 });

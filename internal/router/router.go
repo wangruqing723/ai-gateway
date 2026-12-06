@@ -119,7 +119,7 @@ func CandidateForProvider(provider *config.Provider, model string) Candidate {
 
 func buildCandidate(target config.Target, route config.Route, provider *config.Provider, upstreamModel, oneMMarker string, hasOneM bool) Candidate {
 	// 先形成有效协议视图，再合并扩展，避免跨协议重新带入提供商私有字段。
-	pCopy := config.ProviderWithFormat(provider, target.Format)
+	pCopy := config.ProviderWithInheritance(provider, target.Format, target.InheritProviderHeaders, target.InheritProviderBody)
 	targetModel := target.Model
 	if targetModel == "" {
 		targetModel = upstreamModel
