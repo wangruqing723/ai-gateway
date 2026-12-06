@@ -153,7 +153,8 @@ func toolResultText(v any) any {
 	}
 	if a, ok := v.([]any); ok {
 		var parts []string
-		for _, x := range a {
+		// 与 Chat/Responses 共用引用降级规则，保留工具名称且不修改共享历史。
+		for _, x := range degradeToolReferences(a) {
 			if m, ok := x.(map[string]any); ok && getString(m, "type") == "text" {
 				parts = append(parts, getString(m, "text"))
 			}
@@ -223,7 +224,7 @@ func validateGeminiTargetMessages(messages []any) error {
 							return fmt.Errorf("Gemini tool_result 内容块必须为对象")
 						}
 						switch getString(part, "type") {
-						case "text":
+						case "text", "tool_reference", "tool-reference":
 						case "image":
 							if err := validateGeminiImage(part); err != nil {
 								return err
