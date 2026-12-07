@@ -714,9 +714,25 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 	return writeResponseWithDeadline(ctx, opts.ClientRes, http.StatusOK, out)
 }
 
-// setRequestHeaders 在通用 provider 头基础上写入本次调用的 OAuth 凭据。
+// setRequestHeaders 构造最终请求头，保留同协议客户端元数据后写入 OAuth 凭据。
 func setRequestHeaders(req *http.Request, opts *Options, clientUserAgent string) {
 	setUpstreamHeadersWithGlobal(req, opts.Provider, clientUserAgent, opts.GlobalUserAgent, opts.GlobalHeaders)
+	// 只保留 Responses 同协议请求中实际携带的元数据，不为跨协议请求补造身份。
+	// 在静态扩展头之后写入，避免真实会话信息被配置中的固定值覆盖。
+	if opts.ClientFormat == "openai-responses" && opts.Provider.Format == "openai-responses" && opts.ClientReq != nil {
+		for _, name := range []string{
+			"session-id", "thread-id", "x-client-request-id",
+			"x-codex-window-id", "x-codex-turn-metadata",
+			"x-codex-exclude", "x-codex-exclude-stream-fields",
+		} {
+			if values := opts.ClientReq.Header.Values(name); len(values) > 0 {
+				req.Header.Del(name)
+				for _, value := range values {
+					req.Header.Add(name, value)
+				}
+			}
+		}
+	}
 	if opts.Provider.AuthType != "chatgptOAuth" {
 		return
 	}
