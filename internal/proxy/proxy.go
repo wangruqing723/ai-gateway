@@ -163,6 +163,10 @@ type Options struct {
 	// 映射，为空表示无需还原。响应侧据它把上游返回的扁平 function_call 名改回
 	// {name, namespace}，否则 Codex 报 unsupported call。透传路径同样需要。
 	ToolNamespaces map[string]converter.NamespacedName
+
+	// responseCompleted 只在本次 Forward 副本中记录已完整写出的 Responses 成功终态。
+	// 它不等同于收到 200 或读到终态；终态必须成功写出并刷新后才能设置。
+	responseCompleted bool
 }
 
 // recordUpstreamStatus 上报上游状态码，供调用方做熔断判据与请求日志。
@@ -450,6 +454,7 @@ func Forward(opts *Options) (resultErr error) {
 	// 使用副本，避免包装日志函数改变调用方复用的配置。
 	copyOptions := *opts
 	opts = &copyOptions
+	opts.responseCompleted = false
 	callback := opts.OnDiagnostic
 	observed := false
 	opts.OnDiagnostic = func(d ErrorDiagnostic) {
@@ -902,6 +907,13 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 	// 收到的内容与改动前完全一致，只是开场部分晚到最多 streamPrereadHold。
 	observer := &streamErrorObserver{opts: opts}
 	defer observer.finish()
+	var forwardedBytes int64
+	markStreamWritten := func(n int) {
+		forwardedBytes += int64(n)
+		if opts.Provider.Format == "openai-responses" && opts.ClientFormat == "openai-responses" {
+			opts.responseCompleted = observer.completedThrough(forwardedBytes)
+		}
+	}
 	capture := newRawCapture(opts.OnStreamConversionError)
 	pending := pre.buffered
 	pendingErr := pre.readErr
@@ -919,6 +931,7 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 			if werr := writeAndFlushStream(opts.ClientRes, flusher, chunk, activityTimeout); werr != nil {
 				return true, finishStreamWrite(werr, cancel, opts)
 			}
+			markStreamWritten(len(chunk))
 			// 写成功之后才算首字：失败的那次客户端什么也没看到。
 			// 透传块可能同时含 ping 与内容，containsStreamContent 只要有内容行就为真。
 			if containsStreamContent(chunk) {
@@ -954,6 +967,8 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 					cancel()
 					return true, finishStream(newSSEEventTooLargeError(), false, opts, flusher)
 				}
+				// 用原始行长对齐 observer 的字节边界，不能拿 namespace 改写后的长度比较。
+				sourceBytes := len(lineBuf) + idx + 1
 				line := string(append(lineBuf, chunk[:idx]...))
 				lineBuf = lineBuf[:0]
 				chunk = chunk[idx+1:]
@@ -962,6 +977,7 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 					if werr := writeAndFlushStream(opts.ClientRes, flusher, []byte("\n"), activityTimeout); werr != nil {
 						return true, finishStreamWrite(werr, cancel, opts)
 					}
+					markStreamWritten(sourceBytes)
 					continue
 				}
 				if passthroughLines {
@@ -973,6 +989,7 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 					capture.reportIfConversionError(transform)
 					return true, err
 				}
+				markStreamWritten(sourceBytes)
 				if converter.StreamCompleted(transform) {
 					return true, nil
 				}
@@ -1007,6 +1024,9 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 			if done, err := handleChunk(chunk); done {
 				return err
 			}
+			if opts.responseCompleted {
+				return nil
+			}
 		}
 		if pendingErr != nil {
 			readErr := pendingErr
@@ -1031,6 +1051,9 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 				observer.feed(part.data)
 				if done, err := handleChunk(part.data); done {
 					return err
+				}
+				if opts.responseCompleted {
+					return nil
 				}
 			}
 			if part.err != nil {

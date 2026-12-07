@@ -92,16 +92,20 @@ func reportUpstreamEvent(opts *Options, e *converter.UpstreamError) {
 	}(), Code: e.Code, Message: e.Message, Body: sanitizeErrorBody(e.Raw)})
 }
 
-// streamErrorObserver 按完整 SSE 事件旁路观察，不改写透传字节或改变流的结束条件。
+// streamErrorObserver 按完整 SSE 事件观察错误与成功终态，不改写透传字节。
+// 同时记录 Responses 成功终态的原始字节边界；只有转发方确认写过该边界才算交付完成。
 // 每个事件最多保留既有 SSE 上限；超限丢弃至下个事件边界，不缓存整条响应。
 type streamErrorObserver struct {
-	opts       *Options
-	line       []byte
-	data       []byte
-	event      string
-	oversized  bool
-	lineLength int
-	lineOnlyCR bool
+	opts        *Options
+	line        []byte
+	data        []byte
+	event       string
+	oversized   bool
+	lineLength  int
+	lineOnlyCR  bool
+	bytesRead   int64
+	completedAt int64
+	failed      bool
 }
 
 const maxDiagnosticEventBytes = maxSSEEventBytes
@@ -111,6 +115,10 @@ func (o *streamErrorObserver) feed(chunk []byte) {
 		idx := bytes.IndexByte(chunk, '\n')
 		if idx < 0 {
 			idx = len(chunk)
+		}
+		o.bytesRead += int64(idx)
+		if idx < len(chunk) {
+			o.bytesRead++ // 事件结束必须包含实际收到的空行分隔符。
 		}
 		if len(o.line)+len(o.data)+idx > maxDiagnosticEventBytes {
 			o.oversized = true
@@ -187,10 +195,28 @@ func (o *streamErrorObserver) dispatch() {
 	if _, ok := data["type"]; !ok && o.event != "" {
 		data["type"] = o.event
 	}
-	reportUpstreamEvent(o.opts, converter.ParseUpstreamError(data, format))
+	upstreamErr := converter.ParseUpstreamError(data, format)
+	if upstreamErr != nil {
+		o.failed = true
+	}
+	reportUpstreamEvent(o.opts, upstreamErr)
+	if format == "openai-responses" && !o.failed && data["type"] == "response.completed" {
+		if response, ok := data["response"].(map[string]any); ok && response["status"] == "completed" && o.completedAt == 0 {
+			o.completedAt = o.bytesRead
+		}
+	}
+}
+
+// completedThrough 不把已读但尚未写出的成功终态算作交付完成，也不把失败流标成成功。
+func (o *streamErrorObserver) completedThrough(written int64) bool {
+	return !o.failed && o.completedAt > 0 && written >= o.completedAt
 }
 
 func classifyDiagnosticError(opts *Options, err error) {
+	// 客户端读到完整成功终态后立即关闭是正常收尾，不能被其 context 取消覆盖。
+	if err == nil && opts.responseCompleted {
+		return
+	}
 	if opts.ClientReq != nil && opts.ClientReq.Context().Err() != nil {
 		reportDiagnostic(opts, ErrorDiagnostic{Source: "client", Category: "client_disconnected"})
 		return
