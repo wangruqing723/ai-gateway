@@ -75,8 +75,33 @@
                     return ['authorization', 'enabled', 'invocation', 'binding', 'plan'].filter(name => f[name]).length + (f.tags.length ? 1 : 0);
                 },
 
+                loadChatGPTAccountSortPref() {
+                    const validSorts = ['identity', 'primaryRemaining', 'secondaryRemaining', 'primaryReset', 'secondaryReset', 'lastSuccess'];
+                    try {
+                        const raw = window.localStorage.getItem('gw.chatgptAccountSort');
+                        if (!raw) return;
+                        const parsed = JSON.parse(raw);
+                        if (validSorts.includes(parsed?.sort)) this.chatGPTAccountSort = parsed.sort;
+                        if (parsed?.direction === 'asc' || parsed?.direction === 'desc') this.chatGPTAccountSortDirection = parsed.direction;
+                    } catch (_) {
+                        // localStorage 被禁用或内容损坏：沿用默认排序（主要窗口重置时间升序）。
+                    }
+                },
+
+                saveChatGPTAccountSortPref() {
+                    try {
+                        window.localStorage.setItem('gw.chatgptAccountSort', JSON.stringify({
+                            sort: this.chatGPTAccountSort,
+                            direction: this.chatGPTAccountSortDirection
+                        }));
+                    } catch (_) {
+                        // 隐私模式或存储受限时静默忽略。
+                    }
+                },
+
                 chatGPTAccountControlCount() {
-                    return this.chatGPTAccountFilterCount() + (this.chatGPTAccountSort !== 'identity' ? 1 : 0);
+                    const customSort = this.chatGPTAccountSort !== 'primaryReset' || this.chatGPTAccountSortDirection !== 'asc';
+                    return this.chatGPTAccountFilterCount() + (customSort ? 1 : 0);
                 },
 
                 chatGPTAccountFiltersActive() {

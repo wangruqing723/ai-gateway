@@ -7,6 +7,9 @@
                         if (tab !== this.activeTab) this.selectNav(tab, false, true);
                     });
                     this.loadChatGPTReminderReads();
+                    this.loadChatGPTAccountSortPref();
+                    this.$watch('chatGPTAccountSort', () => this.saveChatGPTAccountSortPref());
+                    this.$watch('chatGPTAccountSortDirection', () => this.saveChatGPTAccountSortPref());
                     await this.loadConfig();
                     await this.loadChatGPTAccounts();
                     this._chatGPTExpiryTimer = window.setInterval(() => {

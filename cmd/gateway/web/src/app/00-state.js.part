@@ -42,7 +42,7 @@
                 chatGPTAccountsETag: '',
                 chatGPTAccountFiltersOpen: false,
                 chatGPTAccountFilters: { authorization: '', enabled: '', invocation: '', binding: '', plan: '', tags: [] },
-                chatGPTAccountSort: 'identity',
+                chatGPTAccountSort: 'primaryReset',
                 chatGPTAccountSortDirection: 'asc',
                 chatGPTSelectedAccountIds: [],
                 changingChatGPTAccountState: '',
@@ -381,8 +381,13 @@
                 providerChatGPTAccountFilter: '',
                 providerChatGPTAccountPickerOpen: false,
                 providerChatGPTAccountActive: -1,
-                // Provider 抽屉「高级设置」的展开状态：打开抽屉时按是否已有高级配置决定（见 openProviderDrawer）。
+                // Provider / Route 弹窗的纯界面状态：不进入配置 payload，不触发脏检查。
                 providerAdvancedOpen: false,
+                providerModalTab: 'basic',
+                routeModalTab: 'targets',
+                expandedProviderKeyIds: {},
+                providerDisabledKeysOpen: false,
+                providerKeyCooldownOpen: false,
                 // 抽屉防误丢：打开时记下表单指纹，关闭前比对，有差异才确认。
                 _providerFormBaseline: '',
                 _routeFormBaseline: '',

@@ -14,16 +14,6 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 调试页下拉箭头固定内缩，避免原生箭头紧贴边框。 */
-[x-ref="debugScroll"] select.field {
-    appearance: none;
-    padding-right: 2.5rem;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-    background-position: right .875rem center;
-    background-size: 1rem;
-    background-repeat: no-repeat;
-}
-
 /* 调试正文沿用页面配色；代码和表格在结果区域内滚动。 */
 .debug-markdown { overflow-wrap: anywhere; }
 .debug-markdown > :first-child { margin-top: 0; }
@@ -188,6 +178,16 @@
         box-shadow: 0 0 0 3px rgba(56, 189, 248, .14);
     }
     .field:disabled { opacity: .55; cursor: not-allowed; }
+    /* 全站 .field 下拉框统一使用自定义内缩箭头，避免浏览器原生三角紧贴右边框。 */
+    select.field {
+        appearance: none;
+        -webkit-appearance: none;
+        padding-right: 2.25rem;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+        background-position: right .75rem center;
+        background-size: 1rem;
+        background-repeat: no-repeat;
+    }
     .btn {
         display: inline-flex;
         align-items: center;
@@ -274,6 +274,113 @@
     .tag-select:focus-visible { box-shadow: 0 0 0 2px rgba(56, 189, 248, .6); }
     .tag-select:disabled { cursor: default; background-image: none; padding-right: .45rem; filter: none; }
     .tag-select option { background: #1b2130; color: #e8edf5; }
+
+    /* 轻量 Tips 气泡：使用纯 CSS 斜体小 i 触发，悬停或键盘聚焦显示完整说明，
+       避免把大段规则说明书平铺在表单与卡片中。 */
+    .gw-tip {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        vertical-align: middle;
+        border-radius: 999px;
+        color: #94a3b8;
+        cursor: help;
+        outline: none;
+        flex-shrink: 0;
+        transition: color .15s ease;
+    }
+    .gw-tip:hover, .gw-tip:focus, .gw-tip:focus-within { color: #38bdf8; }
+    .gw-tip .material-symbols-outlined { font-size: 15px; line-height: 1; }
+    /* 极简无边框斜体小 i 触发标：清晰可辨但保持低噪，悬停/聚焦亮成青色柔光底，不依赖图标字体子集。 */
+    .gw-tip-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        border-radius: 999px;
+        font-family: Georgia, 'Times New Roman', serif;
+        font-size: 12px;
+        font-weight: 700;
+        font-style: italic;
+        line-height: 1;
+        opacity: .88;
+        flex-shrink: 0;
+        user-select: none;
+        transition: opacity .15s ease, background-color .15s ease, color .15s ease;
+    }
+    .gw-tip:hover > .gw-tip-icon,
+    .gw-tip:focus > .gw-tip-icon,
+    .gw-tip:focus-within > .gw-tip-icon {
+        opacity: 1;
+        background-color: rgba(56, 189, 248, .14);
+    }
+    .gw-tip-body {
+        position: absolute;
+        bottom: calc(100% + 8px);
+        left: 50%;
+        transform: translateX(-50%) translateY(4px);
+        width: max-content;
+        max-width: min(19rem, 78vw);
+        padding: .55rem .75rem;
+        border-radius: .625rem;
+        border: 1px solid rgba(148, 163, 184, .22);
+        background: rgba(15, 20, 32, .96);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
+        color: #e2e8f0;
+        font-size: 12px;
+        font-weight: 400;
+        line-height: 1.55;
+        text-align: left;
+        white-space: normal;
+        z-index: 70;
+        pointer-events: none;
+        opacity: 0;
+        visibility: hidden;
+        transition: opacity .15s ease, transform .15s ease, visibility .15s ease;
+    }
+    .gw-tip:hover > .gw-tip-body,
+    .gw-tip:focus > .gw-tip-body,
+    .gw-tip:focus-within > .gw-tip-body {
+        opacity: 1;
+        visibility: visible;
+        transform: translateX(-50%) translateY(0);
+    }
+    .gw-tip-right > .gw-tip-body { left: 0; transform: translateX(0) translateY(4px); }
+    .gw-tip-right:hover > .gw-tip-body,
+    .gw-tip-right:focus > .gw-tip-body,
+    .gw-tip-right:focus-within > .gw-tip-body { transform: translateX(0) translateY(0); }
+    .gw-tip-left > .gw-tip-body { left: auto; right: 0; transform: translateX(0) translateY(4px); }
+    .gw-tip-left:hover > .gw-tip-body,
+    .gw-tip-left:focus > .gw-tip-body,
+    .gw-tip-left:focus-within > .gw-tip-body { transform: translateX(0) translateY(0); }
+    .gw-tip-down > .gw-tip-body { bottom: auto; top: calc(100% + 8px); transform: translateX(-50%) translateY(-4px); }
+    .gw-tip-down:hover > .gw-tip-body,
+    .gw-tip-down:focus > .gw-tip-body,
+    .gw-tip-down:focus-within > .gw-tip-body { transform: translateX(-50%) translateY(0); }
+    .gw-tip-down.gw-tip-right > .gw-tip-body { left: 0; transform: translateX(0) translateY(-4px); }
+    .gw-tip-down.gw-tip-right:hover > .gw-tip-body,
+    .gw-tip-down.gw-tip-right:focus > .gw-tip-body,
+    .gw-tip-down.gw-tip-right:focus-within > .gw-tip-body { transform: translateX(0) translateY(0); }
+    .gw-tip-down.gw-tip-left > .gw-tip-body { left: auto; right: 0; transform: translateX(0) translateY(-4px); }
+    .gw-tip-down.gw-tip-left:hover > .gw-tip-body,
+    .gw-tip-down.gw-tip-left:focus > .gw-tip-body,
+    .gw-tip-down.gw-tip-left:focus-within > .gw-tip-body { transform: translateX(0) translateY(0); }
+
+    /* 输入框内嵌单位后缀，替代标签括号说明与字段下方单位备注。 */
+    .field-unit-wrap { position: relative; display: flex; align-items: center; }
+    .field-unit-wrap > .field { padding-right: 3.25rem; }
+    .field-unit-wrap.field-unit-wide > .field { padding-right: 4.5rem; }
+    .field-unit {
+        position: absolute;
+        right: .75rem;
+        pointer-events: none;
+        font-size: 11px;
+        font-weight: 600;
+        color: #64748b;
+        user-select: none;
+    }
 }
 
 /* 以下三个类保持手写 CSS 而不是换用 animate-spin / cursor-grab / cursor-grabbing select-none。

@@ -1375,11 +1375,16 @@
                         this.providerForm.apiKeys = [];
                         this.providerForm.keyListMode = false;
                         this.providerForm.keyCooldown = { authMs: null, quotaMs: null, rateLimitMs: null };
+                        if (this.providerModalTab === 'keys' || this.providerModalTab === 'balance') {
+                            this.providerModalTab = 'basic';
+                        }
                     } else if (this.providerForm.baseUrl === 'https://chatgpt.com/backend-api/codex') {
                         this.providerForm.baseUrl = '';
                     }
                     if (this.providerForm.authType !== 'chatgptOAuth' && !this.providerForm.apiKeys.length) {
-                        this.providerForm.apiKeys = [this.newProviderKey()];
+                        const created = this.newProviderKey();
+                        this.providerForm.apiKeys = [created];
+                        this.expandedProviderKeyIds = { ...this.expandedProviderKeyIds, [created.id]: true };
                     }
                 },
 
@@ -1417,12 +1422,77 @@
                         return;
                     }
                     this.providerForm.keyListMode = true;
-                    this.providerForm.apiKeys.push(this.newProviderKey());
+                    const created = this.newProviderKey();
+                    this.providerForm.apiKeys.push(created);
+                    this.expandedProviderKeyIds = { ...this.expandedProviderKeyIds, [created.id]: true };
                 },
 
                 removeProviderKey(index) {
-                    this.providerForm.apiKeys.splice(index, 1);
+                    const [removed] = this.providerForm.apiKeys.splice(index, 1);
+                    if (removed?.id && this.expandedProviderKeyIds?.[removed.id]) {
+                        const next = { ...this.expandedProviderKeyIds };
+                        delete next[removed.id];
+                        this.expandedProviderKeyIds = next;
+                    }
                     this.providerForm.keyListMode = true;
+                },
+
+                isProviderKeyExpanded(key) {
+                    return !!(key?.id && this.expandedProviderKeyIds?.[key.id]);
+                },
+
+                toggleProviderKeyExpanded(key) {
+                    if (!key?.id) return;
+                    this.expandedProviderKeyIds = {
+                        ...this.expandedProviderKeyIds,
+                        [key.id]: !this.expandedProviderKeyIds?.[key.id]
+                    };
+                },
+
+                providerDisabledKeysCount() {
+                    return (this.providerForm.apiKeys || []).filter((key) => key.enabled === false).length;
+                },
+
+                providerEnabledKeyRowsCount() {
+                    return (this.providerForm.apiKeys || []).filter((key) => key.enabled !== false).length;
+                },
+
+                providerLastEnabledKeyIndex() {
+                    const rows = this.providerForm.apiKeys || [];
+                    for (let i = rows.length - 1; i >= 0; i--) {
+                        if (rows[i]?.enabled !== false) return i;
+                    }
+                    return -1;
+                },
+
+                providerKeyCooldownCustomCount() {
+                    const c = this.providerForm?.keyCooldown || {};
+                    return ['authMs', 'quotaMs', 'rateLimitMs'].filter((f) => this.numOrNull(c[f]) !== null).length;
+                },
+
+                // 密钥单行收起态的精简状态圆点颜色，正常启用只显示绿点不占文字空间。
+                providerKeyDotClass(key) {
+                    if (key?.enabled === false) return 'bg-muted/50';
+                    if (!key?.valueConfigured && !key?.value) return 'bg-warn/70';
+                    const health = this.providerKeyHealth(key);
+                    if (health && (health.state === 'cooling' || Number(health.remainingMs) > 0)) return 'bg-warn';
+                    if (health?.state === 'selectable') return 'bg-good';
+                    return 'bg-good/70';
+                },
+
+                // 密钥单行收起态仅在需要关注时展示短标签（未填/冷却中/旧单值）。
+                providerKeyCompactBadge(key) {
+                    if (key?.enabled === false) {
+                        const health = this.providerKeyHealth(key);
+                        const rem = Math.max(0, Number(health?.remainingMs) || 0);
+                        return rem > 0 ? `冷却 ${this.formatMs(rem)}` : '';
+                    }
+                    if (!key?.valueConfigured && !key?.value) return '未填';
+                    const health = this.providerKeyHealth(key);
+                    const rem = Math.max(0, Number(health?.remainingMs) || 0);
+                    if (rem > 0) return `冷却 ${this.formatMs(rem)}`;
+                    if (!this.providerForm.keyListMode) return '单值';
+                    return '';
                 },
 
                 // 保存前只保留有新值或有已存值的行；空白占位行不送给后端。

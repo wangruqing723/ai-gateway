@@ -1371,20 +1371,22 @@
                 // 用中线而不是行边界，才能在整行范围内都给出一个明确落点，
                 // 不留死区（行边界写法在行内 40px 高的区域里没有任何反馈）。
                 dropIndexAt(kind, clientY) {
-                    const rows = this.dragRowElements(kind);
+                    const rows = this.dragRowElements(kind).filter((el) => el.offsetParent !== null);
                     if (!rows.length) return null;
+                    const idxOf = (el, fallback) => (el.dataset.dragIndex !== undefined ? Number(el.dataset.dragIndex) : fallback);
 
                     // 指针在首行上方 / 末行下方时直接吸附到两端，
                     // 不然快速拖到列表外会因为找不到匹配行而 return null、指示线卡住
                     const firstRect = rows[0].getBoundingClientRect();
-                    if (clientY < firstRect.top) return 0;
+                    if (clientY < firstRect.top) return idxOf(rows[0], 0);
                     const lastRect = rows[rows.length - 1].getBoundingClientRect();
-                    if (clientY > lastRect.bottom) return rows.length;
+                    if (clientY > lastRect.bottom) return idxOf(rows[rows.length - 1], rows.length - 1) + 1;
 
                     for (let i = 0; i < rows.length; i++) {
                         const rect = rows[i].getBoundingClientRect();
                         if (clientY >= rect.top && clientY <= rect.bottom) {
-                            return clientY < rect.top + rect.height / 2 ? i : i + 1;
+                            const realIdx = idxOf(rows[i], i);
+                            return clientY < rect.top + rect.height / 2 ? realIdx : realIdx + 1;
                         }
                     }
                     return null;
@@ -1439,6 +1441,7 @@
                     if (drag.to === drag.from || drag.to === drag.from + 1) return '';
                     if (drag.to === index) return 'gw-drop-before';
                     if (drag.to === length && index === length - 1) return 'gw-drop-after';
+                    if (kind === 'provider-key' && index === this.providerLastEnabledKeyIndex() && drag.to === index + 1) return 'gw-drop-after';
                     return '';
                 },
 

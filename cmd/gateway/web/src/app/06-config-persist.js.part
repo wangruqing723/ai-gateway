@@ -115,8 +115,20 @@
                 // 键盘用户不必从页面开头一路 Tab 进抽屉。
                 openProviderDrawer() {
                     this._drawerOpener = document.activeElement;
-                    this.providerAdvancedOpen = this.providerAdvancedCount() > 0;
-                    this.providerBalanceOpen = !!this.providerForm.balance?.type;
+                    // 弹窗回到默认标签页，已配置密钥与禁用/冷却区默认折叠；
+                    // 仅对尚未填写密钥值的空行自动展开，方便新增或克隆后直接输入。
+                    this.providerModalTab = 'basic';
+                    this.providerAdvancedOpen = false;
+                    this.providerBalanceOpen = false;
+                    this.providerDisabledKeysOpen = false;
+                    this.providerKeyCooldownOpen = false;
+                    const expanded = {};
+                    for (const key of (this.providerForm.apiKeys || [])) {
+                        if (key.enabled !== false && !key.valueConfigured && !key.value) {
+                            expanded[key.id] = true;
+                        }
+                    }
+                    this.expandedProviderKeyIds = expanded;
                     this._providerFormBaseline = this.providerFormFingerprint();
                     this.showProviderModal = true;
                     this.focusDrawerField('providerDrawer');
@@ -124,6 +136,7 @@
 
                 openRouteDrawer() {
                     this._drawerOpener = document.activeElement;
+                    this.routeModalTab = 'targets';
                     this.closeModelPicker();
                     this._routeFormBaseline = this.routeFormFingerprint();
                     this.showRouteModal = true;
