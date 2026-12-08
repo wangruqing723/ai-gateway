@@ -1,6 +1,7 @@
 package converter
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -104,4 +105,117 @@ func TestParseGeminiUpstreamError(t *testing.T) {
 	if e == nil || e.Code != "429" || e.Type != "RESOURCE_EXHAUSTED" || e.Message != "slow" {
 		t.Fatal(e)
 	}
+}
+
+type anthropicStreamBlock struct {
+	typ  string
+	text string
+	name string
+}
+
+func collectAnthropicStreamBlocks(t *testing.T, events []string) []anthropicStreamBlock {
+	t.Helper()
+	var blocks []anthropicStreamBlock
+	open := map[int]int{}
+	for _, raw := range strings.Split(strings.Join(events, ""), "\n\n") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		var dataLine string
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				dataLine = strings.TrimPrefix(line, "data: ")
+			}
+		}
+		if dataLine == "" {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(dataLine), &payload); err != nil {
+			t.Fatalf("解析 Anthropic SSE 失败: %v\n%s", err, raw)
+		}
+		switch getString(payload, "type") {
+		case "content_block_start":
+			idx := int(payload["index"].(float64))
+			cb := payload["content_block"].(map[string]any)
+			if _, exists := open[idx]; exists {
+				t.Fatalf("重复打开文本块 index=%d", idx)
+			}
+			if len(open) != 0 || idx != len(blocks) {
+				t.Fatalf("块边界重叠或编号不连续: index=%d open=%v", idx, open)
+			}
+			blocks = append(blocks, anthropicStreamBlock{typ: getString(cb, "type"), name: getString(cb, "name")})
+			open[idx] = len(blocks) - 1
+		case "content_block_delta":
+			idx := int(payload["index"].(float64))
+			pos, exists := open[idx]
+			if !exists {
+				t.Fatalf("delta 指向未打开的块 index=%d", idx)
+			}
+			delta := payload["delta"].(map[string]any)
+			if getString(delta, "type") == "text_delta" {
+				blocks[pos].text += getString(delta, "text")
+			}
+		case "content_block_stop":
+			idx := int(payload["index"].(float64))
+			if _, exists := open[idx]; !exists {
+				t.Fatalf("关闭未打开的块 index=%d", idx)
+			}
+			delete(open, idx)
+		}
+	}
+	if len(open) != 0 {
+		t.Fatalf("存在未关闭的 Anthropic 内容块: %v", open)
+	}
+	return blocks
+}
+
+func TestGeminiToAnthropicCoalescesContiguousTextChunks(t *testing.T) {
+	t.Run("contiguous markdown fragments share one text block", func(t *testing.T) {
+		tr := NewStreamTransformer("gemini", "anthropic")
+		frames := []string{
+			`data: {"modelVersion":"gemini-4-carbon","candidates":[{"content":{"parts":[{"text":"已更新 [bin/cpsp_watermark"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"_debug.py](/abs/cpsp_watermark_debug.py)\n\n| 服务 | 环境变量 |\n|---|---|\n| **"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"internal thought"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"水印服务** | ` + "`CPSP_WATERMARK_BASE`" + ` |\n\n` + "```bash\\npython3 " + `"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"bin/cpsp_watermark_debug.py\n` + "```" + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":20}}`,
+		}
+		var out []string
+		for _, frame := range frames {
+			out = append(out, tr.Transform(frame)...)
+		}
+		if err := StreamError(tr); err != nil {
+			t.Fatal(err)
+		}
+		if !StreamCompleted(tr) {
+			t.Fatal("流未完成")
+		}
+		blocks := collectAnthropicStreamBlocks(t, out)
+		if len(blocks) != 1 || blocks[0].typ != "text" {
+			t.Fatalf("连续文本碎片被拆成 %d 个块: %+v", len(blocks), blocks)
+		}
+		want := "已更新 [bin/cpsp_watermark_debug.py](/abs/cpsp_watermark_debug.py)\n\n| 服务 | 环境变量 |\n|---|---|\n| **水印服务** | `CPSP_WATERMARK_BASE` |\n\n```bash\npython3 bin/cpsp_watermark_debug.py\n```"
+		if blocks[0].text != want {
+			t.Fatalf("拼接文本不匹配:\ngot:  %q\nwant: %q", blocks[0].text, want)
+		}
+	})
+
+	t.Run("tool call closes active text block and subsequent text opens new block", func(t *testing.T) {
+		resetThoughtSignatureCacheForTest()
+		tr := NewStreamTransformer("gemini", "anthropic")
+		var out []string
+		out = append(out, tr.Transform(`data: {"candidates":[{"content":{"parts":[{"text":"第一段"},{"text":"继续"}]}}]}`)...)
+		out = append(out, tr.Transform(`data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"c1","name":"run","args":{"x":1}},"thoughtSignature":"sig"},{"text":"工具后文本"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":8}}`)...)
+		if err := StreamError(tr); err != nil || !StreamCompleted(tr) {
+			t.Fatal(err, StreamCompleted(tr))
+		}
+		blocks := collectAnthropicStreamBlocks(t, out)
+		if len(blocks) != 3 {
+			t.Fatalf("期望 3 个块 (text, tool_use, text)，实际 %d: %+v", len(blocks), blocks)
+		}
+		if blocks[0].typ != "text" || blocks[0].text != "第一段继续" || blocks[1].typ != "tool_use" || blocks[1].name != "run" || blocks[2].typ != "text" || blocks[2].text != "工具后文本" {
+			t.Fatalf("块序列不符合预期: %+v", blocks)
+		}
+	})
 }

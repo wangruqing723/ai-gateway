@@ -142,6 +142,16 @@ func TestGeminiEndToEndAllClientsNonStreamingAndStreaming(t *testing.T) {
 			streaming:   true,
 			requestBody: `{"model":"claude-sonnet-4","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"打个招呼"}]}`,
 			checkBody: func(t *testing.T, body string) {
+				// 上游分两帧返回正文，客户端应收到一个持续追加的文本块。
+				if strings.Count(body, "event: content_block_start\n") != 1 || strings.Count(body, "event: content_block_stop\n") != 1 {
+					t.Fatalf("连续正文被拆成多个内容块: %s", body)
+				}
+				if strings.Count(body, "event: content_block_delta\n") != 2 || strings.Contains(body, `"index":1`) {
+					t.Fatalf("正文分片未追加到同一个块: %s", body)
+				}
+				if strings.Index(body, "event: content_block_stop\n") > strings.Index(body, "event: message_delta\n") {
+					t.Fatalf("文本块应在消息终态前关闭: %s", body)
+				}
 				for _, want := range []string{"event: message_start", "你好，", "世界", "event: message_delta", "event: message_stop"} {
 					if !strings.Contains(body, want) {
 						t.Fatalf("Anthropic 流式响应缺少 %q: %s", want, body)

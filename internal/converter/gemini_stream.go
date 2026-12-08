@@ -14,6 +14,8 @@ type geminiStream struct {
 	nextBlock int
 	nextTool  int
 	hasTools  bool
+	textOpen  bool
+	textBlock int
 }
 type geminiToChat struct{ *geminiStream }
 type geminiToAnthropic struct{ *geminiStream }
@@ -115,9 +117,14 @@ func (t *geminiStream) Transform(line string) []string {
 				}
 			case "anthropic":
 				if !thought {
-					index := t.nextBlock
-					t.nextBlock++
-					out = append(out, sseEvent("content_block_start", map[string]any{"type": "content_block_start", "index": index, "content_block": map[string]any{"type": "text", "text": ""}}), sseEvent("content_block_delta", map[string]any{"type": "content_block_delta", "index": index, "delta": map[string]any{"type": "text_delta", "text": text}}), sseEvent("content_block_stop", map[string]any{"type": "content_block_stop", "index": index}))
+					// 流式分片不是内容块边界，连续正文必须共享同一块以保留 Markdown。
+					if !t.textOpen {
+						t.textBlock = t.nextBlock
+						t.nextBlock++
+						t.textOpen = true
+						out = append(out, sseEvent("content_block_start", map[string]any{"type": "content_block_start", "index": t.textBlock, "content_block": map[string]any{"type": "text", "text": ""}}))
+					}
+					out = append(out, sseEvent("content_block_delta", map[string]any{"type": "content_block_delta", "index": t.textBlock, "delta": map[string]any{"type": "text_delta", "text": text}}))
 				}
 			default:
 				key := "content"
@@ -144,6 +151,7 @@ func (t *geminiStream) Transform(line string) []string {
 				out = append(out, events...)
 				out = append(out, appendResponseToolArguments(t.s, tool, args)...)
 			case "anthropic":
+				out = append(out, t.closeTextBlock()...)
 				index := t.nextBlock
 				t.nextBlock++
 				out = append(out, sseEvent("content_block_start", map[string]any{"type": "content_block_start", "index": index, "content_block": map[string]any{"type": "tool_use", "id": call.id, "name": call.name, "input": map[string]any{}}}), sseEvent("content_block_delta", map[string]any{"type": "content_block_delta", "index": index, "delta": map[string]any{"type": "input_json_delta", "partial_json": args}}), sseEvent("content_block_stop", map[string]any{"type": "content_block_stop", "index": index}))
@@ -171,6 +179,14 @@ func (t *geminiStream) account(size int) bool {
 	return true
 }
 
+func (t *geminiStream) closeTextBlock() []string {
+	if !t.textOpen {
+		return nil
+	}
+	t.textOpen = false
+	return []string{sseEvent("content_block_stop", map[string]any{"type": "content_block_stop", "index": t.textBlock})}
+}
+
 func (t *geminiStream) complete(finish string) []string {
 	if t.s.err != nil || t.s.completed {
 		return nil
@@ -194,6 +210,7 @@ func (t *geminiStream) complete(finish string) []string {
 		}
 		out = append(out, responseEvent(t.s, event, map[string]any{"type": event, "response": response}))
 	case "anthropic":
+		out = append(out, t.closeTextBlock()...)
 		out = append(out, sseEvent("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": anthropic, "stop_sequence": nil}, "usage": map[string]any{"input_tokens": input, "output_tokens": output}}), sseEvent("message_stop", map[string]any{"type": "message_stop"}))
 	default:
 		out = append(out, chatDelta(t.s.msgID, t.s.model, map[string]any{}, chat), dataLine(map[string]any{"id": t.s.msgID, "object": "chat.completion.chunk", "created": nowUnix(), "model": t.s.model, "choices": []any{}, "usage": geminiChatUsage(input, output, thoughts, cached)}), "data: [DONE]\n\n")
