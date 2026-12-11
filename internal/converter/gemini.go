@@ -35,17 +35,13 @@ func ToGeminiBody(in *Internal, targetModel string) map[string]any {
 			config["stopSequences"] = v
 		}
 	}
-	if rf := geminiResponseFormat(in.Extra); rf != nil {
-		for k, v := range rf {
-			config[k] = v
-		}
-	}
 	if tc := geminiThinkingConfig(in.Extra); tc != nil {
 		config["thinkingConfig"] = tc
 	}
 	body["generationConfig"] = config
+	var decls []any
 	if tools, ok := in.Tools.([]any); ok && len(tools) > 0 {
-		decls := make([]any, 0, len(tools))
+		decls = make([]any, 0, len(tools))
 		for _, v := range tools {
 			tool, ok := v.(map[string]any)
 			if !ok {
@@ -62,6 +58,13 @@ func ToGeminiBody(in *Internal, targetModel string) map[string]any {
 		}
 		body["tools"] = []any{map[string]any{"functionDeclarations": decls}}
 		body["toolConfig"] = geminiToolChoice(in.Extra["tool_choice"])
+	}
+	if len(decls) == 0 {
+		if rf := geminiResponseFormat(in.Extra); rf != nil {
+			for k, v := range rf {
+				config[k] = v
+			}
+		}
 	}
 	return body
 }
@@ -135,8 +138,11 @@ func geminiContents(messages []any) []any {
 				if arr, ok := b["content"].([]any); ok {
 					for _, v := range arr {
 						im, ok := v.(map[string]any)
-						if ok && getString(im, "type") == "image" {
-							src, _ := im["source"].(map[string]any)
+						if !ok {
+							continue
+						}
+						src, _ := im["source"].(map[string]any)
+						if getString(im, "type") == "image" || (getString(im, "type") == "document" && getString(src, "type") == "base64") {
 							appendPart("user", map[string]any{"inlineData": map[string]any{"mimeType": src["media_type"], "data": src["data"]}})
 						}
 					}
@@ -144,7 +150,32 @@ func geminiContents(messages []any) []any {
 			}
 		}
 	}
-	return out
+	// 先合并同角色历史，再将工具结果与普通内容拆开，避免后续合并重新混排。
+	contents := make([]any, 0, len(out))
+	for _, value := range out {
+		content := value.(map[string]any)
+		if content["role"] != "user" {
+			contents = append(contents, content)
+			continue
+		}
+		var responses, other []any
+		for _, value := range content["parts"].([]any) {
+			part := value.(map[string]any)
+			if _, ok := part["functionResponse"]; ok {
+				responses = append(responses, part)
+			} else {
+				other = append(other, part)
+			}
+		}
+		if len(responses) == 0 || len(other) == 0 {
+			contents = append(contents, content)
+			continue
+		}
+		contents = append(contents,
+			map[string]any{"role": "user", "parts": responses},
+			map[string]any{"role": "user", "parts": other})
+	}
+	return contents
 }
 
 func toolResultText(v any) any {
@@ -155,8 +186,16 @@ func toolResultText(v any) any {
 		var parts []string
 		// 与 Chat/Responses 共用引用降级规则，保留工具名称且不修改共享历史。
 		for _, x := range degradeToolReferences(a) {
-			if m, ok := x.(map[string]any); ok && getString(m, "type") == "text" {
-				parts = append(parts, getString(m, "text"))
+			if m, ok := x.(map[string]any); ok {
+				switch getString(m, "type") {
+				case "text":
+					parts = append(parts, getString(m, "text"))
+				case "document":
+					source, _ := m["source"].(map[string]any)
+					if getString(source, "type") == "text" {
+						parts = append(parts, getString(source, "data"))
+					}
+				}
 			}
 		}
 		return strings.Join(parts, "\n")
@@ -229,6 +268,23 @@ func validateGeminiTargetMessages(messages []any) error {
 							if err := validateGeminiImage(part); err != nil {
 								return err
 							}
+						case "document":
+							source, ok := part["source"].(map[string]any)
+							if !ok {
+								return fmt.Errorf("Gemini tool_result document source 必须为对象")
+							}
+							switch getString(source, "type") {
+							case "text":
+								if _, ok := source["data"].(string); !ok {
+									return fmt.Errorf("Gemini tool_result text document data 必须为字符串")
+								}
+							case "base64":
+								if getString(source, "media_type") == "" || getString(source, "data") == "" {
+									return fmt.Errorf("Gemini tool_result base64 document 缺少非空 media_type 或 data")
+								}
+							default:
+								return fmt.Errorf("Gemini tool_result document 仅支持 text 或 base64 source")
+							}
 						default:
 							return fmt.Errorf("Gemini 不支持 tool_result 内容块 %q", getString(part, "type"))
 						}
@@ -283,11 +339,6 @@ func validateGeminiTargetExtras(extra map[string]any) error {
 			return err
 		}
 	}
-	if v := extra["text"]; v != nil {
-		if _, err := responsesTextFormatToChat(v); err != nil {
-			return err
-		}
-	}
 	for _, key := range []string{"reasoning_effort", "reasoning"} {
 		v := extra[key]
 		if v == nil {
@@ -305,7 +356,7 @@ func validateGeminiTargetExtras(extra map[string]any) error {
 			return fmt.Errorf("Gemini reasoning effort 必须为字符串")
 		}
 		switch effort {
-		case "none", "minimal", "low", "medium", "high":
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 		default:
 			return fmt.Errorf("Gemini 不支持 reasoning effort %q", effort)
 		}
@@ -438,6 +489,8 @@ func geminiThinkingConfig(extra map[string]any) map[string]any {
 	}
 	if effort == "minimal" {
 		effort = "low"
+	} else if effort == "xhigh" || effort == "max" {
+		effort = "high"
 	}
 	return map[string]any{"includeThoughts": true, "thinkingLevel": strings.ToUpper(effort)}
 }

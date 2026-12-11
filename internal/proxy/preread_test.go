@@ -58,6 +58,21 @@ func (r *firstWriteRecorder) firstWriteAt() time.Time {
 	return r.firstWrite
 }
 
+func TestGeminiPrereadContextLengthError(t *testing.T) {
+	for _, code := range []any{400, float64(500), nil} {
+		parser := &streamPreamble{format: "gemini"}
+		message := "The INPUT TOKEN COUNT EXCEEDS THE MAXIMUM NUMBER OF TOKENS ALLOWED: 100"
+		commit, failure := parser.classify(map[string]any{"error": map[string]any{"code": code, "status": "INVALID_ARGUMENT", "message": message}}, []byte("原始错误"))
+		if commit || failure == nil || failure.Code != "context_length_exceeded" || failure.Status != http.StatusBadRequest || failure.Message != message || string(failure.Raw) != "原始错误" {
+			t.Fatalf("上下文超限识别：commit=%v，failure=%+v", commit, failure)
+		}
+	}
+	failure := geminiStreamError(map[string]any{"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "普通限流"}, nil)
+	if failure.Status != http.StatusTooManyRequests || failure.Code != "429" {
+		t.Fatalf("普通错误被改写：%+v", failure)
+	}
+}
+
 func TestPrereadAbandonsOnResponsesRateLimit(t *testing.T) {
 	upstream := newStreamServer(nil, func(w http.ResponseWriter) {
 		_, _ = io.WriteString(w, responsesRateLimitStream)

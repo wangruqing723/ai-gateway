@@ -48,14 +48,20 @@ func TestGeminiSchemaRefSiblingProperties(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatal("修改了原始 Schema")
 	}
-	// 工具参数与结构化输出必须经真实构建入口使用同一份修复。
-	in := FromAnthropic(map[string]any{"messages": []any{}, "tools": []any{map[string]any{"name": "run", "input_schema": raw}}, "response_format": map[string]any{"type": "json_schema", "schema": raw}})
-	body, err := ToGeminiBodyChecked(in, "gemini-model")
+	// 工具参数与结构化输出必须经真实构建入口使用同一份修复；因 Gemini 不允许同时开启 tools 与 responseSchema，分开验证。
+	toolIn := FromAnthropic(map[string]any{"messages": []any{}, "tools": []any{map[string]any{"name": "run", "input_schema": raw}}})
+	toolBody, err := ToGeminiBodyChecked(toolIn, "gemini-model")
 	if err != nil {
 		t.Fatal(err)
 	}
-	params := body["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any)[0].(map[string]any)["parameters"]
-	output := body["generationConfig"].(map[string]any)["responseSchema"]
+	params := toolBody["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any)[0].(map[string]any)["parameters"]
+
+	schemaIn := FromAnthropic(map[string]any{"messages": []any{}, "response_format": map[string]any{"type": "json_schema", "schema": raw}})
+	schemaBody, err := ToGeminiBodyChecked(schemaIn, "gemini-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := schemaBody["generationConfig"].(map[string]any)["responseSchema"]
 	if !reflect.DeepEqual(params, got) || !reflect.DeepEqual(output, got) {
 		t.Fatal("构建入口未保留 Schema")
 	}

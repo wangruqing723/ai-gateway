@@ -2,6 +2,7 @@ package converter
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -81,8 +82,6 @@ func ConvertOpenAIResponsesResponseChecked(data map[string]any, clientFormat, or
 
 func anthropicToOpenAIChatResponse(data map[string]any, model string) (map[string]any, error) {
 	usage, _ := data["usage"].(map[string]any)
-	in := getIntDefault(usage, "input_tokens", 0)
-	out := getIntDefault(usage, "output_tokens", 0)
 	stop := getString(data, "stop_reason")
 	finish := anthropicStopReasonToChat(stop)
 	parsed, err := anthropicContentToOpenAIChat(data["content"])
@@ -109,9 +108,7 @@ func anthropicToOpenAIChatResponse(data map[string]any, model string) (map[strin
 		"choices": []any{map[string]any{
 			"index": 0, "message": message, "finish_reason": finish,
 		}},
-		"usage": map[string]any{
-			"prompt_tokens": in, "completion_tokens": out, "total_tokens": in + out,
-		},
+		"usage": anthropicUsageToOpenAI(usage, "prompt_tokens", "completion_tokens", "prompt_tokens_details"),
 	}
 	return result, nil
 }
@@ -129,10 +126,7 @@ func anthropicToResponsesResponse(data map[string]any, model string) (map[string
 		"model":      model,
 		"status":     "completed",
 		"output":     output,
-		"usage": map[string]any{
-			"input_tokens":  getIntDefault(usage, "input_tokens", 0),
-			"output_tokens": getIntDefault(usage, "output_tokens", 0),
-		},
+		"usage":      anthropicUsageToOpenAI(usage, "input_tokens", "output_tokens", "input_tokens_details"),
 	}
 	if getString(data, "stop_reason") == "max_tokens" {
 		markResponseIncomplete(result)
@@ -148,7 +142,16 @@ func openAIChatToAnthropicResponse(data map[string]any, model string) (map[strin
 			return nil, err
 		}
 		var err error
-		content, _, err = normalizeOpenAIResponseContent(message["content"])
+		body := message["content"]
+		if text, ok := body.(string); ok {
+			if _, answer, split := splitLeadingThinkBlock(text); split {
+				body = answer
+				if answer == "" && message["tool_calls"] != nil {
+					body = nil
+				}
+			}
+		}
+		content, _, err = normalizeOpenAIResponseContent(body)
 		if err != nil {
 			return nil, err
 		}
@@ -168,10 +171,7 @@ func openAIChatToAnthropicResponse(data map[string]any, model string) (map[strin
 		"model":       model,
 		"content":     content,
 		"stop_reason": stop,
-		"usage": map[string]any{
-			"input_tokens":  getIntDefault(usage, "prompt_tokens", 0),
-			"output_tokens": getIntDefault(usage, "completion_tokens", 0),
-		},
+		"usage":       openAIUsageToAnthropic(usage, "prompt_tokens", "completion_tokens", "prompt_tokens_details"),
 	}
 	return result, nil
 }
@@ -200,6 +200,9 @@ func responsesToOpenAIChatResponse(data map[string]any, model string) (map[strin
 	finish := "stop"
 	if parsed.incomplete {
 		finish = "length"
+		if parsed.incompleteReason == "content_filter" {
+			finish = "content_filter"
+		}
 	} else if len(parsed.toolCalls) > 0 {
 		finish = "tool_calls"
 	} else if parsed.refusal != "" {
@@ -254,9 +257,7 @@ func responsesToAnthropicResponse(data map[string]any, model string) (map[string
 		"model":       model,
 		"content":     content,
 		"stop_reason": stop,
-		"usage": map[string]any{
-			"input_tokens": getIntDefault(usage, "input_tokens", 0), "output_tokens": getIntDefault(usage, "output_tokens", 0),
-		},
+		"usage":       openAIUsageToAnthropic(usage, "input_tokens", "output_tokens", "input_tokens_details"),
 	}, nil
 }
 
@@ -264,10 +265,11 @@ type parsedResponsesOutput struct {
 	text string
 	// reasoning 是 reasoning item 的 summary 正文。只有 Chat 目标会落地成
 	// reasoning_content；Anthropic 目标丢弃，见 parseResponsesOutput 的注释。
-	reasoning  string
-	refusal    string
-	toolCalls  []any
-	incomplete bool
+	reasoning        string
+	refusal          string
+	toolCalls        []any
+	incomplete       bool
+	incompleteReason string
 }
 
 func parseResponsesOutput(data map[string]any) (parsedResponsesOutput, error) {
@@ -282,7 +284,8 @@ func parseResponsesOutput(data map[string]any) (parsedResponsesOutput, error) {
 	if !ok {
 		return parsedResponsesOutput{}, fmt.Errorf("responses response output must be an array, got %T", data["output"])
 	}
-	parsed := parsedResponsesOutput{incomplete: getString(data, "status") == "incomplete"}
+	details, _ := data["incomplete_details"].(map[string]any)
+	parsed := parsedResponsesOutput{incomplete: getString(data, "status") == "incomplete", incompleteReason: getString(details, "reason")}
 	for itemIndex, value := range output {
 		item, ok := value.(map[string]any)
 		if !ok {
@@ -403,16 +406,29 @@ func openAIChatToResponsesResponse(data map[string]any, model string) (map[strin
 	choice := firstChoice(data)
 	var content any
 	var toolCalls any
+	var thinking string
 	if message, ok := choice["message"].(map[string]any); ok {
 		if err := rejectOpenAIChatRefusal(message); err != nil {
 			return nil, err
 		}
 		content = message["content"]
+		thinking = chatReasoningText(message)
+		if text, ok := content.(string); ok {
+			if thought, answer, split := splitLeadingThinkBlock(text); split {
+				if thinking == "" {
+					thinking = thought
+				}
+				content = answer
+			}
+		}
 		toolCalls = message["tool_calls"]
 	}
 	output, err := openAIChatContentToResponsesOutput(content, toolCalls)
 	if err != nil {
 		return nil, err
+	}
+	if thinking != "" {
+		output = append([]any{responsesReasoningItem(thinking)}, output...)
 	}
 	usage, _ := data["usage"].(map[string]any)
 	result := map[string]any{
@@ -633,6 +649,58 @@ func normalizeOpenAIResponseContent(content any) ([]any, bool, error) {
 		}
 	}
 	return out, true, nil
+}
+
+// splitLeadingThinkBlock 只拆分正文首段完整标签，不猜测截断或正文中的标签。
+func splitLeadingThinkBlock(text string) (thinking, answer string, ok bool) {
+	leading := strings.TrimLeft(text, " \t\r\n")
+	for _, tag := range []string{"think", "thinking"} {
+		open, close := "<"+tag+">", "</"+tag+">"
+		if strings.HasPrefix(leading, open) {
+			if end := strings.Index(leading[len(open):], close); end >= 0 {
+				end += len(open)
+				return leading[len(open):end], leading[end+len(close):], true
+			}
+		}
+	}
+	return "", text, false
+}
+
+func chatReasoningText(message map[string]any) string {
+	if text := getString(message, "reasoning_content"); text != "" {
+		return text
+	}
+	return getString(message, "reasoning")
+}
+
+func anthropicUsageToOpenAI(usage map[string]any, inputKey, outputKey, detailsKey string) map[string]any {
+	input := getIntDefault(usage, "input_tokens", 0) + getIntDefault(usage, "cache_read_input_tokens", 0) + getIntDefault(usage, "cache_creation_input_tokens", 0)
+	output := getIntDefault(usage, "output_tokens", 0)
+	result := map[string]any{inputKey: input, outputKey: output, "total_tokens": input + output}
+	if cached := getIntDefault(usage, "cache_read_input_tokens", 0); cached > 0 {
+		result[detailsKey] = map[string]any{"cached_tokens": cached}
+	}
+	return result
+}
+
+func openAICacheRead(usage map[string]any, detailsKey string) int {
+	details, _ := usage[detailsKey].(map[string]any)
+	for _, value := range []int{getIntDefault(details, "cached_tokens", 0), getIntDefault(usage, "cache_read_input_tokens", 0), getIntDefault(usage, "prompt_cache_hit_tokens", 0)} {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+func openAIUsageToAnthropic(usage map[string]any, inputKey, outputKey, detailsKey string) map[string]any {
+	cached := openAICacheRead(usage, detailsKey)
+	created := max(0, getIntDefault(usage, "cache_creation_input_tokens", 0))
+	result := map[string]any{"input_tokens": max(0, getIntDefault(usage, inputKey, 0)-cached-created), "output_tokens": getIntDefault(usage, outputKey, 0)}
+	if cached > 0 || created > 0 {
+		result["cache_read_input_tokens"], result["cache_creation_input_tokens"] = cached, created
+	}
+	return result
 }
 
 func firstChoice(data map[string]any) map[string]any {

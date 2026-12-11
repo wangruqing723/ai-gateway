@@ -100,6 +100,92 @@ func TestGeminiStreamFinishReasons(t *testing.T) {
 	}
 }
 
+func TestGeminiStreamToolFinishPriority(t *testing.T) {
+	for _, finish := range []string{"MAX_TOKENS", "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "STOP"} {
+		for _, format := range []string{"openai-chat", "anthropic", "openai-responses"} {
+			t.Run(format+"/"+finish, func(t *testing.T) {
+				tr := NewStreamTransformer("gemini", format)
+				out := tr.Transform(`data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"priority","name":"run","args":{}}}]}}]}`)
+				out = append(out, tr.Transform(`data: {"candidates":[{"finishReason":"`+finish+`"}]}`)...)
+				want := map[string]string{"openai-chat": `"finish_reason":"tool_calls"`, "anthropic": `"stop_reason":"tool_use"`, "openai-responses": `"status":"completed"`}[format]
+				if finish == "MAX_TOKENS" {
+					want = map[string]string{"openai-chat": `"finish_reason":"length"`, "anthropic": `"stop_reason":"max_tokens"`, "openai-responses": `"reason":"max_output_tokens"`}[format]
+				} else if finish != "STOP" {
+					want = map[string]string{"openai-chat": `"finish_reason":"content_filter"`, "anthropic": `"stop_reason":"refusal"`, "openai-responses": `"reason":"content_filter"`}[format]
+				}
+				joined := strings.Join(out, "")
+				if !strings.Contains(joined, want) || !StreamCompleted(tr) || StreamError(tr) != nil {
+					t.Fatal(want, joined, StreamError(tr))
+				}
+				if format == "openai-responses" && finish != "STOP" && !strings.Contains(joined, `"status":"incomplete"`) {
+					t.Fatal(joined)
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiAnthropicStreamCachedUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		initialUsage  bool
+		cached, fresh int
+	}{
+		{"首帧已有缓存用量", true, 4, 6},
+		{"末帧补报缓存用量", false, 4, 6},
+		{"无缓存", true, 0, 10},
+		{"全部缓存", true, 10, 0},
+		{"缓存超过输入", true, 12, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewStreamTransformer("gemini", "anthropic")
+			usage := map[string]any{"promptTokenCount": 10, "candidatesTokenCount": 3, "thoughtsTokenCount": 2, "cachedContentTokenCount": tc.cached}
+			first := map[string]any{"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": "正文"}}}}}}
+			if tc.initialUsage {
+				first["usageMetadata"] = usage
+			}
+			firstJSON, _ := json.Marshal(first)
+			out := tr.Transform("data: " + string(firstJSON))
+			lastJSON, _ := json.Marshal(map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP"}}, "usageMetadata": usage})
+			out = append(out, tr.Transform("data: "+string(lastJSON))...)
+			seenStart, seenDelta := false, false
+			for _, event := range out {
+				for _, line := range strings.Split(event, "\n") {
+					if !strings.HasPrefix(line, "data: ") {
+						continue
+					}
+					var payload map[string]any
+					if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload); err != nil {
+						t.Fatal(err)
+					}
+					var got map[string]any
+					fresh, cached, output := tc.fresh, tc.cached, 5
+					switch payload["type"] {
+					case "message_start":
+						seenStart = true
+						got = payload["message"].(map[string]any)["usage"].(map[string]any)
+						output = 0
+						if !tc.initialUsage {
+							fresh, cached = 0, 0
+						}
+					case "message_delta":
+						seenDelta = true
+						got = payload["usage"].(map[string]any)
+					default:
+						continue
+					}
+					if got["input_tokens"] != float64(fresh) || got["cache_read_input_tokens"] != float64(cached) || got["cache_creation_input_tokens"] != float64(0) || got["output_tokens"] != float64(output) {
+						t.Fatal(payload)
+					}
+				}
+			}
+			if !seenStart || !seenDelta || !StreamCompleted(tr) || StreamError(tr) != nil {
+				t.Fatal(seenStart, seenDelta, StreamError(tr))
+			}
+		})
+	}
+}
+
 func TestParseGeminiUpstreamError(t *testing.T) {
 	e := ParseUpstreamError(map[string]any{"error": map[string]any{"code": 429, "message": "slow", "status": "RESOURCE_EXHAUSTED"}}, "gemini")
 	if e == nil || e.Code != "429" || e.Type != "RESOURCE_EXHAUSTED" || e.Message != "slow" {

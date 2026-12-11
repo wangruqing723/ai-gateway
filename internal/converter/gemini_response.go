@@ -83,17 +83,16 @@ func geminiUsage(data map[string]any) (input, output, thoughts, cached int) {
 }
 
 func geminiFinish(finish string, hasTools bool) (chat, anthropic, status, reason string) {
-	if hasTools {
-		return "tool_calls", "tool_use", "completed", ""
-	}
 	switch finish {
 	case "MAX_TOKENS":
 		return "length", "max_tokens", "incomplete", "max_output_tokens"
 	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST":
 		return "content_filter", "refusal", "incomplete", "content_filter"
-	default:
-		return "stop", "end_turn", "completed", ""
 	}
+	if hasTools {
+		return "tool_calls", "tool_use", "completed", ""
+	}
+	return "stop", "end_turn", "completed", ""
 }
 
 // ConvertGeminiResponseChecked 将 Gemini 原生响应转换为现有客户端协议。
@@ -138,7 +137,7 @@ func ConvertGeminiResponseChecked(data map[string]any, clientFormat, originalMod
 		for _, c := range parsed.calls {
 			blocks = append(blocks, map[string]any{"type": "tool_use", "id": c.id, "name": c.name, "input": c.args})
 		}
-		return map[string]any{"id": "msg_" + shortID(), "type": "message", "role": "assistant", "model": originalModel, "content": blocks, "stop_reason": stop, "stop_sequence": nil, "usage": map[string]any{"input_tokens": input, "output_tokens": output}}, nil
+		return map[string]any{"id": "msg_" + shortID(), "type": "message", "role": "assistant", "model": originalModel, "content": blocks, "stop_reason": stop, "stop_sequence": nil, "usage": geminiAnthropicUsage(input, output, cached)}, nil
 	case "openai-chat":
 		message := map[string]any{"role": "assistant", "content": parsed.text}
 		if parsed.reasoning != "" {
@@ -172,6 +171,15 @@ func ConvertGeminiResponseChecked(data map[string]any, clientFormat, originalMod
 	default:
 		return nil, fmt.Errorf("不支持 Gemini 响应客户端格式 %q", clientFormat)
 	}
+}
+
+// geminiAnthropicUsage 将包含缓存命中的输入总量拆为 Anthropic 的独立计数桶。
+func geminiAnthropicUsage(input, output, cached int) map[string]any {
+	freshInput := input - cached
+	if freshInput < 0 {
+		freshInput = 0
+	}
+	return map[string]any{"input_tokens": freshInput, "output_tokens": output, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0}
 }
 
 func geminiChatUsage(input, output, thoughts, cached int) map[string]any {

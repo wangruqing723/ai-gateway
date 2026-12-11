@@ -3,6 +3,7 @@ package converter
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // UpstreamError 保留上游明确失败的最小证据，不包含成功输出或工具参数。
@@ -47,6 +48,9 @@ func ParseUpstreamError(data map[string]any, format string) *UpstreamError {
 		}
 		if code, ok := maxTokensNumber(obj["code"]); ok {
 			e.Code = fmt.Sprint(code)
+		}
+		if strings.Contains(strings.ToLower(e.Message), "input token count exceeds the maximum number of tokens allowed") {
+			e.Code = "context_length_exceeded"
 		}
 	}
 	if flat {

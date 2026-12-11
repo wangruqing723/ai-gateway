@@ -83,7 +83,6 @@ func FromAnthropic(body map[string]any) *Internal {
 // FromOpenAIChat OpenAI Chat 请求 → 内部格式。
 func FromOpenAIChat(body map[string]any) *Internal {
 	var messages []any
-	var systemParts []string
 	var conversionErr error
 
 	for _, m := range getSlice(body, "messages") {
@@ -92,12 +91,6 @@ func FromOpenAIChat(body map[string]any) *Internal {
 			continue
 		}
 		role := getString(msg, "role")
-		if role == "system" {
-			if text := systemTextFromContent(msg["content"]); text != "" {
-				systemParts = append(systemParts, text)
-			}
-			continue
-		}
 		if role == "tool" {
 			appendCanonicalBlocks(&messages, "user", []any{map[string]any{
 				"type":        "tool_result",
@@ -118,14 +111,19 @@ func FromOpenAIChat(body map[string]any) *Internal {
 		}
 		messages = append(messages, map[string]any{"role": role, "content": content})
 	}
+	messages, system := hoistInstructionMessages(messages, nil)
+	maxTokens := getIntDefault(body, "max_tokens", DefaultMaxTokens)
+	if _, exists := body["max_tokens"]; !exists {
+		maxTokens = getIntDefault(body, "max_completion_tokens", DefaultMaxTokens)
+	}
 	tools, toolsErr := normalizeOpenAIChatTools(body["tools"])
 
 	return &Internal{
 		Model:     getString(body, "model"),
 		Messages:  messages,
-		System:    normalizeSystem(strings.Join(systemParts, "\n")),
+		System:    system,
 		Stream:    getBool(body, "stream"),
-		MaxTokens: getIntDefault(body, "max_tokens", DefaultMaxTokens),
+		MaxTokens: maxTokens,
 		Tools:     tools,
 		Extra:     body,
 		Err:       errors.Join(conversionErr, toolsErr),
@@ -225,7 +223,7 @@ func ToAnthropicBody(in *Internal, targetModel string) map[string]any {
 	messages, system := hoistInstructionMessages(in.Messages, in.System)
 	body := map[string]any{
 		"model":      targetModel,
-		"messages":   messages,
+		"messages":   normalizeAnthropicMessages(messages),
 		"max_tokens": in.MaxTokens,
 		"stream":     in.Stream,
 	}
@@ -258,7 +256,76 @@ func ToAnthropicBody(in *Internal, targetModel string) map[string]any {
 			toolChoice["disable_parallel_tool_use"] = true
 		}
 	}
+	if thinking, exists := in.Extra["thinking"]; exists {
+		body["thinking"] = thinking
+		if output, exists := in.Extra["output_config"]; exists {
+			body["output_config"] = output
+		}
+	} else {
+		effort, _ := in.Extra["reasoning_effort"].(string)
+		if effort == "" {
+			value, _ := responsesReasoningEffort(in.Extra["reasoning"])
+			effort, _ = value.(string)
+		}
+		switch effort {
+		case "none":
+			body["thinking"] = map[string]any{"type": "disabled"}
+		case "minimal", "low", "medium", "high", "xhigh", "max":
+			if effort == "minimal" {
+				effort = "low"
+			} else if effort == "xhigh" {
+				effort = "max"
+			}
+			body["thinking"] = map[string]any{"type": "adaptive"}
+			body["output_config"] = map[string]any{"effort": effort}
+		}
+	}
 	return body
+}
+
+// normalizeAnthropicMessages 清理空文本并合并相邻同角色；不修改共享的内部消息。
+func normalizeAnthropicMessages(messages []any) []any {
+	if len(messages) == 0 {
+		return messages
+	}
+	out := make([]any, 0, len(messages))
+	for _, value := range messages {
+		message, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		role := getString(message, "role")
+		if isInstructionRole(role) {
+			role = "user"
+		}
+		var blocks []any
+		switch content := message["content"].(type) {
+		case string:
+			if content != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": content})
+			}
+		case []any:
+			for _, value := range content {
+				block, ok := value.(map[string]any)
+				if ok && getString(block, "type") == "text" && block["text"] == "" {
+					continue
+				}
+				blocks = append(blocks, value)
+			}
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		if len(out) > 0 && (role == "user" || role == "assistant") {
+			previous := out[len(out)-1].(map[string]any)
+			if previous["role"] == role {
+				previous["content"] = append(previous["content"].([]any), blocks...)
+				continue
+			}
+		}
+		out = append(out, map[string]any{"role": role, "content": blocks})
+	}
+	return out
 }
 
 // ToAnthropicBodyChecked 在生成 Anthropic 请求体前检查 normalization 与目标协议约束。
@@ -298,6 +365,16 @@ func ToOpenAIChatBody(in *Internal, targetModel string) map[string]any {
 	}
 	if in.Tools != nil {
 		body["tools"] = canonicalToolsToOpenAIChat(in.Tools)
+		if choice := in.Extra["tool_choice"]; choice != nil {
+			if mapped, err := toolChoiceToOpenAIChat(choice); err == nil {
+				body["tool_choice"] = mapped
+			}
+		}
+		if parallel := in.Extra["parallel_tool_calls"]; parallel != nil {
+			body["parallel_tool_calls"] = parallel
+		} else if choice, ok := in.Extra["tool_choice"].(map[string]any); ok && choice["disable_parallel_tool_use"] == true {
+			body["parallel_tool_calls"] = false
+		}
 	}
 	for _, k := range []string{"temperature", "top_p", "frequency_penalty", "presence_penalty"} {
 		if v, ok := in.Extra[k]; ok {
@@ -313,6 +390,8 @@ func ToOpenAIChatBody(in *Internal, targetModel string) map[string]any {
 	if effort, ok := responsesReasoningEffort(in.Extra["reasoning"]); ok {
 		body["reasoning_effort"] = effort
 	} else if effort, ok := in.Extra["reasoning_effort"]; ok {
+		body["reasoning_effort"] = effort
+	} else if effort, ok := anthropicReasoningEffort(in.Extra); ok {
 		body["reasoning_effort"] = effort
 	}
 	return body
@@ -345,6 +424,17 @@ func ToOpenAIResponsesBody(in *Internal, targetModel string) map[string]any {
 		body["tools"] = canonicalToolsToOpenAIResponses(in.Tools)
 	}
 	copyResponsesCompatibleExtras(body, in.Extra)
+	if _, exists := responsesReasoningEffort(body["reasoning"]); !exists {
+		if effort, ok := anthropicReasoningEffort(in.Extra); ok {
+			reasoning := map[string]any{"effort": effort}
+			if existing, ok := body["reasoning"].(map[string]any); ok {
+				for key, value := range existing {
+					reasoning[key] = value
+				}
+			}
+			body["reasoning"] = reasoning
+		}
+	}
 	// OpenAI Chat 允许只在 system 消息里提 "json" 来配合 response_format=json_object，
 	// 但 Responses 端点只检查 input 消息、不检查顶层 instructions。拆出 instructions 后
 	// 若导致 input 缺失 "json"，前置一条极简 developer 提示补齐协议要求。
@@ -794,6 +884,8 @@ func canonicalToolsToOpenAIResponses(tools any) any {
 		}
 		if strict, exists := tool["strict"]; exists {
 			function["strict"] = strict
+		} else {
+			function["strict"] = false
 		}
 		out = append(out, function)
 	}
@@ -1116,7 +1208,7 @@ func validateAnthropicTargetMessages(messages []any) error {
 		if !ok {
 			return fmt.Errorf("anthropic message %d must be an object", messageIndex)
 		}
-		// system / developer 由 hoistInstructionMessages 在构建阶段提到顶层 system，
+		// 开头 system / developer 提到顶层，中途指令原位降级为 user，
 		// 这里放行。其余角色 Anthropic 一律不认，且它返回的 400 不指向具体字段，
 		// 与其把请求送出去换一个无从反查的上游错误，不如在构建前直接失败。
 		if role := getString(message, "role"); role != "" && role != "user" && role != "assistant" && !isInstructionRole(role) {
@@ -1152,8 +1244,7 @@ func validateOpenAIChatTargetMessages(messages []any) error {
 		if !ok {
 			return fmt.Errorf("openai chat message %d must be an object", messageIndex)
 		}
-		// 与 Anthropic 目标同理：system / developer 会被 hoistInstructionMessages
-		// 归一成顶层 system 消息，其余角色 Chat 不认。
+		// 开头指令提升，中途指令原位映射为 system；其余角色 Chat 不认。
 		if role := getString(message, "role"); role != "" && role != "user" && role != "assistant" && !isInstructionRole(role) {
 			return fmt.Errorf("unsupported openai chat target message role %q", role)
 		}
@@ -1309,6 +1400,11 @@ func isMeaningfulExtra(key string, value any) bool {
 // Responses 会话状态和原生扩展。已经明确可转换的 text.format、reasoning.effort
 // 会在 ToOpenAIChatBody 中映射为 Chat 字段。
 func validateOpenAIChatTargetExtras(extra map[string]any) error {
+	if choice := extra["tool_choice"]; choice != nil {
+		if _, err := toolChoiceToOpenAIChat(choice); err != nil {
+			return err
+		}
+	}
 	if extra == nil {
 		return nil
 	}
@@ -1423,7 +1519,12 @@ func copyResponsesCompatibleExtras(body, extra map[string]any) {
 	if effort, exists := extra["reasoning_effort"]; exists && effort != nil {
 		if reasoning, _ := body["reasoning"].(map[string]any); reasoning != nil {
 			if _, exists := reasoning["effort"]; !exists {
-				reasoning["effort"] = effort
+				copied := make(map[string]any, len(reasoning)+1)
+				for key, value := range reasoning {
+					copied[key] = value
+				}
+				copied["effort"] = effort
+				body["reasoning"] = copied
 			}
 		} else {
 			body["reasoning"] = map[string]any{"effort": effort}
@@ -1479,6 +1580,68 @@ func StripUnsupportedCodexResponsesFields(body map[string]any) ([]string, error)
 		}
 	}
 	return dropped, nil
+}
+
+// anthropicReasoningEffort 将显式思考配置投影为 OpenAI 推理档位。
+func anthropicReasoningEffort(extra map[string]any) (string, bool) {
+	thinking, ok := extra["thinking"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	switch getString(thinking, "type") {
+	case "disabled":
+		return "none", true
+	case "enabled", "adaptive":
+		output, _ := extra["output_config"].(map[string]any)
+		switch effort := getString(output, "effort"); effort {
+		case "max":
+			return "xhigh", true
+		case "low", "medium", "high":
+			return effort, true
+		}
+		if getString(thinking, "type") == "adaptive" {
+			return "medium", true
+		}
+		budget := getIntDefault(thinking, "budget_tokens", 0)
+		if budget <= 4096 {
+			return "low", true
+		}
+		if budget <= 16384 {
+			return "medium", true
+		}
+		return "high", true
+	default:
+		return "", false
+	}
+}
+
+func toolChoiceToOpenAIChat(value any) (any, error) {
+	switch choice := value.(type) {
+	case string:
+		switch choice {
+		case "auto", "none", "required":
+			return choice, nil
+		case "any":
+			return "required", nil
+		}
+	case map[string]any:
+		switch getString(choice, "type") {
+		case "auto", "none":
+			return choice["type"], nil
+		case "any", "required":
+			return "required", nil
+		case "tool", "function":
+			name := getString(choice, "name")
+			if name == "" {
+				function, _ := choice["function"].(map[string]any)
+				name = getString(function, "name")
+			}
+			if name != "" {
+				return map[string]any{"type": "function", "function": map[string]any{"name": name}}, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("不支持转换为 OpenAI Chat 的 tool_choice：%#v", value)
 }
 
 func toolChoiceToAnthropic(value any) (map[string]any, error) {
@@ -1739,43 +1902,28 @@ func isInstructionRole(role string) bool {
 	return role == "system" || role == "developer"
 }
 
-// hoistInstructionMessages 把 messages 里的 system / developer 消息提到顶层 system。
-// Anthropic 的 messages 只认 user 和 assistant，混进第三种角色时整个请求体会被
-// 判为格式非法（实测 GLM 的 Anthropic 兼容入口返回 400 "Request body format
-// invalid"，且错误正文不指向具体字段，很难反查）。Codex 的 Responses 请求首个
-// input item 恰好就是 `role: developer`，这条路径必然撞上。
-//
-// 顺序上把顶层 instructions 放在前、消息里提出来的指令放在后：Responses 的
-// instructions 是全局提示，input 里的 developer item 是本轮追加的项目级指令，
-// 这个先后与客户端原始请求一致。
-//
-// 含非文本块（图片等）的指令消息不做提升——Anthropic 的 system 只接受文本，
-// 提升等于静默丢图。这类消息降级成 user，内容完整保留。
+// hoistInstructionMessages 只提升开头连续指令，保持对话中途指令的位置和缓存前缀。
+// 非纯文本指令保留内容并降级为 user，避免提升时丢失图片。
 func hoistInstructionMessages(messages []any, system any) ([]any, any) {
-	hasInstructionRole := false
-	for _, value := range messages {
-		message, ok := value.(map[string]any)
-		if ok && isInstructionRole(getString(message, "role")) {
-			hasInstructionRole = true
-			break
-		}
-	}
-	if !hasInstructionRole {
+	if len(messages) == 0 {
 		return messages, system
 	}
-
-	out := make([]any, 0, len(messages))
-	parts := make([]string, 0, 2)
+	first, ok := messages[0].(map[string]any)
+	if !ok || !isInstructionRole(getString(first, "role")) {
+		return messages, system
+	}
+	parts := []string{}
 	if text := systemTextFromContent(system); text != "" {
 		parts = append(parts, text)
 	}
+	out := make([]any, 0, len(messages))
+	leading := true
 	for _, value := range messages {
 		message, ok := value.(map[string]any)
-		if !ok {
-			out = append(out, value)
-			continue
+		if !ok || !isInstructionRole(getString(message, "role")) {
+			leading = false
 		}
-		if !isInstructionRole(getString(message, "role")) {
+		if !leading {
 			out = append(out, value)
 			continue
 		}
@@ -1793,7 +1941,7 @@ func hoistInstructionMessages(messages []any, system any) ([]any, any) {
 		}
 	}
 	if len(parts) == 0 {
-		return out, nil
+		return out, system
 	}
 	return out, strings.Join(parts, "\n")
 }
@@ -1837,6 +1985,12 @@ func appendCanonicalBlocks(messages *[]any, role string, blocks []any) {
 
 func canonicalMessageToOpenAIChat(message map[string]any) []any {
 	role := getString(message, "role")
+	if isInstructionRole(role) && instructionContentIsTextOnly(message["content"]) {
+		return []any{map[string]any{"role": "system", "content": systemTextFromContent(message["content"])}}
+	}
+	if isInstructionRole(role) {
+		role = "system"
+	}
 	blocks, ok := message["content"].([]any)
 	if !ok {
 		return []any{map[string]any{"role": role, "content": toOpenAIContent(message["content"])}}

@@ -59,8 +59,8 @@ func (t *geminiStream) start() []string {
 	}
 	t.s.started = true
 	if t.format == "anthropic" {
-		input, _, _, _ := geminiUsage(t.usage)
-		return []string{sseEvent("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": t.s.msgID, "type": "message", "role": "assistant", "model": t.s.model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": map[string]any{"input_tokens": input, "output_tokens": 0}}})}
+		input, _, _, cached := geminiUsage(t.usage)
+		return []string{sseEvent("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": t.s.msgID, "type": "message", "role": "assistant", "model": t.s.model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": geminiAnthropicUsage(input, 0, cached)}})}
 	}
 	return []string{chatDelta(t.s.msgID, t.s.model, map[string]any{"role": "assistant"}, nil)}
 }
@@ -211,7 +211,7 @@ func (t *geminiStream) complete(finish string) []string {
 		out = append(out, responseEvent(t.s, event, map[string]any{"type": event, "response": response}))
 	case "anthropic":
 		out = append(out, t.closeTextBlock()...)
-		out = append(out, sseEvent("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": anthropic, "stop_sequence": nil}, "usage": map[string]any{"input_tokens": input, "output_tokens": output}}), sseEvent("message_stop", map[string]any{"type": "message_stop"}))
+		out = append(out, sseEvent("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": anthropic, "stop_sequence": nil}, "usage": geminiAnthropicUsage(input, output, cached)}), sseEvent("message_stop", map[string]any{"type": "message_stop"}))
 	default:
 		out = append(out, chatDelta(t.s.msgID, t.s.model, map[string]any{}, chat), dataLine(map[string]any{"id": t.s.msgID, "object": "chat.completion.chunk", "created": nowUnix(), "model": t.s.model, "choices": []any{}, "usage": geminiChatUsage(input, output, thoughts, cached)}), "data: [DONE]\n\n")
 	}

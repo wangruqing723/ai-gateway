@@ -1247,8 +1247,8 @@ func TestInstructionRoleWithImageDemotesToUser(t *testing.T) {
 		t.Fatalf("ToAnthropicBodyChecked err = %v", err)
 	}
 	messages, _ := body["messages"].([]any)
-	if len(messages) != 2 {
-		t.Fatalf("messages 长度 = %d, want 2（降级而非丢弃）: %#v", len(messages), messages)
+	if len(messages) != 1 {
+		t.Fatalf("messages 长度 = %d, want 1（降级后合并相邻 user）: %#v", len(messages), messages)
 	}
 	first, _ := messages[0].(map[string]any)
 	if got := getString(first, "role"); got != "user" {
@@ -1720,4 +1720,338 @@ func TestToOpenAIResponsesBodyJSONObjectInputHint(t *testing.T) {
 			t.Fatalf("原请求未提 json 时不应伪造提示，实际长度 %d", len(input))
 		}
 	})
+}
+
+func TestResponsesToolStrictDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  any
+	}{
+		{"缺省", nil, false},
+		{"显式开启", map[string]any{"strict": true}, true},
+		{"显式关闭", map[string]any{"strict": false}, false},
+		{"显式空值", map[string]any{"strict": nil}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := map[string]any{"name": "lookup", "input_schema": map[string]any{"type": "object"}}
+			for k, v := range tc.extra {
+				tool[k] = v
+			}
+			got := canonicalToolsToOpenAIResponses([]any{tool}).([]any)[0].(map[string]any)
+			if value, exists := got["strict"]; !exists || value != tc.want {
+				t.Fatalf("strict = %#v，预期 %#v", got, tc.want)
+			}
+			if _, exists := tool["strict"]; exists != (tc.extra != nil) {
+				t.Fatal("源工具被修改")
+			}
+		})
+	}
+}
+
+func TestChatMaxCompletionTokensFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want int
+	}{
+		{"默认", map[string]any{}, DefaultMaxTokens},
+		{"兼容字段", map[string]any{"max_completion_tokens": float64(1024)}, 1024},
+		{"旧字段优先", map[string]any{"max_tokens": 2048, "max_completion_tokens": 1024}, 2048},
+		{"显式零值", map[string]any{"max_tokens": 0, "max_completion_tokens": 1024}, 0},
+		{"存在但为空", map[string]any{"max_tokens": nil, "max_completion_tokens": 1024}, DefaultMaxTokens},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FromOpenAIChat(tc.body).MaxTokens; got != tc.want {
+				t.Fatalf("MaxTokens = %d，预期 %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChatToolChoiceMapping(t *testing.T) {
+	function := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
+	for _, tc := range []struct {
+		name    string
+		choice  any
+		want    any
+		invalid bool
+	}{
+		{"自动", "auto", "auto", false},
+		{"禁用", "none", "none", false},
+		{"必须", "required", "required", false},
+		{"任意", "any", "required", false},
+		{"自动对象", map[string]any{"type": "auto"}, "auto", false},
+		{"禁用对象", map[string]any{"type": "none"}, "none", false},
+		{"任意对象", map[string]any{"type": "any"}, "required", false},
+		{"必须对象", map[string]any{"type": "required"}, "required", false},
+		{"Anthropic工具", map[string]any{"type": "tool", "name": "lookup"}, function, false},
+		{"Responses工具", map[string]any{"type": "function", "name": "lookup"}, function, false},
+		{"Chat工具", function, function, false},
+		{"未知字符串", "other", nil, true},
+		{"未知对象", map[string]any{"type": "other"}, nil, true},
+		{"缺少名称", map[string]any{"type": "function"}, nil, true},
+		{"错误类型", true, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &Internal{Tools: []any{map[string]any{"name": "lookup"}}, Extra: map[string]any{"tool_choice": tc.choice}}
+			body, err := ToOpenAIChatBodyChecked(in, "model")
+			if tc.invalid {
+				if err == nil {
+					t.Fatal("无效选择应拒绝")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireJSONEqual(t, tc.want, body["tool_choice"])
+		})
+	}
+}
+
+func TestChatParallelToolCallsMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tools   any
+		extra   map[string]any
+		want    any
+		present bool
+	}{
+		{"显式开启优先", []any{}, map[string]any{"parallel_tool_calls": true, "tool_choice": map[string]any{"type": "auto", "disable_parallel_tool_use": true}}, true, true},
+		{"显式关闭", []any{}, map[string]any{"parallel_tool_calls": false}, false, true},
+		{"Anthropic禁用", []any{}, map[string]any{"tool_choice": map[string]any{"type": "auto", "disable_parallel_tool_use": true}}, false, true},
+		{"空值回退", []any{}, map[string]any{"parallel_tool_calls": nil, "tool_choice": map[string]any{"type": "auto", "disable_parallel_tool_use": true}}, false, true},
+		{"默认不写", []any{}, nil, nil, false},
+		{"无工具不写", nil, map[string]any{"parallel_tool_calls": false, "tool_choice": "required"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := ToOpenAIChatBodyChecked(&Internal{Tools: tc.tools, Extra: tc.extra}, "model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, present := body["parallel_tool_calls"]
+			if present != tc.present || got != tc.want {
+				t.Fatalf("parallel_tool_calls = %#v", body)
+			}
+			if tc.tools == nil && body["tool_choice"] != nil {
+				t.Fatal("无工具仍写入选择")
+			}
+		})
+	}
+}
+
+func TestInstructionMessagesKeepMiddlePosition(t *testing.T) {
+	for _, source := range []string{"chat", "responses", "anthropic"} {
+		for _, role := range []string{"system", "developer"} {
+			t.Run(source+"/"+role, func(t *testing.T) {
+				messages := []any{
+					map[string]any{"role": role, "content": "开头"},
+					map[string]any{"role": "system", "content": "连续指令"},
+					map[string]any{"role": "user", "content": "问题"},
+					map[string]any{"role": "assistant", "content": "回答"},
+					map[string]any{"role": role, "content": "中途指令"},
+					map[string]any{"role": "assistant", "content": "继续"},
+				}
+				var in *Internal
+				switch source {
+				case "chat":
+					in = FromOpenAIChat(map[string]any{"messages": messages})
+				case "responses":
+					in = FromOpenAIResponses(map[string]any{"input": messages})
+				default:
+					in = FromAnthropic(map[string]any{"messages": messages})
+				}
+				before, _ := json.Marshal(in)
+				chat, err := ToOpenAIChatBodyChecked(in, "model")
+				if err != nil {
+					t.Fatal(err)
+				}
+				cm := chat["messages"].([]any)
+				if len(cm) != 5 {
+					t.Fatalf("Chat 消息 = %#v", cm)
+				}
+				requireJSONEqual(t, map[string]any{"role": "system", "content": "开头\n连续指令"}, cm[0])
+				requireJSONEqual(t, map[string]any{"role": "system", "content": "中途指令"}, cm[3])
+				anthropic, err := ToAnthropicBodyChecked(in, "model")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if anthropic["system"] != "开头\n连续指令" {
+					t.Fatalf("系统前缀被中途指令改变：%#v", anthropic)
+				}
+				am := anthropic["messages"].([]any)
+				if len(am) != 4 || am[2].(map[string]any)["role"] != "user" {
+					t.Fatalf("Anthropic 消息 = %#v", am)
+				}
+				if systemTextFromContent(am[2].(map[string]any)["content"]) != "中途指令" {
+					t.Fatal("中途指令丢失")
+				}
+				after, _ := json.Marshal(in)
+				if string(before) != string(after) {
+					t.Fatal("内部请求被修改")
+				}
+			})
+		}
+	}
+}
+
+func TestAnthropicMessagesCleanAndMerge(t *testing.T) {
+	text := func(s string) any { return map[string]any{"type": "text", "text": s} }
+	message := func(role string, content any) any { return map[string]any{"role": role, "content": content} }
+	tool := map[string]any{"type": "tool_use", "id": "call", "name": "lookup", "input": map[string]any{}}
+	for _, tc := range []struct {
+		name     string
+		messages []any
+		want     []any
+	}{
+		{"空列表", []any{}, []any{}},
+		{"全部为空", []any{message("user", ""), message("assistant", []any{text("")})}, []any{}},
+		{"清理与合并", []any{message("user", []any{text(""), text("a")}), message("user", "b"), message("assistant", []any{text(""), tool}), message("assistant", "c"), message("user", "d")}, []any{message("user", []any{text("a"), text("b")}), message("assistant", []any{tool, text("c")}), message("user", []any{text("d")})}},
+		{"跨空消息合并", []any{message("user", "a"), message("assistant", ""), message("user", "b")}, []any{message("user", []any{text("a"), text("b")})}},
+		{"中途指令合并", []any{message("user", "a"), message("developer", []any{text("b")}), message("user", "c")}, []any{message("user", []any{text("a"), text("b"), text("c")})}},
+		{"保留空白", []any{message("user", " ")}, []any{message("user", []any{text(" ")})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &Internal{Messages: tc.messages}
+			before, _ := json.Marshal(in)
+			body, err := ToAnthropicBodyChecked(in, "model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireJSONEqual(t, tc.want, body["messages"])
+			after, _ := json.Marshal(in)
+			if string(before) != string(after) {
+				t.Fatal("内部消息被清理或合并污染")
+			}
+		})
+	}
+}
+
+func TestAnthropicReasoningEffortToOpenAI(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		thinking map[string]any
+		output   any
+		want     string
+	}{
+		{"关闭", map[string]any{"type": "disabled"}, map[string]any{"effort": "max"}, "none"},
+		{"低边界", map[string]any{"type": "enabled", "budget_tokens": 4096}, nil, "low"},
+		{"中下边界", map[string]any{"type": "enabled", "budget_tokens": float64(4097)}, nil, "medium"},
+		{"中上边界", map[string]any{"type": "enabled", "budget_tokens": 16384}, nil, "medium"},
+		{"高", map[string]any{"type": "enabled", "budget_tokens": 16385}, nil, "high"},
+		{"自适应默认", map[string]any{"type": "adaptive"}, nil, "medium"},
+		{"最大优先", map[string]any{"type": "enabled", "budget_tokens": 1024}, map[string]any{"effort": "max"}, "xhigh"},
+		{"低优先", map[string]any{"type": "adaptive"}, map[string]any{"effort": "low"}, "low"},
+		{"中优先", map[string]any{"type": "enabled", "budget_tokens": 32768}, map[string]any{"effort": "medium"}, "medium"},
+		{"高优先", map[string]any{"type": "adaptive"}, map[string]any{"effort": "high"}, "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &Internal{Extra: map[string]any{"thinking": tc.thinking, "output_config": tc.output}}
+			chat, err := ToOpenAIChatBodyChecked(in, "model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if chat["reasoning_effort"] != tc.want {
+				t.Fatalf("Chat = %#v", chat)
+			}
+			responses, err := ToOpenAIResponsesBodyChecked(in, "model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireJSONEqual(t, map[string]any{"effort": tc.want}, responses["reasoning"])
+		})
+	}
+}
+
+func TestOpenAIReasoningEffortToAnthropic(t *testing.T) {
+	for _, source := range []string{"chat", "responses"} {
+		for _, effort := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "unknown", ""} {
+			t.Run(source+"/"+effort, func(t *testing.T) {
+				extra := map[string]any{}
+				if source == "chat" {
+					extra["reasoning_effort"] = effort
+				} else {
+					extra["reasoning"] = map[string]any{"effort": effort}
+				}
+				body, err := ToAnthropicBodyChecked(&Internal{Extra: extra}, "model")
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch effort {
+				case "none":
+					requireJSONEqual(t, map[string]any{"type": "disabled"}, body["thinking"])
+				case "", "unknown":
+					if body["thinking"] != nil {
+						t.Fatalf("未知档位不应映射：%#v", body)
+					}
+				default:
+					requireJSONEqual(t, map[string]any{"type": "adaptive"}, body["thinking"])
+					mapped := effort
+					if mapped == "minimal" {
+						mapped = "low"
+					}
+					if mapped == "xhigh" {
+						mapped = "max"
+					}
+					requireJSONEqual(t, map[string]any{"effort": mapped}, body["output_config"])
+				}
+			})
+		}
+	}
+}
+
+func TestNativeReasoningConfigTakesPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  string
+	}{
+		{"Chat字段", map[string]any{"thinking": map[string]any{"type": "disabled"}, "reasoning_effort": "high"}, "high"},
+		{"Responses字段", map[string]any{"thinking": map[string]any{"type": "disabled"}, "reasoning": map[string]any{"effort": "low"}, "reasoning_effort": "high"}, "low"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &Internal{Extra: tc.extra}
+			before, _ := json.Marshal(in)
+			if body := ToOpenAIChatBody(in, "model"); body["reasoning_effort"] != tc.want {
+				t.Fatalf("Chat = %#v", body)
+			}
+			body := ToOpenAIResponsesBody(in, "model")
+			requireJSONEqual(t, map[string]any{"effort": tc.want}, body["reasoning"])
+			anthropic := ToAnthropicBody(in, "model")
+			requireJSONEqual(t, tc.extra["thinking"], anthropic["thinking"])
+			after, _ := json.Marshal(in)
+			if string(before) != string(after) {
+				t.Fatal("原请求被修改")
+			}
+		})
+	}
+	for _, thinking := range []any{nil, map[string]any{"type": "enabled", "budget_tokens": 8192}, map[string]any{"type": "adaptive"}} {
+		extra := map[string]any{"thinking": thinking, "output_config": map[string]any{"effort": "max"}, "reasoning_effort": "low"}
+		body := ToAnthropicBody(&Internal{Extra: extra}, "model")
+		requireJSONEqual(t, thinking, body["thinking"])
+		requireJSONEqual(t, extra["output_config"], body["output_config"])
+	}
+}
+
+func TestHoistOnlyLeadingInstructionRun(t *testing.T) {
+	message := func(role, text string) any { return map[string]any{"role": role, "content": text} }
+	for _, tc := range []struct {
+		name         string
+		messages     []any
+		wantMessages []any
+		wantSystem   any
+	}{
+		{"空消息", nil, nil, "顶层"},
+		{"开头连续", []any{message("system", "一"), message("developer", "二"), message("user", "问题")}, []any{message("user", "问题")}, "顶层\n一\n二"},
+		{"中途不提升", []any{message("user", "问题"), message("system", "中途")}, []any{message("user", "问题"), message("system", "中途")}, "顶层"},
+		{"全部指令", []any{message("developer", "一")}, []any{}, "顶层\n一"},
+		{"无效消息终止前缀", []any{false, message("system", "中途")}, []any{false, message("system", "中途")}, "顶层"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			messages, system := hoistInstructionMessages(tc.messages, "顶层")
+			requireJSONEqual(t, tc.wantMessages, messages)
+			requireJSONEqual(t, tc.wantSystem, system)
+		})
+	}
 }

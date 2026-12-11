@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -45,7 +46,7 @@ func TestGeminiRequestToolsAndSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	contents := body["contents"].([]any)
-	if len(contents) != 3 {
+	if len(contents) != 4 {
 		t.Fatal(contents)
 	}
 	parts := contents[1].(map[string]any)["parts"].([]any)
@@ -54,11 +55,15 @@ func TestGeminiRequestToolsAndSignature(t *testing.T) {
 	}
 	userParts := contents[2].(map[string]any)["parts"].([]any)
 	response := userParts[0].(map[string]any)["functionResponse"].(map[string]any)
-	if response["name"] != "run" || response["response"].(map[string]any)["error"] != "failed" || len(userParts) != 2 {
+	if response["name"] != "run" || response["response"].(map[string]any)["error"] != "failed" || len(userParts) != 1 {
 		t.Fatal(userParts)
 	}
+	mediaParts := contents[3].(map[string]any)["parts"].([]any)
+	if len(mediaParts) != 1 || mediaParts[0].(map[string]any)["inlineData"] == nil {
+		t.Fatal(mediaParts)
+	}
 	config := body["generationConfig"].(map[string]any)
-	if config["responseMimeType"] != "application/json" || config["thinkingConfig"].(map[string]any)["thinkingLevel"] != "LOW" {
+	if config["responseMimeType"] != nil || config["responseSchema"] != nil || config["thinkingConfig"].(map[string]any)["thinkingLevel"] != "LOW" {
 		t.Fatal(config)
 	}
 	choice := body["toolConfig"].(map[string]any)["functionCallingConfig"].(map[string]any)
@@ -89,6 +94,181 @@ func TestGeminiCompatibility(t *testing.T) {
 		if err := ValidateTargetCompatibility(in, "gemini"); err == nil {
 			t.Fatal("应拒绝", block)
 		}
+	}
+}
+
+func TestGeminiFunctionResponseTurns(t *testing.T) {
+	result := map[string]any{"type": "tool_result", "tool_use_id": "call", "content": "结果"}
+	text := map[string]any{"type": "text", "text": "继续"}
+	image := map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+	for _, tc := range []struct {
+		name     string
+		messages []any
+		want     [][]string
+	}{
+		{"纯工具结果", []any{map[string]any{"role": "user", "content": []any{result, result}}}, [][]string{{"functionResponse", "functionResponse"}}},
+		{"纯文本媒体", []any{map[string]any{"role": "user", "content": []any{text, image}}}, [][]string{{"text", "inlineData"}}},
+		{"混合消息", []any{map[string]any{"role": "user", "content": []any{text, result, image, result}}}, [][]string{{"functionResponse", "functionResponse"}, {"text", "inlineData"}}},
+		{"相邻消息合并后拆分", []any{map[string]any{"role": "user", "content": []any{result}}, map[string]any{"role": "user", "content": []any{text, image}}}, [][]string{{"functionResponse"}, {"text", "inlineData"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contents := geminiContents(tc.messages)
+			if len(contents) != len(tc.want) {
+				t.Fatalf("content 数量不符: %v", contents)
+			}
+			for i, want := range tc.want {
+				content := contents[i].(map[string]any)
+				parts := content["parts"].([]any)
+				if content["role"] != "user" || len(parts) != len(want) {
+					t.Fatal(content)
+				}
+				for j, key := range want {
+					if parts[j].(map[string]any)[key] == nil {
+						t.Fatal(parts)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGeminiToolsSuppressResponseFormat(t *testing.T) {
+	for _, format := range []map[string]any{
+		{"type": "json_object"},
+		{"type": "json_schema", "schema": map[string]any{"type": "object"}},
+	} {
+		for _, key := range []string{"response_format", "text"} {
+			for _, hasTools := range []bool{false, true} {
+				extra := map[string]any{key: format}
+				if key == "text" {
+					extra[key] = map[string]any{"format": format}
+				}
+				in := &Internal{MaxTokens: 100, Extra: extra}
+				if hasTools {
+					in.Tools = []any{map[string]any{"name": "run", "input_schema": map[string]any{"type": "object"}}}
+				}
+				body, err := ToGeminiBodyChecked(in, "m")
+				if err != nil {
+					t.Fatal(err)
+				}
+				config := body["generationConfig"].(map[string]any)
+				if hasTools {
+					if config["responseMimeType"] != nil || config["responseSchema"] != nil {
+						t.Fatal(config)
+					}
+				} else if config["responseMimeType"] != "application/json" || (format["type"] == "json_schema" && config["responseSchema"] == nil) {
+					t.Fatal(config)
+				}
+			}
+		}
+	}
+	for _, value := range []any{"错误", map[string]any{"format": "错误"}, map[string]any{"format": map[string]any{"type": "json_schema"}}} {
+		if err := validateGeminiTargetExtras(map[string]any{"text": value}); err == nil {
+			t.Fatalf("应拒绝不合法 text: %v", value)
+		}
+	}
+}
+
+func TestGeminiToolResultDocuments(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		source    any
+		wantText  string
+		wantMedia bool
+		wantError string
+	}{
+		{"文本", map[string]any{"type": "text", "data": "文档正文"}, "前言\n文档正文", false, ""},
+		{"空文本", map[string]any{"type": "text", "data": ""}, "前言\n", false, ""},
+		{"PDF", map[string]any{"type": "base64", "media_type": "application/pdf", "data": "cGRm"}, "前言", true, ""},
+		{"缺少对象", nil, "", false, "source 必须为对象"},
+		{"非对象", "错误", "", false, "source 必须为对象"},
+		{"文本缺少数据", map[string]any{"type": "text"}, "", false, "data 必须为字符串"},
+		{"文本数据类型错误", map[string]any{"type": "text", "data": 1}, "", false, "data 必须为字符串"},
+		{"PDF缺少类型", map[string]any{"type": "base64", "data": "cGRm"}, "", false, "media_type 或 data"},
+		{"PDF缺少数据", map[string]any{"type": "base64", "media_type": "application/pdf", "data": ""}, "", false, "media_type 或 data"},
+		{"URL", map[string]any{"type": "url", "url": "https://invalid.example/doc"}, "", false, "仅支持 text 或 base64"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &Internal{MaxTokens: 100, Messages: []any{
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "doc", "name": "read", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "doc", "content": []any{map[string]any{"type": "text", "text": "前言"}, map[string]any{"type": "document", "source": tc.source}}}}},
+			}}
+			before, _ := json.Marshal(in)
+			body, err := ToGeminiBodyChecked(in, "m")
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("错误不符: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			contents := body["contents"].([]any)
+			wantCount := 2
+			if tc.wantMedia {
+				wantCount++
+			}
+			if len(contents) != wantCount {
+				t.Fatal(contents)
+			}
+			parts := contents[1].(map[string]any)["parts"].([]any)
+			response := parts[0].(map[string]any)["functionResponse"].(map[string]any)["response"].(map[string]any)
+			if len(parts) != 1 || response["result"] != tc.wantText {
+				t.Fatal(parts)
+			}
+			if tc.wantMedia {
+				media := contents[2].(map[string]any)["parts"].([]any)[0].(map[string]any)["inlineData"].(map[string]any)
+				if media["mimeType"] != "application/pdf" || media["data"] != "cGRm" {
+					t.Fatal(media)
+				}
+			}
+			after, _ := json.Marshal(in)
+			if string(before) != string(after) {
+				t.Fatal("转换修改了原始请求")
+			}
+		})
+	}
+}
+
+func TestGeminiHighReasoningEffort(t *testing.T) {
+	for _, effort := range []string{"xhigh", "max"} {
+		for _, extra := range []map[string]any{{"reasoning_effort": effort}, {"reasoning": map[string]any{"effort": effort}}} {
+			body, err := ToGeminiBodyChecked(&Internal{MaxTokens: 100, Extra: extra}, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			thinking := body["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any)
+			if thinking["thinkingLevel"] != "HIGH" || thinking["includeThoughts"] != true {
+				t.Fatal(thinking)
+			}
+		}
+	}
+}
+
+func TestGeminiMidConversationInstructionStaysInPlace(t *testing.T) {
+	in := &Internal{MaxTokens: 100, Messages: []any{
+		map[string]any{"role": "system", "content": "开头指令"},
+		map[string]any{"role": "user", "content": "问题"},
+		map[string]any{"role": "assistant", "content": "回答"},
+		map[string]any{"role": "developer", "content": "中途指令"},
+		map[string]any{"role": "user", "content": "追问"},
+	}}
+	body, err := ToGeminiBodyChecked(in, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	system := body["systemInstruction"].(map[string]any)["parts"].([]any)
+	if len(system) != 1 || system[0].(map[string]any)["text"] != "开头指令" {
+		t.Fatal(system)
+	}
+	contents := body["contents"].([]any)
+	if len(contents) != 3 {
+		t.Fatal(contents)
+	}
+	last := contents[2].(map[string]any)
+	if last["role"] != "user" || !reflect.DeepEqual(last["parts"], []any{map[string]any{"text": "中途指令"}, map[string]any{"text": "追问"}}) {
+		t.Fatal(last)
 	}
 }
 
@@ -156,6 +336,66 @@ func TestThoughtSignatureCache(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestGeminiResponseFinishPriority(t *testing.T) {
+	for _, finish := range []string{"MAX_TOKENS", "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "STOP", ""} {
+		for _, hasTools := range []bool{false, true} {
+			parts := []any{map[string]any{"text": "正文"}}
+			if hasTools {
+				parts = append(parts, map[string]any{"functionCall": map[string]any{"id": "priority", "name": "run", "args": map[string]any{}}})
+			}
+			wantChat, wantAnthropic, wantStatus, wantReason := "stop", "end_turn", "completed", ""
+			if finish == "MAX_TOKENS" {
+				wantChat, wantAnthropic, wantStatus, wantReason = "length", "max_tokens", "incomplete", "max_output_tokens"
+			} else if finish != "STOP" && finish != "" {
+				wantChat, wantAnthropic, wantStatus, wantReason = "content_filter", "refusal", "incomplete", "content_filter"
+			} else if hasTools {
+				wantChat, wantAnthropic = "tool_calls", "tool_use"
+			}
+			for _, format := range []string{"openai-chat", "anthropic", "openai-responses"} {
+				data := map[string]any{"candidates": []any{map[string]any{"finishReason": finish, "content": map[string]any{"parts": parts}}}}
+				got, err := ConvertGeminiResponseChecked(data, format, "m")
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch format {
+				case "openai-chat":
+					if got["choices"].([]any)[0].(map[string]any)["finish_reason"] != wantChat {
+						t.Fatal(finish, hasTools, got)
+					}
+				case "anthropic":
+					if got["stop_reason"] != wantAnthropic {
+						t.Fatal(finish, hasTools, got)
+					}
+				case "openai-responses":
+					if got["status"] != wantStatus {
+						t.Fatal(finish, hasTools, got)
+					}
+					if wantReason != "" && got["incomplete_details"].(map[string]any)["reason"] != wantReason {
+						t.Fatal(got)
+					}
+					if wantReason == "" && got["incomplete_details"] != nil {
+						t.Fatal(got)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestGeminiAnthropicUsage(t *testing.T) {
+	for _, tc := range []struct{ input, cached, fresh int }{{10, 4, 6}, {10, 0, 10}, {0, 0, 0}, {10, 10, 0}, {10, 12, 0}} {
+		data := map[string]any{"candidates": []any{map[string]any{"finishReason": "STOP", "content": map[string]any{"parts": []any{map[string]any{"text": "正文"}}}}}, "usageMetadata": map[string]any{"promptTokenCount": tc.input, "candidatesTokenCount": 3, "thoughtsTokenCount": 2, "cachedContentTokenCount": tc.cached}}
+		got, err := ConvertGeminiResponseChecked(data, "anthropic", "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]any{"input_tokens": tc.fresh, "output_tokens": 5, "cache_read_input_tokens": tc.cached, "cache_creation_input_tokens": 0}
+		if !reflect.DeepEqual(got["usage"], want) {
+			t.Fatalf("usage 不符: %v，预期 %v", got["usage"], want)
+		}
+	}
 }
 
 func TestGeminiResponse(t *testing.T) {

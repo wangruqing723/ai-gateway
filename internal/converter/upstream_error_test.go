@@ -5,6 +5,19 @@ import (
 	"testing"
 )
 
+func TestGeminiContextLengthErrorNormalization(t *testing.T) {
+	for _, tc := range []struct{ format, message, want string }{
+		{"gemini", "The INPUT TOKEN COUNT EXCEEDS THE MAXIMUM NUMBER OF TOKENS ALLOWED: 123", "context_length_exceeded"},
+		{"gemini", "普通参数错误", "400"},
+		{"openai-chat", "input token count exceeds the maximum number of tokens allowed", ""},
+	} {
+		e := ParseUpstreamError(map[string]any{"error": map[string]any{"code": 400, "status": "INVALID_ARGUMENT", "message": tc.message}}, tc.format)
+		if e == nil || e.Code != tc.want || e.Message != tc.message {
+			t.Fatalf("错误归一化：%+v，预期 %q", e, tc.want)
+		}
+	}
+}
+
 func TestUpstreamErrorPreservesLegacyMessagePriority(t *testing.T) {
 	for _, data := range []map[string]any{
 		{"type": "error", "error": map[string]any{"code": "failed"}, "message": "top message"},

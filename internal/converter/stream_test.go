@@ -1451,6 +1451,95 @@ func jsonQuote(s string) string {
 }
 
 // 上游晚到的输入用量必须补报，缓存命中不能与普通输入重复计数。
+func TestAnthropicStreamsPreserveCacheBuckets(t *testing.T) {
+	for _, target := range []string{"openai-chat", "openai-responses"} {
+		t.Run(target, func(t *testing.T) {
+			transformer := NewStreamTransformer("anthropic", target)
+			out := transformAll(t, transformer,
+				`data: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":50,"cache_read_input_tokens":30,"cache_creation_input_tokens":20,"output_tokens":0}}}`,
+				`data: {"type":"message_delta","delta":{},"usage":{"input_tokens":55,"output_tokens":2}}`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}`,
+				`data: {"type":"message_stop"}`,
+			)
+			if err := StreamError(transformer); err != nil {
+				t.Fatal(err)
+			}
+			var usage map[string]any
+			inputKey, detailsKey := "prompt_tokens", "prompt_tokens_details"
+			if target == "openai-chat" {
+				chunks := captureChatChunks(t, out)
+				usage, _ = chunks[len(chunks)-1]["usage"].(map[string]any)
+			} else {
+				response := findEvent(t, captureEvents(t, out), "response.completed")["response"].(map[string]any)
+				usage, _ = response["usage"].(map[string]any)
+				inputKey, detailsKey = "input_tokens", "input_tokens_details"
+			}
+			if usage[inputKey] != float64(105) || usage["total_tokens"] != float64(114) {
+				t.Fatalf("三桶用量不守恒：%#v", usage)
+			}
+			details, _ := usage[detailsKey].(map[string]any)
+			if details["cached_tokens"] != float64(30) {
+				t.Fatalf("缓存命中丢失：%#v", usage)
+			}
+		})
+	}
+}
+
+func TestOpenAIStreamsCacheFallbackAndCreation(t *testing.T) {
+	for _, provider := range []string{"openai", "openai-responses"} {
+		for _, cache := range []string{`"prompt_cache_hit_tokens":30`, `"cache_read_input_tokens":30,"prompt_cache_hit_tokens":10`} {
+			t.Run(provider+cache, func(t *testing.T) {
+				transformer := NewStreamTransformer(provider, "anthropic")
+				var lines []string
+				if provider == "openai" {
+					lines = []string{`data: {"choices":[{"delta":{"content":"回答"},"finish_reason":"stop"}]}`, `data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":0},"cache_creation_input_tokens":20,` + cache + `}}`, `data: [DONE]`}
+				} else {
+					lines = []string{`data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":100,"output_tokens":9,"input_tokens_details":{"cached_tokens":0},"cache_creation_input_tokens":20,` + cache + `}}}`}
+				}
+				out := transformAll(t, transformer, lines...)
+				if err := StreamError(transformer); err != nil {
+					t.Fatal(err)
+				}
+				usage := findEvent(t, captureEvents(t, out), "message_delta")["usage"].(map[string]any)
+				if usage["input_tokens"] != float64(50) || usage["cache_read_input_tokens"] != float64(30) || usage["cache_creation_input_tokens"] != float64(20) || usage["output_tokens"] != float64(9) {
+					t.Fatalf("缓存三桶：%#v", usage)
+				}
+			})
+		}
+	}
+}
+
+func TestChatStreamReasoningFallback(t *testing.T) {
+	for _, target := range []string{"anthropic", "openai-responses"} {
+		for _, primary := range []string{"", "优先思考"} {
+			t.Run(target+primary, func(t *testing.T) {
+				transformer := NewStreamTransformer("openai", target)
+				out := transformAll(t, transformer,
+					fmt.Sprintf(`data: {"choices":[{"delta":{"reasoning":"兼容思考","reasoning_content":%q}}]}`, primary),
+					`data: {"choices":[{"delta":{"content":"回答"},"finish_reason":"stop"}]}`,
+					`data: [DONE]`,
+				)
+				if err := StreamError(transformer); err != nil {
+					t.Fatal(err)
+				}
+				if target == "openai-responses" {
+					response := findEvent(t, captureEvents(t, out), "response.completed")["response"].(map[string]any)
+					output := response["output"].([]any)
+					want := primary
+					if want == "" {
+						want = "兼容思考"
+					}
+					if responsesSummaryText(output[0].(map[string]any)) != want {
+						t.Fatalf("推理内容：%#v", output)
+					}
+				} else if joined := strings.Join(out, ""); strings.Contains(joined, "思考") || strings.Contains(joined, `"type":"thinking"`) {
+					t.Fatalf("Anthropic 不应伪造无签名思考块：%s", joined)
+				}
+			})
+		}
+	}
+}
+
 func TestOpenAIStreamsReportInputUsage(t *testing.T) {
 	for _, provider := range []string{"openai", "openai-responses"} {
 		for _, cached := range []int{0, 40, 120} {

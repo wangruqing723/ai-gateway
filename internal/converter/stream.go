@@ -78,6 +78,7 @@ type streamState struct {
 	aggregate      int
 	incomplete     bool
 	err            error
+	usage          map[string]any
 }
 
 type streamText struct {
@@ -273,6 +274,32 @@ func dataLine(data any) string {
 	return "data: " + string(b) + "\n\n"
 }
 
+func mergeAnthropicStreamUsage(state *streamState, value any) {
+	usage, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	if state.usage == nil {
+		state.usage = make(map[string]any)
+	}
+	for _, key := range []string{"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"} {
+		if value, exists := usage[key]; exists {
+			state.usage[key] = value
+		}
+	}
+}
+
+func chatFinalDelta(state *streamState, finish string) string {
+	result := map[string]any{
+		"id": state.msgID, "object": "chat.completion.chunk", "created": nowUnix(), "model": state.model,
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}},
+	}
+	if state.usage != nil {
+		result["usage"] = anthropicUsageToOpenAI(state.usage, "prompt_tokens", "completion_tokens", "prompt_tokens_details")
+	}
+	return dataLine(result)
+}
+
 func chatDelta(id, model string, delta map[string]any, finishReason any) string {
 	return dataLine(map[string]any{
 		"id":      id,
@@ -369,6 +396,7 @@ func (t *anthropicToChat) Transform(line string) []string {
 	case "message_start":
 		if msg, ok := data["message"].(map[string]any); ok {
 			t.s.model = getString(msg, "model")
+			mergeAnthropicStreamUsage(t.s, msg["usage"])
 		}
 		return []string{chatDelta(t.s.msgID, t.s.model, map[string]any{"role": "assistant"}, nil)}
 	case "content_block_start":
@@ -451,6 +479,7 @@ func (t *anthropicToChat) Transform(line string) []string {
 			return nil
 		}
 	case "message_delta":
+		mergeAnthropicStreamUsage(t.s, data["usage"])
 		if delta, ok := data["delta"].(map[string]any); ok {
 			if stop := getString(delta, "stop_reason"); stop != "" {
 				finish := anthropicStopReasonToChat(stop)
@@ -464,7 +493,7 @@ func (t *anthropicToChat) Transform(line string) []string {
 				}
 				t.doneSent = true
 				t.s.completed = true
-				return []string{chatDelta(t.s.msgID, t.s.model, map[string]any{}, finish), "data: [DONE]\n\n"}
+				return []string{chatFinalDelta(t.s, finish), "data: [DONE]\n\n"}
 			}
 		}
 	}
@@ -827,6 +856,9 @@ func completeResponse(state *streamState) []string {
 		"id": state.respID, "object": "response", "status": status,
 		"model": state.model, "output": completedResponseOutput(state),
 	}
+	if state.usage != nil {
+		response["usage"] = anthropicUsageToOpenAI(state.usage, "input_tokens", "output_tokens", "input_tokens_details")
+	}
 	if state.incomplete {
 		eventType = "response.incomplete"
 		response["status"] = "incomplete"
@@ -887,6 +919,7 @@ func (t *anthropicToResponses) Transform(line string) []string {
 	case "message_start":
 		if msg, ok := data["message"].(map[string]any); ok {
 			t.s.model = getString(msg, "model")
+			mergeAnthropicStreamUsage(t.s, msg["usage"])
 		}
 		return ensureResponseStarted(t.s)
 	case "content_block_start":
@@ -975,6 +1008,7 @@ func (t *anthropicToResponses) Transform(line string) []string {
 		}
 		return finishResponseText(t.s, sourceIndex)
 	case "message_delta":
+		mergeAnthropicStreamUsage(t.s, data["usage"])
 		if delta, ok := data["delta"].(map[string]any); ok && getString(delta, "stop_reason") == "max_tokens" {
 			t.s.incomplete = true
 		}
@@ -1055,6 +1089,8 @@ func (t *openAIToAnthropic) Transform(line string) []string {
 		t.s.started = true
 	}
 	content, contentIsString := delta["content"].(string)
+	// reasoning_content / reasoning 都是无签名的第三方推理文本；与非流式路径
+	// 一样丢弃，不伪造 Anthropic thinking 块，也不把推理混进回答正文。
 	if hasContent && contentIsString {
 		if !t.textStarted {
 			t.textStarted = true
@@ -1157,6 +1193,9 @@ func (t *openAIToAnthropic) Transform(line string) []string {
 			mapped["output_tokens"] = value
 		}
 		mapped["input_tokens_details"] = usage["prompt_tokens_details"]
+		for _, key := range []string{"cache_read_input_tokens", "cache_creation_input_tokens", "prompt_cache_hit_tokens"} {
+			mapped[key] = usage[key]
+		}
 		var stop any
 		if t.stopReason != "" {
 			stop = t.stopReason
@@ -1235,6 +1274,9 @@ func (t *openAIToResponses) Transform(line string) []string {
 		return nil
 	}
 	out := ensureResponseStarted(t.s)
+	if reasoning := chatReasoningText(delta); reasoning != "" {
+		out = append(out, appendResponseReasoning(t.s, -2, reasoning)...)
+	}
 	if content, ok := delta["content"].(string); hasContent && ok {
 		out = append(out, appendResponseText(t.s, -1, content)...)
 	}
@@ -1687,17 +1729,11 @@ func anthropicStreamUsage(usage map[string]any) map[string]any {
 		if input < 0 {
 			input = 0
 		}
-		details, _ := usage["input_tokens_details"].(map[string]any)
-		cached := getIntDefault(details, "cached_tokens", 0)
-		if cached < 0 {
-			cached = 0
-		}
-		if cached > input {
-			cached = input
-		}
-		result["input_tokens"] = input - cached
+		cached := min(input, openAICacheRead(usage, "input_tokens_details"))
+		created := min(input-cached, max(0, getIntDefault(usage, "cache_creation_input_tokens", 0)))
+		result["input_tokens"] = input - cached - created
 		result["cache_read_input_tokens"] = cached
-		result["cache_creation_input_tokens"] = 0
+		result["cache_creation_input_tokens"] = created
 	}
 	return result
 }

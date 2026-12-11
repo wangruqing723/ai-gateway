@@ -6,6 +6,132 @@ import (
 	"testing"
 )
 
+func TestCacheUsageThreeBucketsNonStream(t *testing.T) {
+	for _, source := range []string{"openai-chat", "openai-responses"} {
+		for _, cacheField := range []string{"details", "cache_read_input_tokens", "prompt_cache_hit_tokens"} {
+			t.Run(source+"/"+cacheField, func(t *testing.T) {
+				inputKey, outputKey, detailsKey := "prompt_tokens", "completion_tokens", "prompt_tokens_details"
+				data := map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "回答"}}}}
+				if source == "openai-responses" {
+					inputKey, outputKey, detailsKey = "input_tokens", "output_tokens", "input_tokens_details"
+					data = map[string]any{"status": "completed", "output": []any{}}
+				}
+				usage := map[string]any{inputKey: 100, outputKey: 9, "cache_creation_input_tokens": 20}
+				if cacheField == "details" {
+					usage[detailsKey] = map[string]any{"cached_tokens": 30}
+					usage["cache_read_input_tokens"] = 10
+				} else {
+					usage[detailsKey] = map[string]any{"cached_tokens": 0}
+					usage[cacheField] = 30
+				}
+				data["usage"] = usage
+				var result map[string]any
+				var err error
+				if source == "openai-chat" {
+					result, err = ConvertOpenAIChatResponseChecked(data, "anthropic", "m")
+				} else {
+					result, err = ConvertOpenAIResponsesResponseChecked(data, "anthropic", "m")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := result["usage"].(map[string]any)
+				if got["input_tokens"] != 50 || got["cache_read_input_tokens"] != 30 || got["cache_creation_input_tokens"] != 20 || got["output_tokens"] != 9 {
+					t.Fatalf("缓存三桶不守恒：%#v", got)
+				}
+				for _, target := range []string{"openai-chat", "openai-responses"} {
+					restored, err := ConvertAnthropicResponseChecked(result, target, "m")
+					if err != nil {
+						t.Fatal(err)
+					}
+					key, details := "prompt_tokens", "prompt_tokens_details"
+					if target == "openai-responses" {
+						key, details = "input_tokens", "input_tokens_details"
+					}
+					u := restored["usage"].(map[string]any)
+					if u[key] != 100 || u["total_tokens"] != 109 || u[details].(map[string]any)["cached_tokens"] != 30 {
+						t.Fatalf("反向用量：%#v", u)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNonStreamCacheUsageClampAndCreationOnly(t *testing.T) {
+	for _, tc := range []struct{ total, cached, created, fresh int }{
+		{100, 0, 20, 80},
+		{10, 30, 20, 0},
+		{100, 0, 0, 100},
+	} {
+		usage := openAIUsageToAnthropic(map[string]any{"prompt_tokens": tc.total, "prompt_cache_hit_tokens": tc.cached, "cache_creation_input_tokens": tc.created}, "prompt_tokens", "completion_tokens", "prompt_tokens_details")
+		if usage["input_tokens"] != tc.fresh {
+			t.Fatalf("新输入下界：%#v", usage)
+		}
+		_, hasCache := usage["cache_read_input_tokens"]
+		_, hasCreation := usage["cache_creation_input_tokens"]
+		if hasCache != (tc.cached > 0 || tc.created > 0) || hasCreation != hasCache {
+			t.Fatalf("缓存字段存在性：%#v", usage)
+		}
+	}
+}
+
+func TestResponsesIncompleteContentFilter(t *testing.T) {
+	for _, reason := range []string{"content_filter", "max_output_tokens", ""} {
+		data := map[string]any{"status": "incomplete", "incomplete_details": map[string]any{"reason": reason}, "output": []any{}}
+		result, err := responsesToOpenAIChatResponse(data, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "length"
+		if reason == "content_filter" {
+			want = reason
+		}
+		if firstChoice(result)["finish_reason"] != want {
+			t.Fatalf("结束原因：%#v", result)
+		}
+	}
+}
+
+func TestChatThirdPartyReasoningNonStream(t *testing.T) {
+	for _, tc := range []struct{ content, reasoning, primary, want string }{
+		{"回答", "兼容思考", "", "兼容思考"},
+		{"回答", "兼容思考", "优先思考", "优先思考"},
+		{" \n<think>标签思考</think>回答", "", "", "标签思考"},
+		{"<thinking>标签思考</thinking>回答", "", "", "标签思考"},
+	} {
+		data := map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": tc.content, "reasoning": tc.reasoning, "reasoning_content": tc.primary}}}}
+		result, err := openAIChatToResponsesResponse(data, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		output := result["output"].([]any)
+		if responsesSummaryText(output[0].(map[string]any)) != tc.want {
+			t.Fatalf("推理内容：%#v", output)
+		}
+		anthropic, err := openAIChatToAnthropicResponse(data, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text := extractText(anthropic["content"].([]any)); text != "回答" {
+			t.Fatalf("正文混入思考：%q", text)
+		}
+	}
+	for _, text := range []string{"正文<think>思考</think>", "<think>未闭合"} {
+		if _, answer, ok := splitLeadingThinkBlock(text); ok || answer != text {
+			t.Fatalf("错误拆分：%q", text)
+		}
+	}
+	data := map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": "<think>思考</think>", "tool_calls": []any{map[string]any{"id": "c", "type": "function", "function": map[string]any{"name": "f", "arguments": "{}"}}}}}}}
+	result, err := openAIChatToAnthropicResponse(data, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content := result["content"].([]any); len(content) != 1 || content[0].(map[string]any)["type"] != "tool_use" {
+		t.Fatalf("多余空正文：%#v", content)
+	}
+}
+
 func TestNonStreamTruncationReasonMappings(t *testing.T) {
 	anthropic := map[string]any{
 		"model": "claude-upstream", "content": []any{map[string]any{"type": "text", "text": "partial"}},

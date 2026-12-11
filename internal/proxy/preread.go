@@ -311,6 +311,11 @@ func anthropicStreamError(data map[string]any, raw []byte) *UpstreamStreamError 
 func geminiStreamError(obj map[string]any, raw []byte) *UpstreamStreamError {
 	status := prereadString(obj, "status")
 	e := &UpstreamStreamError{Raw: raw, Type: status, Code: status, Message: prereadString(obj, "message")}
+	if strings.Contains(strings.ToLower(e.Message), "input token count exceeds the maximum number of tokens allowed") {
+		e.Code = "context_length_exceeded"
+		e.Status = http.StatusBadRequest
+		return e
+	}
 	if e.Type == "" {
 		e.Type = "error"
 	}

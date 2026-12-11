@@ -1,5 +1,16 @@
 # Go 版审查与修复记录
 
+## 待办：四协议互转 P2 远期演进项（2026/12/11 登记）
+
+> 来源：2026-12-11 四协议（Chat / Responses / Anthropic / Gemini）互转兼容性调研（参考 `wei-shaw/sub2api`、`farion1231/cc-switch`、`yetone/magpie`）。P0/P1 修复见 `docs/2026-12-11-protocol-compat-hardening/`，以下 P2 项按需排期：
+
+- [ ] **跨协议无损保留 Reasoning / Signature 状态**（参考 Magpie `#1445` / `#6540`）：引入带认证网关信封，在客户端支持的载体（Responses `reasoning.encrypted_content`、Anthropic `redacted_thinking.data`、Gemini 标准 Base64 `thoughtSignature`、Chat `reasoning_details`）中往返透传原生思考状态，并保证出站 Gemini `thoughtSignature` 恒为合法标准 Base64。
+- [ ] **无状态上游模拟 `previous_response_id` 会话回放**（参考 Sub2API `#9278`）：按 `response.id` 缓存历史 `input + output`，使带 `previous_response_id` / `store: true` 的 Responses 请求可在 Anthropic / Gemini / Chat 上游上续聊。
+- [ ] **服务端内置工具与搜索引用映射**：映射 Anthropic `web_search` ↔ Responses `web_search`，以及将 Gemini `groundingMetadata` 映射为 Anthropic `server_tool_use`/`citations` 与 Responses `annotations`。
+- [ ] **Gemini 客户端入口支持**：新增 `/v1beta/models/{model}:generateContent` / `:streamGenerateContent` 客户端协议入口（`FromGemini` 及反向响应/流式转换），支持 Gemini CLI 直连网关。
+
+---
+
 > 来源：`/code-review` 对 `poc/go-rewrite` 分支（相对 `dev`）全部提交的多角度审查。
 > 10 个角度发现约 50 个候选，逐个验证 + 补充扫描后，保留以下 16 个非 REFUTED 结论。
 > 下方行号是 2026/06/24 审查时的历史快照，根目录迁移和后续 hardening 后不再作为当前位置索引。对当时 PoC 而言无致命崩溃 bug，主要是并发竞争、与 Node 的边界行为偏差、超时语义差异。
