@@ -330,19 +330,31 @@ func ToOpenAIChatBodyChecked(in *Internal, targetModel string) (map[string]any, 
 // 这里只生成 Responses 原生的 input/items 结构，不把 Chat 的 function 工具
 // 直接塞进 tools；两种协议的工具定义和工具调用项虽然语义相近，JSON 结构并不相同。
 func ToOpenAIResponsesBody(in *Internal, targetModel string) map[string]any {
+	input := responsesInputFromMessages(in.Messages)
 	body := map[string]any{
 		"model":             targetModel,
-		"input":             responsesInputFromMessages(in.Messages),
+		"input":             input,
 		"max_output_tokens": in.MaxTokens,
 		"stream":            in.Stream,
 	}
-	if system := systemTextFromContent(in.System); system != "" {
+	system := systemTextFromContent(in.System)
+	if system != "" {
 		body["instructions"] = system
 	}
 	if in.Tools != nil {
 		body["tools"] = canonicalToolsToOpenAIResponses(in.Tools)
 	}
 	copyResponsesCompatibleExtras(body, in.Extra)
+	// OpenAI Chat 允许只在 system 消息里提 "json" 来配合 response_format=json_object，
+	// 但 Responses 端点只检查 input 消息、不检查顶层 instructions。拆出 instructions 后
+	// 若导致 input 缺失 "json"，前置一条极简 developer 提示补齐协议要求。
+	if responsesNeedsJSONInputHint(body, system, input) {
+		body["input"] = append([]any{map[string]any{
+			"type":    "message",
+			"role":    "developer",
+			"content": []any{map[string]any{"type": "input_text", "text": "Respond in JSON."}},
+		}}, input...)
+	}
 	// 同 ToAnthropicBody：工具被规范化掉之后不留悬空 tool_choice。
 	if in.Tools != nil {
 		if toolChoice, exists := in.Extra["tool_choice"]; exists && toolChoice != nil {
@@ -352,6 +364,44 @@ func ToOpenAIResponsesBody(in *Internal, targetModel string) map[string]any {
 		}
 	}
 	return body
+}
+
+func responsesNeedsJSONInputHint(body map[string]any, system string, input []any) bool {
+	if !strings.Contains(strings.ToLower(system), "json") {
+		return false
+	}
+	textObj, _ := body["text"].(map[string]any)
+	formatObj, _ := textObj["format"].(map[string]any)
+	if getString(formatObj, "type") != "json_object" {
+		return false
+	}
+	return !responsesInputContainsJSON(input)
+}
+
+func responsesInputContainsJSON(input []any) bool {
+	for _, itemValue := range input {
+		item, ok := itemValue.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch content := item["content"].(type) {
+		case string:
+			if strings.Contains(strings.ToLower(content), "json") {
+				return true
+			}
+		case []any:
+			for _, partValue := range content {
+				part, ok := partValue.(map[string]any)
+				if !ok {
+					continue
+				}
+				if strings.Contains(strings.ToLower(getString(part, "text")), "json") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ToOpenAIResponsesBodyChecked 在生成 Responses 请求体前检查规范化结果和

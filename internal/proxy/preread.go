@@ -374,7 +374,7 @@ func upstreamStreamStatus(errType, errCode string) int {
 		key = strings.ToLower(strings.TrimSpace(errType))
 	}
 	switch key {
-	case "rate_limit_exceeded", "rate_limit_error", "too_many_requests", "insufficient_quota", "quota_exceeded":
+	case "rate_limit_exceeded", "rate_limit_error", "too_many_requests", "insufficient_quota", "quota_exceeded", "usage_limit_reached":
 		return http.StatusTooManyRequests
 	case "overloaded_error", "overloaded", "slow_down":
 		return 529

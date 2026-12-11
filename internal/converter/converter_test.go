@@ -1655,3 +1655,69 @@ func TestStripUnsupportedCodexResponsesFields(t *testing.T) {
 		})
 	}
 }
+
+func TestToOpenAIResponsesBodyJSONObjectInputHint(t *testing.T) {
+	t.Run("system 含 json 且 input 不含 json 时前置 developer 提示", func(t *testing.T) {
+		in := FromOpenAIChat(map[string]any{
+			"model":           "dafeiyu",
+			"response_format": map[string]any{"type": "json_object"},
+			"messages": []any{
+				map[string]any{"role": "system", "content": "Always output a valid JSON object."},
+				map[string]any{"role": "user", "content": "Say hello"},
+			},
+		})
+		body, err := ToOpenAIResponsesBodyChecked(in, "gpt-6-luna")
+		if err != nil {
+			t.Fatalf("ToOpenAIResponsesBodyChecked() error = %v", err)
+		}
+		input, ok := body["input"].([]any)
+		if !ok || len(input) != 2 {
+			t.Fatalf("input = %#v, want 2 items", body["input"])
+		}
+		first, _ := input[0].(map[string]any)
+		if first["role"] != "developer" || !responsesInputContainsJSON([]any{first}) {
+			t.Fatalf("首条应为含 json 的 developer 提示，实际 %#v", first)
+		}
+		if body["instructions"] != "Always output a valid JSON object." {
+			t.Fatalf("instructions 应原样保留，实际 %#v", body["instructions"])
+		}
+	})
+
+	t.Run("input 已含 json 时不重复插入", func(t *testing.T) {
+		in := FromOpenAIChat(map[string]any{
+			"model":           "dafeiyu",
+			"response_format": map[string]any{"type": "json_object"},
+			"messages": []any{
+				map[string]any{"role": "system", "content": "Output JSON."},
+				map[string]any{"role": "user", "content": "Return json for hello"},
+			},
+		})
+		body, err := ToOpenAIResponsesBodyChecked(in, "gpt-6-luna")
+		if err != nil {
+			t.Fatalf("ToOpenAIResponsesBodyChecked() error = %v", err)
+		}
+		input, _ := body["input"].([]any)
+		if len(input) != 1 {
+			t.Fatalf("input 已含 json 时不应插入额外消息，实际长度 %d", len(input))
+		}
+	})
+
+	t.Run("system 和 input 都不含 json 时不伪造提示", func(t *testing.T) {
+		in := FromOpenAIChat(map[string]any{
+			"model":           "dafeiyu",
+			"response_format": map[string]any{"type": "json_object"},
+			"messages": []any{
+				map[string]any{"role": "system", "content": "Be concise."},
+				map[string]any{"role": "user", "content": "Say hello"},
+			},
+		})
+		body, err := ToOpenAIResponsesBodyChecked(in, "gpt-6-luna")
+		if err != nil {
+			t.Fatalf("ToOpenAIResponsesBodyChecked() error = %v", err)
+		}
+		input, _ := body["input"].([]any)
+		if len(input) != 1 {
+			t.Fatalf("原请求未提 json 时不应伪造提示，实际长度 %d", len(input))
+		}
+	})
+}

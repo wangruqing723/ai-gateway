@@ -2547,8 +2547,12 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		// 在 abandonAttempt 判定之前就已赋值（proxy.go 里 recordUpstreamHeaders
 		// 先于 ShouldRetry），所以这里拿得到真实上游状态码。传输错误/超时转移时
 		// attemptStatus == 0，不进这个分支。
-		if !in.diagnostic && shouldCaptureUpstreamBody(attemptStatus) {
-			captureUpstreamBody(reqID, p.Name, targetModel, attemptStatus, upstreamBody)
+		captureStatus := attemptStatus
+		if abandonStatus >= 400 {
+			captureStatus = abandonStatus
+		}
+		if !in.diagnostic && shouldCaptureUpstreamBody(captureStatus) {
+			captureUpstreamBody(reqID, p.Name, targetModel, captureStatus, upstreamBody)
 		}
 		var abandonedInvocation *chatgptauth.InvocationResult
 		var cooldownUntil time.Time
@@ -2560,7 +2564,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			result := chatgptauth.InvocationResult{HTTPStatus: invocationStatus, Reason: reason, HeaderLatency: headerLatency, HeadersReceived: headersReceived}
 			s.chatgptAuth.FinishInvocation(invocation, result)
 			abandonedInvocation = &result
-			cooldownUntil = s.reportChatGPTUsageLimit(invocation, in.diagnostic, attemptStatus, errorBody, attemptRetryAfter)
+			cooldownUntil = s.reportChatGPTUsageLimit(invocation, in.diagnostic, invocationStatus, errorBody, attemptRetryAfter)
 			if !cooldownUntil.IsZero() && isLongRetryAfter(&cfg.Failover, time.Until(cooldownUntil)) {
 				// 冷却超过 maxRetryAfterMs：与长 Retry-After 的 429 同等待遇，不消耗尝试额度。
 				abandonFree = true
@@ -2648,8 +2652,8 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			in.detail.Reason = attemptFailureReason(upstreamStatus, forwardErr)
 		}
 	}
-	if !in.diagnostic && shouldCaptureUpstreamBody(upstreamStatus) {
-		captureUpstreamBody(reqID, p.Name, targetModel, upstreamStatus, upstreamBody)
+	if !in.diagnostic && shouldCaptureUpstreamBody(status) {
+		captureUpstreamBody(reqID, p.Name, targetModel, status, upstreamBody)
 	}
 	var finalInvocation *chatgptauth.InvocationResult
 	var cooldownUntil time.Time
@@ -2660,7 +2664,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			finalInvocation = &result
 		}
 		// 最后一个候选的额度耗尽原样透传给客户端，但仍让账户进入冷却，后续请求不再发往该账户。
-		cooldownUntil = s.reportChatGPTUsageLimit(invocation, in.diagnostic, upstreamStatus, errorBody, attemptRetryAfter)
+		cooldownUntil = s.reportChatGPTUsageLimit(invocation, in.diagnostic, status, errorBody, attemptRetryAfter)
 	}
 	return forwardAttemptOutcome{
 		invocation:       finalInvocation,

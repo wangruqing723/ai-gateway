@@ -669,12 +669,52 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 
 	var data map[string]any
 	if opts.Provider.AuthType == "chatgptOAuth" {
-		data, err = chatGPTOAuthStreamResponse(raw)
-		if err != nil {
+		parsed := chatGPTOAuthStreamResponse(raw)
+		if parsed.streamErr != nil {
+			reportRawStreamCapture(opts.OnStreamConversionError, raw, parsed.streamErr)
+			recordErrorBody(opts, sanitizeErrorBody(parsed.streamErr.Raw), false)
+			reportUpstreamEvent(opts, parsed.upstreamErr)
+			if abandonAttempt(opts, parsed.streamErr.Status, 0, parsed.streamErr) {
+				opts.Log("← 流内错误（等效 HTTP %d），放弃本候选", parsed.streamErr.Status)
+				return ErrAttemptAbandoned
+			}
 			markResponseStarted(opts)
-			writeJSONError(opts.ClientRes, http.StatusBadGateway, "upstream_error", "ChatGPT Responses 流解析失败: "+err.Error())
-			return err
+			opts.Log("← 流内错误（等效 HTTP %d）: %s", parsed.streamErr.Status, parsed.streamErr.Message)
+			if writeErr := writeStreamErrorAsHTTP(opts, parsed.streamErr); writeErr != nil {
+				return writeErr
+			}
+			return parsed.streamErr
 		}
+		if parsed.err != nil {
+			reportRawStreamCapture(opts.OnStreamConversionError, raw, parsed.err)
+			diag := ErrorDiagnostic{
+				Source:    "upstream",
+				Category:  "upstream_invalid_response",
+				Message:   parsed.err.Error(),
+				BodyState: "not_captured",
+			}
+			if len(bytes.TrimSpace(raw)) == 0 {
+				diag.BodyState = "not_provided"
+			} else if !parsed.hasSSEData {
+				// 仅在未收到 SSE 数据帧（如 HTML/纯文本/异常 JSON）时采集脱敏正文，
+				// 避免不完整 SSE 流中的部分模型输出或工具参数落入错误诊断。
+				_, observed, truncated, _ := readErrorBody(bytes.NewReader(raw), maxErrorBodyBytes, diagnosticSecrets(opts)...)
+				diag.Body = observed
+				diag.Truncated = truncated
+				if observed != "" {
+					diag.BodyState = "available"
+				}
+			}
+			reportDiagnostic(opts, diag)
+			if !clientRequestCanceled(opts) && abandonAttempt(opts, http.StatusBadGateway, 0, parsed.err) {
+				opts.Log("← ChatGPT Responses 流不完整（%s），放弃本候选", parsed.err.Error())
+				return ErrAttemptAbandoned
+			}
+			markResponseStarted(opts)
+			writeJSONError(opts.ClientRes, http.StatusBadGateway, "upstream_error", "ChatGPT Responses 流解析失败: "+parsed.err.Error())
+			return parsed.err
+		}
+		data = parsed.completed
 	} else if err := json.Unmarshal(raw, &data); err != nil {
 		reportDiagnostic(opts, ErrorDiagnostic{Source: "upstream", Category: "upstream_invalid_response", BodyState: "not_captured"})
 		markResponseStarted(opts)
@@ -746,40 +786,119 @@ func setRequestHeaders(req *http.Request, opts *Options, clientUserAgent string)
 	req.Header.Set("originator", "codex_cli_rs")
 }
 
+type chatGPTOAuthStreamResult struct {
+	completed   map[string]any
+	streamErr   *UpstreamStreamError
+	upstreamErr *converter.UpstreamError
+	seenEvents  []string
+	hasSSEData  bool
+	err         error
+}
+
 // ChatGPT OAuth 的 Codex Responses 端点要求流式请求。此函数从上游 SSE 中取最终
-// response 对象，再交给现有 Responses 转换器生成非流式客户端响应。
-func chatGPTOAuthStreamResponse(raw []byte) (map[string]any, error) {
-	var completed map[string]any
-	for _, line := range bytes.Split(raw, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
+// response 对象，再交给现有 Responses 转换器生成非流式客户端响应；同时识别流内
+// error / response.failed 事件与非 SSE 错误 JSON，供诊断记录与故障转移使用。
+func chatGPTOAuthStreamResponse(raw []byte) chatGPTOAuthStreamResult {
+	var res chatGPTOAuthStreamResult
+	seenSet := make(map[string]struct{})
+	recordEventType := func(name string) {
+		if name == "" || len(res.seenEvents) >= 8 {
+			return
 		}
-		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		if _, exists := seenSet[name]; exists {
+			return
+		}
+		seenSet[name] = struct{}{}
+		res.seenEvents = append(res.seenEvents, name)
+	}
+
+	var (
+		eventName string
+		dataLines [][]byte
+	)
+	dispatch := func() bool {
+		defer func() {
+			eventName = ""
+			dataLines = dataLines[:0]
+		}()
+		if len(dataLines) == 0 {
+			return false
+		}
+		payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
 		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
-			continue
+			return false
 		}
+		res.hasSSEData = true
 		var event map[string]any
 		if err := json.Unmarshal(payload, &event); err != nil {
-			continue
+			return false
+		}
+		if _, exists := event["type"]; !exists && eventName != "" {
+			event["type"] = eventName
 		}
 		typeName, _ := event["type"].(string)
-		if typeName == "response.failed" {
-			return nil, errors.New("上游响应失败")
+		recordEventType(typeName)
+		if typeName == "error" || typeName == "response.failed" {
+			res.streamErr = responsesStreamError(event, payload)
+			res.upstreamErr = converter.ParseUpstreamError(event, "openai-responses")
+			return true
 		}
 		if typeName != "response.completed" && typeName != "response.incomplete" {
-			continue
+			return false
 		}
 		response, ok := event["response"].(map[string]any)
 		if !ok {
-			return nil, errors.New("最终事件缺少 response 对象")
+			res.err = errors.New("最终事件缺少 response 对象")
+			return true
 		}
-		completed = response
+		res.completed = response
+		return false
 	}
-	if completed == nil {
-		return nil, errors.New("未收到 response.completed 事件")
+
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		line := bytes.TrimSuffix(rawLine, []byte("\r"))
+		if len(bytes.TrimSpace(line)) == 0 {
+			if dispatch() {
+				return res
+			}
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("event:")) {
+			eventName = string(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("event:"))))
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("data:")) {
+			dataLines = append(dataLines, bytes.TrimPrefix(bytes.TrimPrefix(line, []byte("data:")), []byte(" ")))
+		}
 	}
-	return completed, nil
+	if dispatch() {
+		return res
+	}
+	if res.completed != nil {
+		return res
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if !res.hasSSEData && len(trimmed) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(trimmed, &obj) == nil {
+			if upstreamErr := converter.ParseUpstreamError(obj, "openai-responses"); upstreamErr != nil {
+				res.streamErr = responsesStreamError(obj, trimmed)
+				res.upstreamErr = upstreamErr
+				return res
+			}
+		}
+	}
+
+	switch {
+	case len(trimmed) == 0:
+		res.err = errors.New("未收到 response.completed 事件（上游响应体为空）")
+	case len(res.seenEvents) > 0:
+		res.err = fmt.Errorf("未收到 response.completed 事件（已收到事件: %s）", strings.Join(res.seenEvents, ", "))
+	default:
+		res.err = errors.New("未收到 response.completed 事件")
+	}
+	return res
 }
 
 // handleStream 流式响应：核心改善点。
@@ -1074,6 +1193,15 @@ type rawCapture struct {
 
 func newRawCapture(hook StreamConversionErrorFunc) *rawCapture {
 	return &rawCapture{hook: hook}
+}
+
+func reportRawStreamCapture(hook StreamConversionErrorFunc, raw []byte, err error) {
+	if hook == nil || err == nil {
+		return
+	}
+	capture := newRawCapture(hook)
+	capture.append(raw)
+	hook(capture.buf, capture.truncated, err)
 }
 
 func (c *rawCapture) append(chunk []byte) {

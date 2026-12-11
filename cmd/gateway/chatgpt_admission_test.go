@@ -564,3 +564,58 @@ func TestApplyRuntimeConfigPropagatesAccountLimits(t *testing.T) {
 		t.Fatal("热重载关闭 sharedCooldown 应清除冷却")
 	}
 }
+
+func TestChatGPTOAuthNonStreamFailoverAndCooldownOnHTTP200SSEFailure(t *testing.T) {
+	t.Run("SSE usage_limit_reached 触发转移并进入共享冷却", func(t *testing.T) {
+		up := newDiagnoseUpstream(t)
+		srv, first, _ := newCooldownServer(t, up, accountLimitsSharedCooldown)
+		up.mu.Lock()
+		success := up.responses
+		up.mu.Unlock()
+		up.set(&up.responses, func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == "fake-access-a" {
+				w.Header().Set("content-type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"quota reached\",\"resets_in_seconds\":300}}\n\n"))
+				return
+			}
+			success(w, r)
+		})
+
+		recorder := responsesRequest(t, srv, nil)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("期望故障转移到第二个候选并返回 200，实际 %d %s", recorder.Code, recorder.Body.String())
+		}
+		if got := recorder.Header().Get("x-ai-gateway-provider"); got != "codex2" {
+			t.Fatalf("x-ai-gateway-provider = %q, want codex2", got)
+		}
+		if srv.chatgptAuth.CooldownUntil(first).IsZero() {
+			t.Fatal("HTTP 200 SSE usage_limit_reached 应触发账户共享冷却")
+		}
+	})
+
+	t.Run("SSE 缺少 response.completed 触发故障转移", func(t *testing.T) {
+		up := newDiagnoseUpstream(t)
+		srv, _, _ := newCooldownServer(t, up, accountLimitsSharedCooldown)
+		up.mu.Lock()
+		success := up.responses
+		up.mu.Unlock()
+		up.set(&up.responses, func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == "fake-access-a" {
+				w.Header().Set("content-type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n"))
+				return
+			}
+			success(w, r)
+		})
+
+		recorder := responsesRequest(t, srv, nil)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("期望故障转移到第二个候选并返回 200，实际 %d %s", recorder.Code, recorder.Body.String())
+		}
+		if got := recorder.Header().Get("x-ai-gateway-provider"); got != "codex2" {
+			t.Fatalf("x-ai-gateway-provider = %q, want codex2", got)
+		}
+	})
+}
