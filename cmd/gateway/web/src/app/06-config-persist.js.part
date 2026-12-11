@@ -136,6 +136,7 @@
 
                 openRouteDrawer() {
                     this._drawerOpener = document.activeElement;
+                    this.closeCandidatePopover(false);
                     this.routeModalTab = 'targets';
                     this.closeModelPicker();
                     this._routeFormBaseline = this.routeFormFingerprint();
@@ -229,6 +230,11 @@
                         if (this.loading) return;
                         if (this.showProviderModal) this.saveProvider();
                         else this.saveRoute();
+                        return;
+                    }
+                    if (this.candidatePopover.routeIndex >= 0) {
+                        e.preventDefault();
+                        if (!this.loading) this.commitCandidatePopover();
                         return;
                     }
                     if (this.inlineModel.routeIndex >= 0) {

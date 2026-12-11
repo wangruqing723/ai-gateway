@@ -403,9 +403,9 @@
                                                                             aria-label="视觉模型 Provider"
                                                                             title="选择视觉模型 Provider"
                                                                             class="field w-32 py-0.5 pl-2 pr-6 font-mono text-xs">
-                                                                        <template x-for="(provider, name) in config.providers" :key="name">
-                                                                            <option :value="name" :selected="name === inlineModel.provider"
-                                                                                    x-text="name + (provider.enabled === false ? '（已禁用）' : '')"></option>
+                                                                        <template x-for="opt in routeSelectableProviders(inlineModel.provider)" :key="opt.name">
+                                                                            <option :value="opt.name" :selected="opt.name === inlineModel.provider"
+                                                                                    x-text="opt.label"></option>
                                                                         </template>
                                                                     </select>
                                                                     <span class="relative inline-flex items-center">
@@ -450,10 +450,13 @@
                                                             调试
                                                         </button>
                                                         <button type="button"
-                                                                @click="startInlineCandidateAdd(index)"
+                                                                :data-candidate-add-anchor="index"
+                                                                @click="startInlineCandidateAdd(index, $event)"
                                                                 :disabled="loading || inlineModel.routeIndex >= 0 || routeTargets(route).length >= maxRouteTargets"
-                                                                :title="routeTargets(route).length >= maxRouteTargets ? '每条路由最多 ' + maxRouteTargets + ' 个候选' : '在列表中添加候选模型'"
-                                                                class="inline-flex items-center gap-1 rounded-md border border-dashed border-line/60 px-2 py-1 text-xs text-muted transition hover:border-cyan/45 hover:bg-cyan/5 hover:text-cyan disabled:cursor-not-allowed disabled:opacity-40">
+                                                                :aria-expanded="String(isAddingRouteTarget(index))"
+                                                                :title="routeTargets(route).length >= maxRouteTargets ? '每条路由最多 ' + maxRouteTargets + ' 个候选' : '在列表中添加候选模型与属性'"
+                                                                :class="isAddingRouteTarget(index) ? 'border-cyan/60 bg-cyan/10 text-cyan' : 'border-line/60 text-muted hover:border-cyan/45 hover:bg-cyan/5 hover:text-cyan'"
+                                                                class="inline-flex items-center gap-1 rounded-md border border-dashed px-2 py-1 text-xs transition disabled:cursor-not-allowed disabled:opacity-40">
                                                             <span class="material-symbols-outlined text-[14px]" aria-hidden="true">add</span>
                                                             添加候选
                                                         </button>
@@ -492,19 +495,20 @@
                                                                   x-text="routeUsesOrderedTargets(route) ? '→' : '·'"></span>
 
                                                             <!-- 候选胶囊 -->
-                                                            <div class="inline-flex items-center gap-1.5 rounded-md border border-line/40 bg-panel2/50 px-2.5 py-1"
+                                                            <div class="inline-flex items-center gap-1.5 rounded-md border border-line/40 bg-panel2/50 px-2.5 py-1 transition"
                                                                  :data-inline-anchor="index + ':' + ti"
-                                                                 :class="routeTargetClass(route, index, ti)">
-                                                                <button type="button" x-show="canDragRouteTargets(index)" x-cloak
+                                                                 :class="[routeTargetClass(route, index, ti), isCandidatePopoverTarget(index, ti) ? 'border-cyan/70 bg-cyan/10 ring-1 ring-cyan/30' : '']">
+                                                                <button type="button" x-show="showRouteTargetDragHandle(index)" x-cloak
                                                                         @pointerdown="startRouteTargetDrag(index, ti, $event)"
                                                                         @keydown.arrow-up.prevent="moveRouteTargetInList(index, ti, -1)"
                                                                         @keydown.arrow-down.prevent="moveRouteTargetInList(index, ti, 1)"
-                                                                        :disabled="loading || inlineModel.routeIndex >= 0"
+                                                                        :disabled="!canDragRouteTargets(index)"
                                                                         :tabindex="canDragRouteTargets(index) ? 0 : -1"
                                                                         data-route-target-handle
                                                                         :aria-label="'调整第 ' + (ti + 1) + ' 个候选顺序'"
                                                                         :title="routeTargetDragTitle(index)"
-                                                                        class="gw-drag-handle cursor-grab rounded text-muted/50 transition hover:text-cyan active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-40">
+                                                                        :class="canDragRouteTargets(index) ? 'gw-drag-handle cursor-grab hover:text-cyan active:cursor-grabbing' : 'cursor-not-allowed opacity-35'"
+                                                                        class="rounded text-muted/50 transition disabled:cursor-not-allowed disabled:opacity-35">
                                                                     <span class="material-symbols-outlined text-[14px]" aria-hidden="true">drag_indicator</span>
                                                                 </button>
                                                                 <span x-show="routeUsesOrderedTargets(route)" class="font-mono text-[10px]"
@@ -566,9 +570,28 @@
                                                                         </button>
                                                                     </span>
                                                                 </template>
+                                                                <button type="button" x-show="!isInlineModel(index, ti)" x-cloak
+                                                                        data-candidate-trigger
+                                                                        :data-testid="'route-target-quick-edit-' + index + '-' + ti"
+                                                                        @click.stop="hideTip(); openCandidatePopover(index, ti, $event)"
+                                                                        @mouseenter="showTip(routeListTargetOverrideTitle(route, ti), $event)"
+                                                                        @mouseleave="hideTip()"
+                                                                        @focus="showTip(routeListTargetOverrideTitle(route, ti), $event)"
+                                                                        @blur="hideTip()"
+                                                                        :disabled="loading || inlineModel.routeIndex >= 0"
+                                                                        :aria-expanded="String(isCandidatePopoverTarget(index, ti))"
+                                                                        :aria-label="'快捷编辑候选 ' + target.provider + ' / ' + (target.model || '沿用请求模型')"
+                                                                        aria-describedby="immediate-tooltip"
+                                                                        :class="(isCandidatePopoverTarget(index, ti) || routeListTargetOverrideCount(route, ti) > 0) ? 'bg-cyan2/15 text-cyan hover:bg-cyan2/25' : 'text-muted/45 hover:bg-white/[.08] hover:text-cyan'"
+                                                                        class="ml-0.5 inline-flex items-center gap-0.5 rounded px-1 py-0.5 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2 disabled:cursor-wait disabled:opacity-40">
+                                                                    <span class="material-symbols-outlined text-[13px] leading-none" aria-hidden="true">tune</span>
+                                                                    <span x-show="routeListTargetOverrideCount(route, ti) > 0" x-cloak
+                                                                          class="font-mono text-[10px] font-bold leading-none"
+                                                                          x-text="routeListTargetOverrideCount(route, ti)"></span>
+                                                                </button>
                                                                 <button type="button" x-show="route.targets?.length > 1" x-cloak
                                                                         @click.stop="removeRouteTargetFromList(index, ti)"
-                                                                        :disabled="loading || inlineModel.routeIndex >= 0"
+                                                                        :disabled="loading || inlineModel.routeIndex >= 0 || candidatePopover.routeIndex >= 0"
                                                                         :title="'删除 ' + target.provider + ' / ' + (target.model || '沿用请求模型')"
                                                                         :aria-label="'删除候选 ' + target.provider + ' / ' + (target.model || '沿用请求模型')"
                                                                         class="ml-0.5 rounded p-0.5 text-muted/35 transition hover:bg-danger/10 hover:text-danger focus-visible:text-danger disabled:cursor-wait disabled:opacity-40">
@@ -593,46 +616,6 @@
                                                             :aria-expanded="String(isRouteExpanded(index))">
                                                         收起备用
                                                     </button>
-                                                    <template x-if="isAddingRouteTarget(index)">
-                                                        <div class="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-dashed border-cyan/40 bg-cyan/5 px-2 py-1"
-                                                             :data-inline-anchor="index + ':new'">
-                                                            <span class="text-[10px] font-semibold text-cyan">新增</span>
-                                                            <select x-model="inlineModel.provider" @change="onInlineProviderChange()"
-                                                                    :disabled="loading"
-                                                                    aria-label="候选 Provider"
-                                                                    class="field w-32 py-0.5 pl-2 pr-6 font-mono text-xs">
-                                                                <template x-for="(provider, name) in config.providers" :key="name">
-                                                                    <option :value="name" x-text="name + (provider.enabled === false ? '（已禁用）' : '')"></option>
-                                                                </template>
-                                                            </select>
-                                                            <span class="relative inline-flex items-center">
-                                                                <input id="inline-model-input" type="text" autocomplete="off" spellcheck="false"
-                                                                       x-model="inlineModel.value"
-                                                                       role="combobox" aria-autocomplete="list" aria-controls="inline-model-list"
-                                                                       :aria-expanded="inlineModel.open"
-                                                                       @keydown="onInlineModelKeydown($event)"
-                                                                       @input="onInlineModelInput()"
-                                                                       @click="inlineModel.open || openInlineModelList()"
-                                                                       placeholder="上游模型名"
-                                                                       class="field w-40 py-0.5 pl-2 pr-6 font-mono text-sm">
-                                                                <button type="button" @mousedown.prevent @click="openInlineModelList(true)" title="从远端刷新模型列表" aria-label="从远端刷新模型列表"
-                                                                        class="absolute right-1 top-1/2 -translate-y-1/2 rounded text-muted transition hover:text-cyan">
-                                                                    <span class="material-symbols-outlined text-[14px]" x-show="!inlineModel.modelsLoading">search</span>
-                                                                    <span class="material-symbols-outlined gw-spin text-[14px]" x-show="inlineModel.modelsLoading" x-cloak>progress_activity</span>
-                                                                </button>
-                                                            </span>
-                                                            <button type="button" @click="commitInlineModel()"
-                                                                    :disabled="loading || !inlineModel.provider"
-                                                                    class="p-0.5 text-cyan hover:bg-cyan/15 disabled:opacity-40"
-                                                                    title="添加候选（Enter）">
-                                                                <span class="material-symbols-outlined text-[16px] leading-none">task_alt</span>
-                                                            </button>
-                                                            <button type="button" @click="cancelInlineModel()"
-                                                                    class="p-0.5 text-muted hover:text-white" title="取消（Esc）">
-                                                                <span class="material-symbols-outlined text-[16px] leading-none">close</span>
-                                                            </button>
-                                                        </div>
-                                                    </template>
                                                 </div>
                                             </div>
 
@@ -4104,9 +4087,9 @@
                                                     @change="onRouteTargetProviderChange(ti)"
                                                     :aria-label="'候选 ' + (ti + 1) + ' Provider'"
                                                     class="field py-1 text-xs">
-                                                <template x-for="(provider, name) in config.providers" :key="name">
-                                                    <option :value="name" :selected="name === target.provider"
-                                                            x-text="name + (provider.enabled === false ? '（已禁用）' : '')"></option>
+                                                <template x-for="opt in routeSelectableProviders(target.provider)" :key="opt.name">
+                                                    <option :value="opt.name" :selected="opt.name === target.provider"
+                                                            x-text="opt.label"></option>
                                                 </template>
                                             </select>
                                         </div>
@@ -4331,8 +4314,8 @@
                             <div>
                                 <label for="route-vision-provider" class="mb-1 block text-xs text-muted">视觉 Provider</label>
                                 <select autocomplete="off" id="route-vision-provider" x-model="routeForm.visionProvider" @change="onRouteVisionProviderChange()" class="field py-1 text-xs">
-                                    <template x-for="(provider, name) in config.providers" :key="name">
-                                        <option :value="name" :selected="name === routeForm.visionProvider" x-text="name"></option>
+                                    <template x-for="opt in routeSelectableProviders(routeForm.visionProvider)" :key="opt.name">
+                                        <option :value="opt.name" :selected="opt.name === routeForm.visionProvider" x-text="opt.label"></option>
                                     </template>
                                 </select>
                             </div>
@@ -5257,6 +5240,178 @@
         </div>
     </div>
 
+    <!-- 路由列表「候选快捷编辑 / 新增」浮动面板：fixed 定位贴在对应候选胶囊或「添加候选」按钮旁，
+         不挤压下方路由行。:style 使用对象形式，避免覆盖 x-show 控制的 display。 -->
+    <div id="candidate-quick-popover"
+         tabindex="-1"
+         role="dialog" aria-modal="false" aria-labelledby="candidate-popover-title"
+         data-testid="candidate-quick-popover"
+         x-show="isCandidatePopoverOpen()" x-cloak x-transition.opacity.duration.150ms
+         @keydown.escape.window="escapeCandidatePopover($event)"
+         @click.outside="if (!confirmDialog.open && !$event.target.closest('[data-candidate-trigger]') && !$event.target.closest('[data-candidate-add-anchor]')) { window.setTimeout(() => requestCloseCandidatePopover(false), 0); }"
+         :style="{ left: (candidatePopover.pos?.left ?? 0) + 'px', top: candidatePopover.pos?.top ?? '0px', bottom: candidatePopover.pos?.bottom ?? 'auto', width: (candidatePopover.pos?.width ?? 480) + 'px' }"
+         class="fixed z-[55] rounded-xl border border-cyan/35 bg-panel3 shadow-glow backdrop-blur-xl focus:outline-none">
+        <div class="flex items-center justify-between gap-2 border-b border-line/80 px-4 py-2.5">
+            <div class="flex min-w-0 items-center gap-2">
+                <span class="material-symbols-outlined shrink-0 text-[16px] text-cyan" aria-hidden="true">tune</span>
+                <h3 id="candidate-popover-title" class="shrink-0 text-sm font-bold text-white"
+                    x-text="candidatePopover.targetIndex === 'new' ? '添加候选' : ('编辑候选 #' + (Number(candidatePopover.targetIndex) + 1))"></h3>
+                <code x-show="candidatePopoverRoute()?.match" class="min-w-0 truncate rounded bg-white/[.06] px-1.5 py-0.5 font-mono text-[11px] text-cyan"
+                      :title="candidatePopoverRoute()?.match"
+                      x-text="candidatePopoverRoute()?.match"></code>
+            </div>
+            <button type="button" @click="requestCloseCandidatePopover(true)"
+                    class="rounded p-1 text-muted transition hover:bg-white/[.08] hover:text-white"
+                    title="关闭（Esc）" aria-label="关闭候选编辑面板">
+                <span class="material-symbols-outlined text-[16px]">close</span>
+            </button>
+        </div>
+
+        <div class="space-y-3 p-4">
+            <!-- 提供商与模型并排放在同一行 -->
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]">
+                <label for="candidate-popover-provider" class="block min-w-0">
+                    <span class="mb-1 block text-xs font-semibold text-muted">提供商</span>
+                    <select id="candidate-popover-provider" autocomplete="off"
+                            x-model="candidatePopover.provider"
+                            @change="onCandidatePopoverProviderChange()"
+                            :disabled="loading"
+                            class="field py-1.5 text-xs">
+                        <template x-for="opt in routeSelectableProviders(candidatePopover.provider)" :key="opt.name">
+                            <option :value="opt.name" :selected="opt.name === candidatePopover.provider"
+                                    x-text="opt.label"></option>
+                        </template>
+                    </select>
+                </label>
+
+                <div class="relative min-w-0" @click.away="isModelPickerOpen('cp') && closeModelPicker()">
+                    <label for="candidate-popover-model" class="mb-1 block text-xs font-semibold text-muted">模型</label>
+                    <div class="relative">
+                        <input id="candidate-popover-model" type="text" autocomplete="off" spellcheck="false"
+                               x-model="candidatePopover.model"
+                               @input="onModelPickerInput('cp', candidatePopover.provider, candidatePopover.model)"
+                               @keydown="if ($event.key === 'Enter' && !isModelPickerOpen('cp') && !$event.isComposing && $event.keyCode !== 229) { $event.preventDefault(); commitCandidatePopover(); } else { onModelPickerKeydown($event, 'cp', candidatePopover.provider, candidatePopover.model, (v) => candidatePopover.model = v); }"
+                               @focus="!isModelPickerOpen('cp') && openModelPicker('cp', candidatePopover.provider, candidatePopover.model)"
+                               @click="!isModelPickerOpen('cp') && openModelPicker('cp', candidatePopover.provider, candidatePopover.model)"
+                               placeholder="上游模型名"
+                               role="combobox" aria-autocomplete="list" aria-controls="candidate-popover-model-list"
+                               :aria-expanded="String(isModelPickerOpen('cp'))"
+                               :disabled="loading"
+                               class="field py-1.5 pr-8 font-mono text-xs">
+                        <button type="button" @mousedown.prevent
+                                @click="refreshTargetModelPicker('cp', candidatePopover.provider, candidatePopover.model, 'candidate-popover-model')"
+                                :disabled="loading || !candidatePopover.provider"
+                                :title="candidatePopover.provider ? '从远端刷新该提供商的模型列表' : '请先选择提供商'"
+                                aria-label="从远端刷新模型列表"
+                                class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted transition hover:text-cyan disabled:opacity-40">
+                            <span class="material-symbols-outlined text-[15px]" x-show="!(modelPicker.key === 'cp' && modelPicker.loading)">search</span>
+                            <span class="material-symbols-outlined gw-spin text-[15px]" x-show="modelPicker.key === 'cp' && modelPicker.loading" x-cloak>progress_activity</span>
+                        </button>
+                    </div>
+                    <template x-if="isModelPickerOpen('cp')">
+                        <ul id="candidate-popover-model-list" role="listbox" aria-label="上游模型列表" x-transition
+                            class="absolute left-0 right-0 top-[calc(100%+4px)] z-30 max-h-48 overflow-y-auto rounded-lg border border-line bg-panel3 py-1 text-xs shadow-glow">
+                            <div x-show="modelPicker.loading" class="flex items-center gap-2 px-3 py-1.5 text-muted">
+                                <span class="material-symbols-outlined gw-spin text-[14px]">progress_activity</span>正在查询上游模型列表…
+                            </div>
+                            <div class="flex flex-wrap gap-3 border-b border-line px-3 py-2">
+                                <button type="button" @mousedown.prevent @click="openModelPicker('cp', candidatePopover.provider, '', true)" :disabled="modelPicker.loading" class="text-cyan disabled:opacity-50">刷新远端模型</button>
+                                <button type="button" x-show="modelPicker.loading" @mousedown.prevent @click="_modelPickerController?.abort(); modelPicker.loading = false; modelPicker.token++; modelPicker.message = '已取消等待；已轮换凭据仍会安全保存'" class="text-muted">取消等待</button>
+                            </div>
+                            <div x-show="!modelPicker.loading && modelPicker.message" class="px-3 py-1.5 leading-relaxed text-muted" x-text="modelPicker.message"></div>
+                            <div x-show="!modelPicker.loading && modelPicker.models.length && !modelPickerOptions(candidatePopover.model).length"
+                                 class="px-3 py-1.5 leading-relaxed text-muted"
+                                 x-text="'没有包含「' + String(candidatePopover.model || '').trim() + '」的模型，回车直接使用输入的名字'"></div>
+                            <template x-for="(m, mi) in modelPickerOptions(candidatePopover.model)" :key="m">
+                                <li :id="'model-picker-opt-' + mi" role="option" :aria-selected="mi === modelPicker.active"
+                                    @mousedown.prevent="pickModel(m, (v) => candidatePopover.model = v)"
+                                    @mouseenter="modelPicker.active = mi"
+                                    :class="mi === modelPicker.active ? 'bg-cyan2/15 text-white' : (m === candidatePopover.model ? 'text-cyan' : 'text-text')"
+                                    class="cursor-pointer truncate px-3 py-1.5 font-mono" :title="m" x-text="m"></li>
+                            </template>
+                        </ul>
+                    </template>
+                </div>
+            </div>
+
+            <!-- 上游协议（跨协议时顺带展示继承请求头/请求体） -->
+            <div>
+                <div class="mb-1 flex items-center gap-1">
+                    <label for="candidate-popover-format" class="text-xs font-semibold text-muted">上游协议</label>
+                    <span class="gw-tip gw-tip-right" tabindex="0" role="note">
+                        <span class="gw-tip-icon" aria-hidden="true">i</span>
+                        <span class="gw-tip-body">默认跟随提供商协议。跨协议默认隔离提供商请求头（含 UA）与请求体扩展，可勾选下方选项分别继承；ChatGPT OAuth 仅支持 openai-responses。</span>
+                    </span>
+                </div>
+                <select id="candidate-popover-format" autocomplete="off"
+                        x-model="candidatePopover.format"
+                        @change="onCandidatePopoverFormatChange()"
+                        :disabled="loading"
+                        class="field py-1.5 text-xs">
+                    <option value="" x-text="'跟随提供商默认（' + (config.providers?.[candidatePopover.provider]?.format || 'anthropic') + '）'"></option>
+                    <option value="anthropic" :disabled="candidatePopoverFormatInfo().oauth">anthropic</option>
+                    <option value="openai" :disabled="candidatePopoverFormatInfo().oauth">openai</option>
+                    <option value="openai-responses">openai-responses</option>
+                    <option value="gemini" :disabled="candidatePopoverFormatInfo().oauth">gemini</option>
+                </select>
+                <div x-show="candidatePopoverFormatInfo().crossFormat" x-cloak class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-line/70 bg-ink/50 px-2.5 py-2">
+                    <label class="flex cursor-pointer items-center gap-1.5 text-xs text-text">
+                        <input type="checkbox" x-model="candidatePopover.inheritProviderHeaders"
+                               @change="onCandidatePopoverInheritHeadersChange()" :disabled="loading">
+                        <span>继承提供商请求头（含 UA）</span>
+                    </label>
+                    <label class="flex cursor-pointer items-center gap-1.5 text-xs text-text">
+                        <input type="checkbox" x-model="candidatePopover.inheritProviderBody" :disabled="loading">
+                        <span>继承提供商请求体扩展</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- 重试次数与间隔 -->
+            <div>
+                <div class="grid grid-cols-2 gap-2.5">
+                    <div x-show="candidatePopoverRetryModeInfo().mode !== 'untilDisconnect'" x-cloak>
+                        <label for="candidate-popover-retries" class="mb-1 block text-xs font-semibold text-muted">重试次数</label>
+                        <input id="candidate-popover-retries" type="number" min="0" step="1" autocomplete="off"
+                               x-model.number="candidatePopover.localRetry.maxRetries"
+                               @keydown.enter.prevent="commitCandidatePopover()"
+                               :disabled="loading"
+                               placeholder="留空继承；0 = 关闭"
+                               class="field py-1.5 text-xs">
+                    </div>
+                    <div :class="candidatePopoverRetryModeInfo().mode === 'untilDisconnect' ? 'col-span-2' : ''">
+                        <label for="candidate-popover-interval" class="mb-1 block text-xs font-semibold text-muted">重试间隔</label>
+                        <div class="field-unit-wrap">
+                            <input id="candidate-popover-interval" type="number" min="0" max="60000" step="1" autocomplete="off"
+                                   x-model.number="candidatePopover.localRetry.intervalMs"
+                                   @keydown.enter.prevent="commitCandidatePopover()"
+                                   :disabled="loading"
+                                   placeholder="留空继承"
+                                   class="field py-1.5 text-xs">
+                            <span class="field-unit">ms</span>
+                        </div>
+                    </div>
+                </div>
+                <p class="mt-1.5 text-[11px] leading-relaxed text-muted" x-text="candidatePopoverRetrySummary()"></p>
+            </div>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 rounded-b-xl border-t border-line/80 bg-ink/40 px-4 py-2.5">
+            <button type="button" @click="openRouteModalFromCandidatePopover()" :disabled="loading"
+                    class="text-xs text-muted transition hover:text-cyan disabled:opacity-40">
+                更多属性 →
+            </button>
+            <div class="flex items-center gap-2">
+                <button type="button" @click="requestCloseCandidatePopover(true)" :disabled="loading"
+                        class="btn btn-secondary px-3 py-1.5 text-xs">取消</button>
+                <button type="button" @click="commitCandidatePopover()" :disabled="loading || !candidatePopover.provider"
+                        title="保存（Ctrl/⌘+S）"
+                        class="btn btn-primary px-3 py-1.5 text-xs"
+                        x-text="loading ? '保存中…' : (candidatePopover.targetIndex === 'new' ? '添加' : '保存')"></button>
+            </div>
+        </div>
+    </div>
+
     <!-- 路由列表行内编辑的上游模型列表浮层。
          fixed 定位、且挂在表格外面：路由表外层是 overflow-x-auto，absolute
          浮层会被滚动容器裁掉（同下面 immediate-tooltip 的成因）。位置由
@@ -5949,8 +6104,24 @@
                 // message 是下拉里的说明（查询失败、空列表、OAuth 无模型目录）；open / active / typed
                 // 是组合框状态：下拉是否展开、键盘高亮第几项、用户是否已开始输入（开始输入才过滤）。
                 inlineModel: { routeIndex: -1, targetIndex: -1, value: '', provider: '', models: [], modelsLoading: false, message: '', open: false, active: -1, typed: false, listPos: null, token: 0 },
+                // 路由列表「候选快捷编辑 / 新增」浮动面板状态。
+                // routeIndex < 0 表示未打开；targetIndex 为候选下标（编辑）或 'new'（新增）。
+                candidatePopover: {
+                    routeIndex: -1,
+                    targetIndex: -1,
+                    provider: '',
+                    model: '',
+                    format: '',
+                    inheritProviderHeaders: false,
+                    inheritProviderBody: false,
+                    localRetry: { mode: '', maxRetries: null, intervalMs: null },
+                    pos: null
+                },
+                _candidatePopoverScrollHandler: null,
+                _candidatePopoverOpener: null,
+                _candidatePopoverBaseline: '',
                 // 编辑抽屉里的模型下拉：同一时刻只会有一个模型输入框处于聚焦，所以共用一份状态，
-                // key 标明是哪一个框（候选用 't:' + _id，视觉用 'vision'）。纯界面状态，不落盘。
+                // key 标明是哪一个框（候选用 't:' + _id，视觉用 'vision'，列表浮动面板用 'cp'）。纯界面状态，不落盘。
                 modelPicker: { key: '', provider: '', models: [], loading: false, message: '', open: false, active: -1, typed: false, token: 0 },
                 // 行内编辑期间挂在 window 上的滚动监听，关闭时要摘掉，见 startInlineModel。
                 _inlineScrollHandler: null,
@@ -6276,6 +6447,7 @@
                         if (oldTab === 'routes') {
                             this.resetModelPicker();
                             this.cancelInlineModel();
+                            this.closeCandidatePopover(false);
                         }
                         if (tab === 'providers') { this.loadHealth(false); this.loadProviderBalances(); }
                         else if (this.monitorPollingAllowed()) this.refreshMonitor(false);
@@ -6326,6 +6498,11 @@
                     this._providerBalancesController?.abort();
                     this._modelPickerController?.abort();
                     this._inlineModelController?.abort();
+                    if (this._candidatePopoverScrollHandler) {
+                        window.removeEventListener('scroll', this._candidatePopoverScrollHandler, true);
+                        window.removeEventListener('resize', this._candidatePopoverScrollHandler);
+                        this._candidatePopoverScrollHandler = null;
+                    }
                     this._chatGPTDiagnoseSequence++;
                     this._chatGPTDiagnoseController?.abort();
                     this._chatGPTDiagnoseController = null;
@@ -7082,6 +7259,7 @@
 
                 openRouteDrawer() {
                     this._drawerOpener = document.activeElement;
+                    this.closeCandidatePopover(false);
                     this.routeModalTab = 'targets';
                     this.closeModelPicker();
                     this._routeFormBaseline = this.routeFormFingerprint();
@@ -7175,6 +7353,11 @@
                         if (this.loading) return;
                         if (this.showProviderModal) this.saveProvider();
                         else this.saveRoute();
+                        return;
+                    }
+                    if (this.candidatePopover.routeIndex >= 0) {
+                        e.preventDefault();
+                        if (!this.loading) this.commitCandidatePopover();
                         return;
                     }
                     if (this.inlineModel.routeIndex >= 0) {
@@ -11325,45 +11508,43 @@
                         (route?.strategy || 'failover') !== 'failover';
                 },
 
-                canDragRouteTargets(routeIndex) {
+                // 是否渲染候选拖拽把手：只看候选数与可见性，不随编辑/保存态隐藏，避免整行横向跳动。
+                showRouteTargetDragHandle(routeIndex) {
                     const route = this.config.routes?.[routeIndex];
-                    return !this.loading && this.routeTargets(route).length > 1 &&
-                        this.inlineModel.routeIndex < 0 && this.routeTargetsVisibleForReorder(routeIndex);
+                    return this.routeTargets(route).length > 1 && this.routeTargetsVisibleForReorder(routeIndex);
+                },
+
+                canDragRouteTargets(routeIndex) {
+                    return !this.loading && this.inlineModel.routeIndex < 0 && this.candidatePopover.routeIndex < 0 &&
+                        this.showRouteTargetDragHandle(routeIndex);
                 },
 
                 routeTargetDragTitle(routeIndex) {
                     if (this.loading) return '正在保存配置';
-                    if (this.inlineModel.routeIndex >= 0) return '请先保存或取消当前行内编辑';
+                    if (this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0) return '请先保存或取消当前编辑';
                     if (!this.routeTargetsVisibleForReorder(routeIndex)) return '展开候选列表后可调整顺序';
                     return '拖动调整顺序；聚焦后可用 ↑ / ↓ 键微调';
                 },
 
                 isAddingRouteTarget(routeIndex) {
-                    return this.inlineModel.routeIndex === routeIndex && this.inlineModel.targetIndex === 'new';
+                    return this.candidatePopover.routeIndex === routeIndex && this.candidatePopover.targetIndex === 'new';
                 },
 
-                startInlineCandidateAdd(routeIndex) {
+                startInlineCandidateAdd(routeIndex, event = null) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route || this.loading) return;
-                    if (this.inlineModel.routeIndex >= 0) {
-                        this.showStatus('请先保存或取消当前行内编辑', 'error');
-                        return;
-                    }
                     if (this.routeTargets(route).length >= this.maxRouteTargets) {
                         this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
                         return;
                     }
-                    if (this.routeCompactView) this.expandedRoutes[routeIndex] = true;
-                    const providers = Object.keys(this.config.providers || {});
-                    const provider = providers.find((name) => this.config.providers[name]?.enabled !== false) || providers[0] || '';
-                    this.beginInlineEdit(routeIndex, 'new', '', provider);
+                    this.openCandidatePopover(routeIndex, 'new', event);
                 },
 
                 async moveRouteTargetInList(routeIndex, targetIndex, delta) {
                     const route = this.config.routes?.[routeIndex];
                     const targets = route?.targets;
                     const nextIndex = targetIndex + delta;
-                    if (!Array.isArray(targets) || this.loading || this.inlineModel.routeIndex >= 0 ||
+                    if (!Array.isArray(targets) || this.loading || this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0 ||
                         nextIndex < 0 || nextIndex >= targets.length) return;
                     const snapshot = this.snapshotConfig();
                     [targets[targetIndex], targets[nextIndex]] = [targets[nextIndex], targets[targetIndex]];
@@ -11379,8 +11560,8 @@
                 async removeRouteTargetFromList(routeIndex, targetIndex) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route || this.loading) return;
-                    if (this.inlineModel.routeIndex >= 0) {
-                        this.showStatus('请先保存或取消当前行内编辑', 'error');
+                    if (this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0) {
+                        this.showStatus('请先保存或取消当前编辑', 'error');
                         return;
                     }
                     const targets = this.routeTargets(route);
@@ -11400,13 +11581,30 @@
                     if (!(await this.persistConfig())) this.restoreConfig(snapshot);
                 },
 
+                routeSelectableProviders(selectedName = '') {
+                    const providers = this.config.providers || {};
+                    const list = [];
+                    for (const [name, provider] of Object.entries(providers)) {
+                        const disabled = provider?.enabled === false;
+                        if (!disabled || (selectedName && name === selectedName)) {
+                            list.push({ name, disabled, label: disabled ? `${name}（已禁用）` : name });
+                        }
+                    }
+                    return list;
+                },
+
+                defaultRouteProvider() {
+                    const providers = Object.keys(this.config.providers || {});
+                    return providers.find((name) => this.config.providers[name]?.enabled !== false) || providers[0] || '';
+                },
+
                 addRoute() {
                     this.editingRouteIndex = -1;
-                    const providers = Object.keys(this.config.providers || {});
+                    const defaultProvider = this.defaultRouteProvider();
                     this.routeForm = {
                         match: '',
                         enabled: true,
-                        targets: [this.newRouteTarget(providers[0] || '')],
+                        targets: [this.newRouteTarget(defaultProvider)],
                         // 存真实枚举值而不是空字符串，保证下拉的 DOM 值总能匹配到一个 option
                         strategy: 'failover',
                         quotaAware: false,
@@ -11416,7 +11614,7 @@
                         localRetry: { mode: '', maxRetries: null, intervalMs: null },
                         extraBody: [],
                         enableVision: false,
-                        visionProvider: providers[0] || '',
+                        visionProvider: defaultProvider,
                         visionModel: '',
                         // 新建路由没有任何高级配置，收起
                         routeAdvancedOpen: false
@@ -11652,15 +11850,17 @@
                 },
 
                 // 关掉视觉时一并收起下拉：整块被 x-show 隐藏后列表还挂在状态里，
-                // 下次勾开会闪一下上一次的结果。
+                // 下次勾开会闪一下上一次的结果。勾开时若未选视觉 Provider 则默认选第一个已启用项。
                 onRouteEnableVisionChange() {
                     if (!this.routeForm.enableVision && this.modelPicker.key === 'vision') this.resetModelPicker();
+                    if (this.routeForm.enableVision && !this.routeForm.visionProvider) {
+                        this.routeForm.visionProvider = this.defaultRouteProvider();
+                    }
                 },
 
                 addRouteTarget() {
                     if (this.routeForm.targets.length >= this.maxRouteTargets) return;
-                    const providers = Object.keys(this.config.providers || {});
-                    this.routeForm.targets.push(this.newRouteTarget(providers[0] || ''));
+                    this.routeForm.targets.push(this.newRouteTarget(this.defaultRouteProvider()));
                 },
 
                 removeRouteTarget(index) {
@@ -11778,7 +11978,9 @@
 
                 async openModelPicker(key, provider, value, refresh = false) {
                     const current = this.modelPicker;
-                    const target = key.startsWith('t:') ? this.routeForm.targets.find(t => 't:' + t._id === key) : null;
+                    const target = key === 'cp'
+                        ? this.candidatePopover
+                        : (key.startsWith('t:') ? this.routeForm.targets.find(t => 't:' + t._id === key) : null);
                     const format = target ? (target.format || '') : null;
                     const effectiveFormat = target ? (format || this._debugConfigSnapshot?.providers?.[provider]?.format) : null;
                     const inheritHeaders = target?.inheritProviderHeaders === true;
@@ -12130,12 +12332,12 @@
                 startInlineVision(routeIndex) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route) return;
-                    const providers = Object.keys(this.config.providers || {});
-                    const provider = route.vision?.provider || providers[0] || '';
+                    const provider = route.vision?.provider || this.defaultRouteProvider();
                     this.beginInlineEdit(routeIndex, 'v', route.vision?.model || '', provider);
                 },
 
                 beginInlineEdit(routeIndex, targetIndex, value, provider = '') {
+                    if (this.candidatePopover.routeIndex >= 0) this.closeCandidatePopover(false);
                     this._inlineModelController?.abort();
                     this.inlineModel = {
                         routeIndex,
@@ -12956,6 +13158,472 @@
                 setRouteCompactView(compact) {
                     this.routeCompactView = !!compact;
                     this.expandedRoutes = {};
+                },
+
+                // ── 路由列表「候选快捷编辑 / 新增」浮动面板 ────────────────────
+                // 使用 fixed 定位贴在对应候选胶囊或「添加候选」按钮旁，不挤压下方路由行；
+                // 编辑字段聚焦为 Provider、模型、上游协议（跨协议时按需显示继承头/体）、
+                // 本地重试次数与间隔；保存时保留候选上未展示的其他高级覆盖项。
+
+                isCandidatePopoverOpen() {
+                    return this.candidatePopover.routeIndex >= 0;
+                },
+
+                isCandidatePopoverTarget(routeIndex, targetIndex) {
+                    return this.candidatePopover.routeIndex === routeIndex && this.candidatePopover.targetIndex === targetIndex;
+                },
+
+                isFlatSingleRoute(route) {
+                    return !!route && (!Array.isArray(route.targets) || route.targets.length === 0);
+                },
+
+                // 统计列表里单个候选已配置的覆盖项数（用于胶囊 tune 徽标高亮）。
+                // 单候选扁平路由的 localRetry 等落盘在路由层，这里统一按该候选生效配置统计。
+                routeListTargetOverrideCount(route, targetIndex) {
+                    if (!route) return 0;
+                    const src = this.isFlatSingleRoute(route) ? route : route.targets?.[targetIndex];
+                    if (!src) return 0;
+                    let n = 0;
+                    if (src.format) n++;
+                    if (this.localRetryHasValue(src.localRetry)) n++;
+                    if (src.timeoutMode) n++;
+                    if (this.numOrNull(src.maxTokens) !== null) n++;
+                    if (this.numOrNull(src.contextWindow) !== null) n++;
+                    if (src.extraBody && typeof src.extraBody === 'object' && Object.keys(src.extraBody).length) n++;
+                    return n;
+                },
+
+                routeListTargetOverrideTitle(route, targetIndex) {
+                    if (!route) return '快捷编辑候选属性';
+                    const src = this.isFlatSingleRoute(route) ? route : route.targets?.[targetIndex];
+                    if (!src) return '快捷编辑候选属性';
+                    const parts = [];
+                    if (src.format) parts.push(`协议: ${src.format}`);
+                    const retry = src.localRetry;
+                    if (this.localRetryHasValue(retry)) {
+                        const rParts = [];
+                        if (retry.mode === 'untilDisconnect') rParts.push('持续重试');
+                        else if (retry.mode === 'limited') rParts.push('有限重试');
+                        if (this.numOrNull(retry.maxRetries) !== null && retry.mode !== 'untilDisconnect') rParts.push(`${retry.maxRetries} 次`);
+                        if (this.numOrNull(retry.intervalMs) !== null) rParts.push(`${retry.intervalMs}ms`);
+                        parts.push(`重试: ${rParts.join(' / ')}`);
+                    }
+                    const extra = [];
+                    if (src.timeoutMode) extra.push(src.timeoutMode === 'client' ? '客户端超时' : '全局超时');
+                    if (this.numOrNull(src.maxTokens) !== null) extra.push(`maxTokens ${src.maxTokens}`);
+                    if (this.numOrNull(src.contextWindow) !== null) extra.push(`窗口 ${src.contextWindow}`);
+                    if (src.extraBody && typeof src.extraBody === 'object' && Object.keys(src.extraBody).length) {
+                        extra.push(`请求体 ${Object.keys(src.extraBody).length} 项`);
+                    }
+                    if (extra.length) parts.push(`其他覆盖: ${extra.join('、')}`);
+                    return parts.length
+                        ? `快捷编辑候选（${parts.join(' · ')}）`
+                        : '快捷编辑候选（提供商、模型、协议、重试）';
+                },
+
+                candidatePopoverFingerprint() {
+                    const p = this.candidatePopover || {};
+                    return JSON.stringify({
+                        provider: (p.provider || '').trim(),
+                        model: (p.model || '').trim(),
+                        format: (p.format || '').trim(),
+                        inheritProviderHeaders: p.inheritProviderHeaders === true,
+                        inheritProviderBody: p.inheritProviderBody === true,
+                        localRetry: {
+                            mode: p.localRetry?.mode || '',
+                            maxRetries: this.numOrNull(p.localRetry?.maxRetries),
+                            intervalMs: this.numOrNull(p.localRetry?.intervalMs)
+                        }
+                    });
+                },
+
+                candidatePopoverDirty() {
+                    return this.candidatePopover.routeIndex >= 0 &&
+                        this.candidatePopoverFingerprint() !== this._candidatePopoverBaseline;
+                },
+
+                async requestCloseCandidatePopover(restoreFocus = false, afterClose = null) {
+                    if (this.candidatePopover.routeIndex < 0) return;
+                    if (this.confirmDialog.open) return;
+                    if (this.candidatePopoverDirty()) {
+                        const back = document.activeElement;
+                        const ok = await this.askConfirm('面板里的修改还没有保存，关闭后会丢失。',
+                            { title: '放弃未保存的修改？', confirmText: '放弃修改' });
+                        if (!ok) {
+                            back?.focus?.();
+                            return;
+                        }
+                    }
+                    this.closeCandidatePopover(restoreFocus);
+                    if (typeof afterClose === 'function') afterClose();
+                },
+
+                openCandidatePopover(routeIndex, targetIndex, event = null, openerOverride = null) {
+                    const route = this.config.routes?.[routeIndex];
+                    if (!route || this.loading) return;
+                    const opener = openerOverride || event?.currentTarget || document.activeElement;
+                    if (this.isCandidatePopoverTarget(routeIndex, targetIndex)) {
+                        this.requestCloseCandidatePopover(true);
+                        return;
+                    }
+                    if (this.candidatePopoverDirty()) {
+                        this.requestCloseCandidatePopover(false, () => this.openCandidatePopover(routeIndex, targetIndex, null, opener));
+                        return;
+                    }
+                    if (this.inlineModel.routeIndex >= 0) this.cancelInlineModel();
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+
+                    let form;
+                    if (targetIndex === 'new') {
+                        form = {
+                            provider: this.defaultRouteProvider(),
+                            model: '',
+                            format: '',
+                            inheritProviderHeaders: false,
+                            inheritProviderBody: false,
+                            localRetry: { mode: '', maxRetries: null, intervalMs: null }
+                        };
+                    } else {
+                        const isFlat = this.isFlatSingleRoute(route);
+                        const target = isFlat ? route : route.targets?.[targetIndex];
+                        if (!target) return;
+                        form = {
+                            provider: target.provider || '',
+                            model: target.model || '',
+                            format: target.format || '',
+                            inheritProviderHeaders: target.inheritProviderHeaders === true,
+                            inheritProviderBody: target.inheritProviderBody === true,
+                            localRetry: this.localRetryForm(target.localRetry, true)
+                        };
+                    }
+
+                    this._candidatePopoverOpener = opener;
+                    this.candidatePopover = {
+                        routeIndex,
+                        targetIndex,
+                        ...form,
+                        pos: this.candidatePopover.pos
+                    };
+                    this._candidatePopoverBaseline = this.candidatePopoverFingerprint();
+                    this.positionCandidatePopover();
+                    if (!this._candidatePopoverScrollHandler) {
+                        this._candidatePopoverScrollHandler = () => this.positionCandidatePopover();
+                        window.addEventListener('scroll', this._candidatePopoverScrollHandler, true);
+                        window.addEventListener('resize', this._candidatePopoverScrollHandler);
+                    }
+                    this.$nextTick(() => {
+                        this.positionCandidatePopover();
+                        // 打开面板时不默认聚焦/全选模型输入框，避免一打开就弹出模型下拉挡住下方字段；
+                        // 将焦点落在面板容器上，保持键盘 Esc / Ctrl+S 可用。
+                        document.getElementById('candidate-quick-popover')?.focus({ preventScroll: true });
+                    });
+                },
+
+                closeCandidatePopover(restoreFocus = false) {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                    const opener = this._candidatePopoverOpener;
+                    const lastPos = this.candidatePopover.pos;
+                    this._candidatePopoverOpener = null;
+                    this._candidatePopoverBaseline = '';
+                    // 保留上一次坐标 pos：避免面板关闭淡出期间瞬间跳回页面左上角 (0, 0)。
+                    this.candidatePopover = {
+                        routeIndex: -1,
+                        targetIndex: -1,
+                        provider: '',
+                        model: '',
+                        format: '',
+                        inheritProviderHeaders: false,
+                        inheritProviderBody: false,
+                        localRetry: { mode: '', maxRetries: null, intervalMs: null },
+                        pos: lastPos
+                    };
+                    if (this._candidatePopoverScrollHandler) {
+                        window.removeEventListener('scroll', this._candidatePopoverScrollHandler, true);
+                        window.removeEventListener('resize', this._candidatePopoverScrollHandler);
+                        this._candidatePopoverScrollHandler = null;
+                    }
+                    if (restoreFocus && opener && opener.isConnected && typeof opener.focus === 'function') {
+                        this.$nextTick(() => opener.focus());
+                    }
+                },
+
+                escapeCandidatePopover(e) {
+                    if (this.candidatePopover.routeIndex < 0) return;
+                    if (this.confirmDialog.open || this.showRouteModal || this.showProviderModal || this.showConfigTransferDialog) return;
+                    if (this.modelPicker.open && this.modelPicker.key === 'cp') {
+                        e?.preventDefault();
+                        e?.stopImmediatePropagation();
+                        this.closeModelPicker();
+                        return;
+                    }
+                    e?.preventDefault();
+                    e?.stopImmediatePropagation();
+                    window.setTimeout(() => this.requestCloseCandidatePopover(true), 0);
+                },
+
+                candidatePopoverAnchorEl() {
+                    const p = this.candidatePopover;
+                    if (p.routeIndex < 0) return null;
+                    if (p.targetIndex === 'new') {
+                        return document.querySelector(`[data-candidate-add-anchor="${p.routeIndex}"]`);
+                    }
+                    return document.querySelector(`[data-inline-anchor="${p.routeIndex}:${p.targetIndex}"]`);
+                },
+
+                positionCandidatePopover() {
+                    const anchor = this.candidatePopoverAnchorEl();
+                    if (!anchor) return;
+                    const rect = anchor.getBoundingClientRect();
+                    const viewportPadding = 8;
+                    const gap = 6;
+                    const width = Math.min(480, Math.max(300, window.innerWidth - viewportPadding * 2));
+                    const panel = document.getElementById('candidate-quick-popover');
+                    const panelHeight = panel && panel.offsetHeight > 0 ? panel.offsetHeight : 300;
+                    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - gap - viewportPadding);
+                    const spaceAbove = Math.max(0, rect.top - gap - viewportPadding);
+                    const opensAbove = spaceBelow < panelHeight && spaceAbove > spaceBelow;
+                    const availableHeight = Math.max(200, opensAbove ? spaceAbove : spaceBelow);
+                    // 「添加候选」按钮在卡片右侧，面板优先右对齐；候选胶囊则左对齐，两端都钳位在视口内。
+                    const preferredLeft = this.candidatePopover.targetIndex === 'new' ? rect.right - width : rect.left;
+                    const left = Math.max(viewportPadding, Math.min(preferredLeft, window.innerWidth - width - viewportPadding));
+                    this.candidatePopover.pos = {
+                        left,
+                        top: opensAbove ? 'auto' : `${rect.bottom + gap}px`,
+                        bottom: opensAbove ? `${window.innerHeight - rect.top + gap}px` : 'auto',
+                        width,
+                        maxHeight: `${Math.min(window.innerHeight - viewportPadding * 2, availableHeight)}px`
+                    };
+                },
+
+                candidatePopoverRoute() {
+                    return this.config.routes?.[this.candidatePopover.routeIndex] || null;
+                },
+
+                candidatePopoverFormatInfo() {
+                    return this.targetFormatInfo(this.candidatePopover);
+                },
+
+                onCandidatePopoverProviderChange() {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                    const info = this.candidatePopoverFormatInfo();
+                    if (info.oauth && this.candidatePopover.format && this.candidatePopover.format !== 'openai-responses') {
+                        this.candidatePopover.format = '';
+                    }
+                    if (!this.candidatePopoverFormatInfo().crossFormat) {
+                        this.candidatePopover.inheritProviderHeaders = false;
+                        this.candidatePopover.inheritProviderBody = false;
+                    }
+                    this.$nextTick(() => this.positionCandidatePopover());
+                },
+
+                onCandidatePopoverFormatChange() {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                    if (!this.candidatePopoverFormatInfo().crossFormat) {
+                        this.candidatePopover.inheritProviderHeaders = false;
+                        this.candidatePopover.inheritProviderBody = false;
+                    }
+                    this.$nextTick(() => this.positionCandidatePopover());
+                },
+
+                onCandidatePopoverInheritHeadersChange() {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                },
+
+                candidatePopoverRetryModeInfo() {
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    const isFlatEdit = p.targetIndex !== 'new' && this.isFlatSingleRoute(route);
+                    const routeMode = isFlatEdit ? '' : (route?.localRetry?.mode || '');
+                    const targetMode = p.localRetry?.mode || '';
+                    const mode = targetMode || routeMode || 'limited';
+                    const source = targetMode ? (isFlatEdit ? '路由' : '候选') : routeMode ? '路由' : '默认';
+                    return {
+                        mode,
+                        label: mode === 'untilDisconnect' ? '持续重试' : '有限重试',
+                        source,
+                        summary: `${mode === 'untilDisconnect' ? '持续重试' : '有限重试'}（${source}）`
+                    };
+                },
+
+                candidatePopoverRetryCountInfo() {
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    const isFlatEdit = p.targetIndex !== 'new' && this.isFlatSingleRoute(route);
+                    const candidates = [
+                        [p.localRetry?.maxRetries, isFlatEdit ? '路由' : '候选'],
+                        ...(isFlatEdit ? [] : [[route?.localRetry?.maxRetries, '路由']]),
+                        [this.config?.providers?.[p.provider]?.localRetry?.maxRetries, 'Provider']
+                    ];
+                    for (const [raw, source] of candidates) {
+                        const value = this.numOrNull(raw);
+                        if (value !== null) return { value, source };
+                    }
+                    return { value: 0, source: '默认' };
+                },
+
+                candidatePopoverRetryIntervalInfo() {
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    const isFlatEdit = p.targetIndex !== 'new' && this.isFlatSingleRoute(route);
+                    const candidates = [
+                        [p.localRetry?.intervalMs, isFlatEdit ? '路由' : '候选'],
+                        ...(isFlatEdit ? [] : [[route?.localRetry?.intervalMs, '路由']]),
+                        [this.config?.providers?.[p.provider]?.localRetry?.intervalMs, 'Provider']
+                    ];
+                    for (const [raw, source] of candidates) {
+                        const value = this.numOrNull(raw);
+                        if (value !== null) return { value, source };
+                    }
+                    return { value: 1000, source: '默认' };
+                },
+
+                candidatePopoverRetrySummary() {
+                    const mode = this.candidatePopoverRetryModeInfo();
+                    const interval = this.candidatePopoverRetryIntervalInfo();
+                    if (mode.mode === 'untilDisconnect') {
+                        return `生效：${mode.summary} · 间隔 ${interval.value} ms（${interval.source}）`;
+                    }
+                    const count = this.candidatePopoverRetryCountInfo();
+                    const countLabel = count.value === 0 ? '关闭（0 次）' : `最多额外 ${count.value} 次`;
+                    return `生效：${countLabel}（${count.source}） · 间隔 ${interval.value} ms（${interval.source}）`;
+                },
+
+                openRouteModalFromCandidatePopover() {
+                    const routeIndex = this.candidatePopover.routeIndex;
+                    const targetIndex = this.candidatePopover.targetIndex;
+                    if (routeIndex < 0) return;
+                    this.requestCloseCandidatePopover(false, () => {
+                        this.editRoute(routeIndex);
+                        if (Number.isInteger(targetIndex) && this.routeForm?.targets?.[targetIndex]) {
+                            this.routeForm.targets[targetIndex].limitsOpen = true;
+                        }
+                    });
+                },
+
+                async commitCandidatePopover() {
+                    if (this.loading) return;
+                    if (this.modelPicker.key === 'cp') this.closeModelPicker();
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    if (!route) {
+                        this.closeCandidatePopover(false);
+                        return;
+                    }
+
+                    const provider = (p.provider || '').trim();
+                    const model = (p.model || '').trim();
+                    const format = (p.format || '').trim();
+                    if (!provider || !Object.prototype.hasOwnProperty.call(this.config.providers || {}, provider)) {
+                        this.showStatus('请选择有效的候选 Provider', 'error');
+                        return;
+                    }
+                    if (!model) {
+                        this.showStatus('模型名不能为空', 'error');
+                        return;
+                    }
+
+                    const targets = this.routeTargets(route);
+                    const isNew = p.targetIndex === 'new';
+                    if (isNew && targets.length >= this.maxRouteTargets) {
+                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
+                        return;
+                    }
+                    const dup = targets.some((t, i) =>
+                        (isNew || i !== p.targetIndex) && t.provider === provider && (t.model || '') === model);
+                    if (dup) {
+                        this.showStatus(`候选重复: ${provider} / ${model}`, 'error');
+                        return;
+                    }
+
+                    const formatInfo = this.targetFormatInfo({ provider, format });
+                    if (!['anthropic', 'openai', 'openai-responses', 'gemini'].includes(formatInfo.effective) ||
+                        (formatInfo.oauth && formatInfo.effective !== 'openai-responses')) {
+                        this.showStatus('候选上游协议无效；ChatGPT OAuth 仅支持 openai-responses', 'error');
+                        return;
+                    }
+
+                    const maxRetries = this.numOrNull(p.localRetry?.maxRetries);
+                    if (maxRetries !== null && (!Number.isInteger(maxRetries) || maxRetries < 0)) {
+                        this.showStatus('候选的最大本地重试次数须为非负整数', 'error');
+                        return;
+                    }
+                    const intervalMs = this.numOrNull(p.localRetry?.intervalMs);
+                    if (intervalMs !== null && (!Number.isInteger(intervalMs) || intervalMs < 0 || intervalMs > 60000)) {
+                        this.showStatus('候选的重试间隔须为 0–60000 ms 的整数', 'error');
+                        return;
+                    }
+                    if (this.candidatePopoverRetryModeInfo().mode === 'untilDisconnect') {
+                        const effectiveInterval = this.candidatePopoverRetryIntervalInfo();
+                        if (!Number.isInteger(effectiveInterval.value) || effectiveInterval.value <= 0 || effectiveInterval.value > 60000) {
+                            this.showStatus(`持续重试有效间隔须大于 0 且不超过 60000 ms（当前 ${effectiveInterval.value} ms，来自 ${effectiveInterval.source}）`, 'error');
+                            return;
+                        }
+                    }
+
+                    const crossFormat = formatInfo.crossFormat;
+                    const inheritHeaders = crossFormat && p.inheritProviderHeaders === true;
+                    const inheritBody = crossFormat && p.inheritProviderBody === true;
+                    const nextLocalRetry = this.localRetryPayload({
+                        mode: p.localRetry?.mode || '',
+                        maxRetries,
+                        intervalMs
+                    }, true);
+
+                    const snapshot = this.snapshotConfig();
+                    if (isNew) {
+                        const existingTargets = this.isFlatSingleRoute(route)
+                            ? [{ provider: route.provider || '', model: route.model || '' }]
+                            : route.targets.map((t) => ({ ...t }));
+                        const added = { provider, model };
+                        if (format) added.format = format;
+                        if (inheritHeaders) added.inheritProviderHeaders = true;
+                        if (inheritBody) added.inheritProviderBody = true;
+                        if (nextLocalRetry) added.localRetry = nextLocalRetry;
+                        existingTargets.push(added);
+                        route.targets = existingTargets;
+                        delete route.provider;
+                        delete route.model;
+                        if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
+                    } else if (this.isFlatSingleRoute(route)) {
+                        if (!format && !inheritHeaders && !inheritBody) {
+                            route.provider = provider;
+                            route.model = model;
+                            if (nextLocalRetry) route.localRetry = nextLocalRetry;
+                            else delete route.localRetry;
+                        } else {
+                            // 单候选配置了协议覆盖：升格为 targets 形态，避免落盘丢 format。
+                            const upgraded = { provider, model, format };
+                            if (inheritHeaders) upgraded.inheritProviderHeaders = true;
+                            if (inheritBody) upgraded.inheritProviderBody = true;
+                            if (nextLocalRetry) upgraded.localRetry = nextLocalRetry;
+                            route.targets = [upgraded];
+                            delete route.provider;
+                            delete route.model;
+                            delete route.localRetry;
+                        }
+                    } else {
+                        const target = route.targets?.[p.targetIndex];
+                        if (!target) {
+                            this.closeCandidatePopover(false);
+                            return;
+                        }
+                        target.provider = provider;
+                        target.model = model;
+                        if (format) target.format = format;
+                        else delete target.format;
+                        if (inheritHeaders) target.inheritProviderHeaders = true;
+                        else delete target.inheritProviderHeaders;
+                        if (inheritBody) target.inheritProviderBody = true;
+                        else delete target.inheritProviderBody;
+                        if (nextLocalRetry) target.localRetry = nextLocalRetry;
+                        else delete target.localRetry;
+                    }
+
+                    if (await this.persistConfig()) {
+                        this.closeCandidatePopover(true);
+                    } else {
+                        this.restoreConfig(snapshot);
+                    }
                 }
 // 上一片段（12-routes.js.part）最后一项没有尾逗号，
                 // 所以这里用一个前置逗号续接 gatewayApp 的对象字面量。

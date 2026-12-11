@@ -182,8 +182,24 @@
                 // message 是下拉里的说明（查询失败、空列表、OAuth 无模型目录）；open / active / typed
                 // 是组合框状态：下拉是否展开、键盘高亮第几项、用户是否已开始输入（开始输入才过滤）。
                 inlineModel: { routeIndex: -1, targetIndex: -1, value: '', provider: '', models: [], modelsLoading: false, message: '', open: false, active: -1, typed: false, listPos: null, token: 0 },
+                // 路由列表「候选快捷编辑 / 新增」浮动面板状态。
+                // routeIndex < 0 表示未打开；targetIndex 为候选下标（编辑）或 'new'（新增）。
+                candidatePopover: {
+                    routeIndex: -1,
+                    targetIndex: -1,
+                    provider: '',
+                    model: '',
+                    format: '',
+                    inheritProviderHeaders: false,
+                    inheritProviderBody: false,
+                    localRetry: { mode: '', maxRetries: null, intervalMs: null },
+                    pos: null
+                },
+                _candidatePopoverScrollHandler: null,
+                _candidatePopoverOpener: null,
+                _candidatePopoverBaseline: '',
                 // 编辑抽屉里的模型下拉：同一时刻只会有一个模型输入框处于聚焦，所以共用一份状态，
-                // key 标明是哪一个框（候选用 't:' + _id，视觉用 'vision'）。纯界面状态，不落盘。
+                // key 标明是哪一个框（候选用 't:' + _id，视觉用 'vision'，列表浮动面板用 'cp'）。纯界面状态，不落盘。
                 modelPicker: { key: '', provider: '', models: [], loading: false, message: '', open: false, active: -1, typed: false, token: 0 },
                 // 行内编辑期间挂在 window 上的滚动监听，关闭时要摘掉，见 startInlineModel。
                 _inlineScrollHandler: null,

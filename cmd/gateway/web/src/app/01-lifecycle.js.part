@@ -40,6 +40,7 @@
                         if (oldTab === 'routes') {
                             this.resetModelPicker();
                             this.cancelInlineModel();
+                            this.closeCandidatePopover(false);
                         }
                         if (tab === 'providers') { this.loadHealth(false); this.loadProviderBalances(); }
                         else if (this.monitorPollingAllowed()) this.refreshMonitor(false);
@@ -90,6 +91,11 @@
                     this._providerBalancesController?.abort();
                     this._modelPickerController?.abort();
                     this._inlineModelController?.abort();
+                    if (this._candidatePopoverScrollHandler) {
+                        window.removeEventListener('scroll', this._candidatePopoverScrollHandler, true);
+                        window.removeEventListener('resize', this._candidatePopoverScrollHandler);
+                        this._candidatePopoverScrollHandler = null;
+                    }
                     this._chatGPTDiagnoseSequence++;
                     this._chatGPTDiagnoseController?.abort();
                     this._chatGPTDiagnoseController = null;

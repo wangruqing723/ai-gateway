@@ -10,45 +10,43 @@
                         (route?.strategy || 'failover') !== 'failover';
                 },
 
-                canDragRouteTargets(routeIndex) {
+                // 是否渲染候选拖拽把手：只看候选数与可见性，不随编辑/保存态隐藏，避免整行横向跳动。
+                showRouteTargetDragHandle(routeIndex) {
                     const route = this.config.routes?.[routeIndex];
-                    return !this.loading && this.routeTargets(route).length > 1 &&
-                        this.inlineModel.routeIndex < 0 && this.routeTargetsVisibleForReorder(routeIndex);
+                    return this.routeTargets(route).length > 1 && this.routeTargetsVisibleForReorder(routeIndex);
+                },
+
+                canDragRouteTargets(routeIndex) {
+                    return !this.loading && this.inlineModel.routeIndex < 0 && this.candidatePopover.routeIndex < 0 &&
+                        this.showRouteTargetDragHandle(routeIndex);
                 },
 
                 routeTargetDragTitle(routeIndex) {
                     if (this.loading) return '正在保存配置';
-                    if (this.inlineModel.routeIndex >= 0) return '请先保存或取消当前行内编辑';
+                    if (this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0) return '请先保存或取消当前编辑';
                     if (!this.routeTargetsVisibleForReorder(routeIndex)) return '展开候选列表后可调整顺序';
                     return '拖动调整顺序；聚焦后可用 ↑ / ↓ 键微调';
                 },
 
                 isAddingRouteTarget(routeIndex) {
-                    return this.inlineModel.routeIndex === routeIndex && this.inlineModel.targetIndex === 'new';
+                    return this.candidatePopover.routeIndex === routeIndex && this.candidatePopover.targetIndex === 'new';
                 },
 
-                startInlineCandidateAdd(routeIndex) {
+                startInlineCandidateAdd(routeIndex, event = null) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route || this.loading) return;
-                    if (this.inlineModel.routeIndex >= 0) {
-                        this.showStatus('请先保存或取消当前行内编辑', 'error');
-                        return;
-                    }
                     if (this.routeTargets(route).length >= this.maxRouteTargets) {
                         this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
                         return;
                     }
-                    if (this.routeCompactView) this.expandedRoutes[routeIndex] = true;
-                    const providers = Object.keys(this.config.providers || {});
-                    const provider = providers.find((name) => this.config.providers[name]?.enabled !== false) || providers[0] || '';
-                    this.beginInlineEdit(routeIndex, 'new', '', provider);
+                    this.openCandidatePopover(routeIndex, 'new', event);
                 },
 
                 async moveRouteTargetInList(routeIndex, targetIndex, delta) {
                     const route = this.config.routes?.[routeIndex];
                     const targets = route?.targets;
                     const nextIndex = targetIndex + delta;
-                    if (!Array.isArray(targets) || this.loading || this.inlineModel.routeIndex >= 0 ||
+                    if (!Array.isArray(targets) || this.loading || this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0 ||
                         nextIndex < 0 || nextIndex >= targets.length) return;
                     const snapshot = this.snapshotConfig();
                     [targets[targetIndex], targets[nextIndex]] = [targets[nextIndex], targets[targetIndex]];
@@ -64,8 +62,8 @@
                 async removeRouteTargetFromList(routeIndex, targetIndex) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route || this.loading) return;
-                    if (this.inlineModel.routeIndex >= 0) {
-                        this.showStatus('请先保存或取消当前行内编辑', 'error');
+                    if (this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0) {
+                        this.showStatus('请先保存或取消当前编辑', 'error');
                         return;
                     }
                     const targets = this.routeTargets(route);
@@ -85,13 +83,30 @@
                     if (!(await this.persistConfig())) this.restoreConfig(snapshot);
                 },
 
+                routeSelectableProviders(selectedName = '') {
+                    const providers = this.config.providers || {};
+                    const list = [];
+                    for (const [name, provider] of Object.entries(providers)) {
+                        const disabled = provider?.enabled === false;
+                        if (!disabled || (selectedName && name === selectedName)) {
+                            list.push({ name, disabled, label: disabled ? `${name}（已禁用）` : name });
+                        }
+                    }
+                    return list;
+                },
+
+                defaultRouteProvider() {
+                    const providers = Object.keys(this.config.providers || {});
+                    return providers.find((name) => this.config.providers[name]?.enabled !== false) || providers[0] || '';
+                },
+
                 addRoute() {
                     this.editingRouteIndex = -1;
-                    const providers = Object.keys(this.config.providers || {});
+                    const defaultProvider = this.defaultRouteProvider();
                     this.routeForm = {
                         match: '',
                         enabled: true,
-                        targets: [this.newRouteTarget(providers[0] || '')],
+                        targets: [this.newRouteTarget(defaultProvider)],
                         // 存真实枚举值而不是空字符串，保证下拉的 DOM 值总能匹配到一个 option
                         strategy: 'failover',
                         quotaAware: false,
@@ -101,7 +116,7 @@
                         localRetry: { mode: '', maxRetries: null, intervalMs: null },
                         extraBody: [],
                         enableVision: false,
-                        visionProvider: providers[0] || '',
+                        visionProvider: defaultProvider,
                         visionModel: '',
                         // 新建路由没有任何高级配置，收起
                         routeAdvancedOpen: false
@@ -337,15 +352,17 @@
                 },
 
                 // 关掉视觉时一并收起下拉：整块被 x-show 隐藏后列表还挂在状态里，
-                // 下次勾开会闪一下上一次的结果。
+                // 下次勾开会闪一下上一次的结果。勾开时若未选视觉 Provider 则默认选第一个已启用项。
                 onRouteEnableVisionChange() {
                     if (!this.routeForm.enableVision && this.modelPicker.key === 'vision') this.resetModelPicker();
+                    if (this.routeForm.enableVision && !this.routeForm.visionProvider) {
+                        this.routeForm.visionProvider = this.defaultRouteProvider();
+                    }
                 },
 
                 addRouteTarget() {
                     if (this.routeForm.targets.length >= this.maxRouteTargets) return;
-                    const providers = Object.keys(this.config.providers || {});
-                    this.routeForm.targets.push(this.newRouteTarget(providers[0] || ''));
+                    this.routeForm.targets.push(this.newRouteTarget(this.defaultRouteProvider()));
                 },
 
                 removeRouteTarget(index) {
@@ -463,7 +480,9 @@
 
                 async openModelPicker(key, provider, value, refresh = false) {
                     const current = this.modelPicker;
-                    const target = key.startsWith('t:') ? this.routeForm.targets.find(t => 't:' + t._id === key) : null;
+                    const target = key === 'cp'
+                        ? this.candidatePopover
+                        : (key.startsWith('t:') ? this.routeForm.targets.find(t => 't:' + t._id === key) : null);
                     const format = target ? (target.format || '') : null;
                     const effectiveFormat = target ? (format || this._debugConfigSnapshot?.providers?.[provider]?.format) : null;
                     const inheritHeaders = target?.inheritProviderHeaders === true;
@@ -815,12 +834,12 @@
                 startInlineVision(routeIndex) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route) return;
-                    const providers = Object.keys(this.config.providers || {});
-                    const provider = route.vision?.provider || providers[0] || '';
+                    const provider = route.vision?.provider || this.defaultRouteProvider();
                     this.beginInlineEdit(routeIndex, 'v', route.vision?.model || '', provider);
                 },
 
                 beginInlineEdit(routeIndex, targetIndex, value, provider = '') {
+                    if (this.candidatePopover.routeIndex >= 0) this.closeCandidatePopover(false);
                     this._inlineModelController?.abort();
                     this.inlineModel = {
                         routeIndex,
@@ -1641,4 +1660,470 @@
                 setRouteCompactView(compact) {
                     this.routeCompactView = !!compact;
                     this.expandedRoutes = {};
+                },
+
+                // ── 路由列表「候选快捷编辑 / 新增」浮动面板 ────────────────────
+                // 使用 fixed 定位贴在对应候选胶囊或「添加候选」按钮旁，不挤压下方路由行；
+                // 编辑字段聚焦为 Provider、模型、上游协议（跨协议时按需显示继承头/体）、
+                // 本地重试次数与间隔；保存时保留候选上未展示的其他高级覆盖项。
+
+                isCandidatePopoverOpen() {
+                    return this.candidatePopover.routeIndex >= 0;
+                },
+
+                isCandidatePopoverTarget(routeIndex, targetIndex) {
+                    return this.candidatePopover.routeIndex === routeIndex && this.candidatePopover.targetIndex === targetIndex;
+                },
+
+                isFlatSingleRoute(route) {
+                    return !!route && (!Array.isArray(route.targets) || route.targets.length === 0);
+                },
+
+                // 统计列表里单个候选已配置的覆盖项数（用于胶囊 tune 徽标高亮）。
+                // 单候选扁平路由的 localRetry 等落盘在路由层，这里统一按该候选生效配置统计。
+                routeListTargetOverrideCount(route, targetIndex) {
+                    if (!route) return 0;
+                    const src = this.isFlatSingleRoute(route) ? route : route.targets?.[targetIndex];
+                    if (!src) return 0;
+                    let n = 0;
+                    if (src.format) n++;
+                    if (this.localRetryHasValue(src.localRetry)) n++;
+                    if (src.timeoutMode) n++;
+                    if (this.numOrNull(src.maxTokens) !== null) n++;
+                    if (this.numOrNull(src.contextWindow) !== null) n++;
+                    if (src.extraBody && typeof src.extraBody === 'object' && Object.keys(src.extraBody).length) n++;
+                    return n;
+                },
+
+                routeListTargetOverrideTitle(route, targetIndex) {
+                    if (!route) return '快捷编辑候选属性';
+                    const src = this.isFlatSingleRoute(route) ? route : route.targets?.[targetIndex];
+                    if (!src) return '快捷编辑候选属性';
+                    const parts = [];
+                    if (src.format) parts.push(`协议: ${src.format}`);
+                    const retry = src.localRetry;
+                    if (this.localRetryHasValue(retry)) {
+                        const rParts = [];
+                        if (retry.mode === 'untilDisconnect') rParts.push('持续重试');
+                        else if (retry.mode === 'limited') rParts.push('有限重试');
+                        if (this.numOrNull(retry.maxRetries) !== null && retry.mode !== 'untilDisconnect') rParts.push(`${retry.maxRetries} 次`);
+                        if (this.numOrNull(retry.intervalMs) !== null) rParts.push(`${retry.intervalMs}ms`);
+                        parts.push(`重试: ${rParts.join(' / ')}`);
+                    }
+                    const extra = [];
+                    if (src.timeoutMode) extra.push(src.timeoutMode === 'client' ? '客户端超时' : '全局超时');
+                    if (this.numOrNull(src.maxTokens) !== null) extra.push(`maxTokens ${src.maxTokens}`);
+                    if (this.numOrNull(src.contextWindow) !== null) extra.push(`窗口 ${src.contextWindow}`);
+                    if (src.extraBody && typeof src.extraBody === 'object' && Object.keys(src.extraBody).length) {
+                        extra.push(`请求体 ${Object.keys(src.extraBody).length} 项`);
+                    }
+                    if (extra.length) parts.push(`其他覆盖: ${extra.join('、')}`);
+                    return parts.length
+                        ? `快捷编辑候选（${parts.join(' · ')}）`
+                        : '快捷编辑候选（提供商、模型、协议、重试）';
+                },
+
+                candidatePopoverFingerprint() {
+                    const p = this.candidatePopover || {};
+                    return JSON.stringify({
+                        provider: (p.provider || '').trim(),
+                        model: (p.model || '').trim(),
+                        format: (p.format || '').trim(),
+                        inheritProviderHeaders: p.inheritProviderHeaders === true,
+                        inheritProviderBody: p.inheritProviderBody === true,
+                        localRetry: {
+                            mode: p.localRetry?.mode || '',
+                            maxRetries: this.numOrNull(p.localRetry?.maxRetries),
+                            intervalMs: this.numOrNull(p.localRetry?.intervalMs)
+                        }
+                    });
+                },
+
+                candidatePopoverDirty() {
+                    return this.candidatePopover.routeIndex >= 0 &&
+                        this.candidatePopoverFingerprint() !== this._candidatePopoverBaseline;
+                },
+
+                async requestCloseCandidatePopover(restoreFocus = false, afterClose = null) {
+                    if (this.candidatePopover.routeIndex < 0) return;
+                    if (this.confirmDialog.open) return;
+                    if (this.candidatePopoverDirty()) {
+                        const back = document.activeElement;
+                        const ok = await this.askConfirm('面板里的修改还没有保存，关闭后会丢失。',
+                            { title: '放弃未保存的修改？', confirmText: '放弃修改' });
+                        if (!ok) {
+                            back?.focus?.();
+                            return;
+                        }
+                    }
+                    this.closeCandidatePopover(restoreFocus);
+                    if (typeof afterClose === 'function') afterClose();
+                },
+
+                openCandidatePopover(routeIndex, targetIndex, event = null, openerOverride = null) {
+                    const route = this.config.routes?.[routeIndex];
+                    if (!route || this.loading) return;
+                    const opener = openerOverride || event?.currentTarget || document.activeElement;
+                    if (this.isCandidatePopoverTarget(routeIndex, targetIndex)) {
+                        this.requestCloseCandidatePopover(true);
+                        return;
+                    }
+                    if (this.candidatePopoverDirty()) {
+                        this.requestCloseCandidatePopover(false, () => this.openCandidatePopover(routeIndex, targetIndex, null, opener));
+                        return;
+                    }
+                    if (this.inlineModel.routeIndex >= 0) this.cancelInlineModel();
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+
+                    let form;
+                    if (targetIndex === 'new') {
+                        form = {
+                            provider: this.defaultRouteProvider(),
+                            model: '',
+                            format: '',
+                            inheritProviderHeaders: false,
+                            inheritProviderBody: false,
+                            localRetry: { mode: '', maxRetries: null, intervalMs: null }
+                        };
+                    } else {
+                        const isFlat = this.isFlatSingleRoute(route);
+                        const target = isFlat ? route : route.targets?.[targetIndex];
+                        if (!target) return;
+                        form = {
+                            provider: target.provider || '',
+                            model: target.model || '',
+                            format: target.format || '',
+                            inheritProviderHeaders: target.inheritProviderHeaders === true,
+                            inheritProviderBody: target.inheritProviderBody === true,
+                            localRetry: this.localRetryForm(target.localRetry, true)
+                        };
+                    }
+
+                    this._candidatePopoverOpener = opener;
+                    this.candidatePopover = {
+                        routeIndex,
+                        targetIndex,
+                        ...form,
+                        pos: this.candidatePopover.pos
+                    };
+                    this._candidatePopoverBaseline = this.candidatePopoverFingerprint();
+                    this.positionCandidatePopover();
+                    if (!this._candidatePopoverScrollHandler) {
+                        this._candidatePopoverScrollHandler = () => this.positionCandidatePopover();
+                        window.addEventListener('scroll', this._candidatePopoverScrollHandler, true);
+                        window.addEventListener('resize', this._candidatePopoverScrollHandler);
+                    }
+                    this.$nextTick(() => {
+                        this.positionCandidatePopover();
+                        // 打开面板时不默认聚焦/全选模型输入框，避免一打开就弹出模型下拉挡住下方字段；
+                        // 将焦点落在面板容器上，保持键盘 Esc / Ctrl+S 可用。
+                        document.getElementById('candidate-quick-popover')?.focus({ preventScroll: true });
+                    });
+                },
+
+                closeCandidatePopover(restoreFocus = false) {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                    const opener = this._candidatePopoverOpener;
+                    const lastPos = this.candidatePopover.pos;
+                    this._candidatePopoverOpener = null;
+                    this._candidatePopoverBaseline = '';
+                    // 保留上一次坐标 pos：避免面板关闭淡出期间瞬间跳回页面左上角 (0, 0)。
+                    this.candidatePopover = {
+                        routeIndex: -1,
+                        targetIndex: -1,
+                        provider: '',
+                        model: '',
+                        format: '',
+                        inheritProviderHeaders: false,
+                        inheritProviderBody: false,
+                        localRetry: { mode: '', maxRetries: null, intervalMs: null },
+                        pos: lastPos
+                    };
+                    if (this._candidatePopoverScrollHandler) {
+                        window.removeEventListener('scroll', this._candidatePopoverScrollHandler, true);
+                        window.removeEventListener('resize', this._candidatePopoverScrollHandler);
+                        this._candidatePopoverScrollHandler = null;
+                    }
+                    if (restoreFocus && opener && opener.isConnected && typeof opener.focus === 'function') {
+                        this.$nextTick(() => opener.focus());
+                    }
+                },
+
+                escapeCandidatePopover(e) {
+                    if (this.candidatePopover.routeIndex < 0) return;
+                    if (this.confirmDialog.open || this.showRouteModal || this.showProviderModal || this.showConfigTransferDialog) return;
+                    if (this.modelPicker.open && this.modelPicker.key === 'cp') {
+                        e?.preventDefault();
+                        e?.stopImmediatePropagation();
+                        this.closeModelPicker();
+                        return;
+                    }
+                    e?.preventDefault();
+                    e?.stopImmediatePropagation();
+                    window.setTimeout(() => this.requestCloseCandidatePopover(true), 0);
+                },
+
+                candidatePopoverAnchorEl() {
+                    const p = this.candidatePopover;
+                    if (p.routeIndex < 0) return null;
+                    if (p.targetIndex === 'new') {
+                        return document.querySelector(`[data-candidate-add-anchor="${p.routeIndex}"]`);
+                    }
+                    return document.querySelector(`[data-inline-anchor="${p.routeIndex}:${p.targetIndex}"]`);
+                },
+
+                positionCandidatePopover() {
+                    const anchor = this.candidatePopoverAnchorEl();
+                    if (!anchor) return;
+                    const rect = anchor.getBoundingClientRect();
+                    const viewportPadding = 8;
+                    const gap = 6;
+                    const width = Math.min(480, Math.max(300, window.innerWidth - viewportPadding * 2));
+                    const panel = document.getElementById('candidate-quick-popover');
+                    const panelHeight = panel && panel.offsetHeight > 0 ? panel.offsetHeight : 300;
+                    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - gap - viewportPadding);
+                    const spaceAbove = Math.max(0, rect.top - gap - viewportPadding);
+                    const opensAbove = spaceBelow < panelHeight && spaceAbove > spaceBelow;
+                    const availableHeight = Math.max(200, opensAbove ? spaceAbove : spaceBelow);
+                    // 「添加候选」按钮在卡片右侧，面板优先右对齐；候选胶囊则左对齐，两端都钳位在视口内。
+                    const preferredLeft = this.candidatePopover.targetIndex === 'new' ? rect.right - width : rect.left;
+                    const left = Math.max(viewportPadding, Math.min(preferredLeft, window.innerWidth - width - viewportPadding));
+                    this.candidatePopover.pos = {
+                        left,
+                        top: opensAbove ? 'auto' : `${rect.bottom + gap}px`,
+                        bottom: opensAbove ? `${window.innerHeight - rect.top + gap}px` : 'auto',
+                        width,
+                        maxHeight: `${Math.min(window.innerHeight - viewportPadding * 2, availableHeight)}px`
+                    };
+                },
+
+                candidatePopoverRoute() {
+                    return this.config.routes?.[this.candidatePopover.routeIndex] || null;
+                },
+
+                candidatePopoverFormatInfo() {
+                    return this.targetFormatInfo(this.candidatePopover);
+                },
+
+                onCandidatePopoverProviderChange() {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                    const info = this.candidatePopoverFormatInfo();
+                    if (info.oauth && this.candidatePopover.format && this.candidatePopover.format !== 'openai-responses') {
+                        this.candidatePopover.format = '';
+                    }
+                    if (!this.candidatePopoverFormatInfo().crossFormat) {
+                        this.candidatePopover.inheritProviderHeaders = false;
+                        this.candidatePopover.inheritProviderBody = false;
+                    }
+                    this.$nextTick(() => this.positionCandidatePopover());
+                },
+
+                onCandidatePopoverFormatChange() {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                    if (!this.candidatePopoverFormatInfo().crossFormat) {
+                        this.candidatePopover.inheritProviderHeaders = false;
+                        this.candidatePopover.inheritProviderBody = false;
+                    }
+                    this.$nextTick(() => this.positionCandidatePopover());
+                },
+
+                onCandidatePopoverInheritHeadersChange() {
+                    if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                },
+
+                candidatePopoverRetryModeInfo() {
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    const isFlatEdit = p.targetIndex !== 'new' && this.isFlatSingleRoute(route);
+                    const routeMode = isFlatEdit ? '' : (route?.localRetry?.mode || '');
+                    const targetMode = p.localRetry?.mode || '';
+                    const mode = targetMode || routeMode || 'limited';
+                    const source = targetMode ? (isFlatEdit ? '路由' : '候选') : routeMode ? '路由' : '默认';
+                    return {
+                        mode,
+                        label: mode === 'untilDisconnect' ? '持续重试' : '有限重试',
+                        source,
+                        summary: `${mode === 'untilDisconnect' ? '持续重试' : '有限重试'}（${source}）`
+                    };
+                },
+
+                candidatePopoverRetryCountInfo() {
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    const isFlatEdit = p.targetIndex !== 'new' && this.isFlatSingleRoute(route);
+                    const candidates = [
+                        [p.localRetry?.maxRetries, isFlatEdit ? '路由' : '候选'],
+                        ...(isFlatEdit ? [] : [[route?.localRetry?.maxRetries, '路由']]),
+                        [this.config?.providers?.[p.provider]?.localRetry?.maxRetries, 'Provider']
+                    ];
+                    for (const [raw, source] of candidates) {
+                        const value = this.numOrNull(raw);
+                        if (value !== null) return { value, source };
+                    }
+                    return { value: 0, source: '默认' };
+                },
+
+                candidatePopoverRetryIntervalInfo() {
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    const isFlatEdit = p.targetIndex !== 'new' && this.isFlatSingleRoute(route);
+                    const candidates = [
+                        [p.localRetry?.intervalMs, isFlatEdit ? '路由' : '候选'],
+                        ...(isFlatEdit ? [] : [[route?.localRetry?.intervalMs, '路由']]),
+                        [this.config?.providers?.[p.provider]?.localRetry?.intervalMs, 'Provider']
+                    ];
+                    for (const [raw, source] of candidates) {
+                        const value = this.numOrNull(raw);
+                        if (value !== null) return { value, source };
+                    }
+                    return { value: 1000, source: '默认' };
+                },
+
+                candidatePopoverRetrySummary() {
+                    const mode = this.candidatePopoverRetryModeInfo();
+                    const interval = this.candidatePopoverRetryIntervalInfo();
+                    if (mode.mode === 'untilDisconnect') {
+                        return `生效：${mode.summary} · 间隔 ${interval.value} ms（${interval.source}）`;
+                    }
+                    const count = this.candidatePopoverRetryCountInfo();
+                    const countLabel = count.value === 0 ? '关闭（0 次）' : `最多额外 ${count.value} 次`;
+                    return `生效：${countLabel}（${count.source}） · 间隔 ${interval.value} ms（${interval.source}）`;
+                },
+
+                openRouteModalFromCandidatePopover() {
+                    const routeIndex = this.candidatePopover.routeIndex;
+                    const targetIndex = this.candidatePopover.targetIndex;
+                    if (routeIndex < 0) return;
+                    this.requestCloseCandidatePopover(false, () => {
+                        this.editRoute(routeIndex);
+                        if (Number.isInteger(targetIndex) && this.routeForm?.targets?.[targetIndex]) {
+                            this.routeForm.targets[targetIndex].limitsOpen = true;
+                        }
+                    });
+                },
+
+                async commitCandidatePopover() {
+                    if (this.loading) return;
+                    if (this.modelPicker.key === 'cp') this.closeModelPicker();
+                    const p = this.candidatePopover;
+                    const route = this.candidatePopoverRoute();
+                    if (!route) {
+                        this.closeCandidatePopover(false);
+                        return;
+                    }
+
+                    const provider = (p.provider || '').trim();
+                    const model = (p.model || '').trim();
+                    const format = (p.format || '').trim();
+                    if (!provider || !Object.prototype.hasOwnProperty.call(this.config.providers || {}, provider)) {
+                        this.showStatus('请选择有效的候选 Provider', 'error');
+                        return;
+                    }
+                    if (!model) {
+                        this.showStatus('模型名不能为空', 'error');
+                        return;
+                    }
+
+                    const targets = this.routeTargets(route);
+                    const isNew = p.targetIndex === 'new';
+                    if (isNew && targets.length >= this.maxRouteTargets) {
+                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
+                        return;
+                    }
+                    const dup = targets.some((t, i) =>
+                        (isNew || i !== p.targetIndex) && t.provider === provider && (t.model || '') === model);
+                    if (dup) {
+                        this.showStatus(`候选重复: ${provider} / ${model}`, 'error');
+                        return;
+                    }
+
+                    const formatInfo = this.targetFormatInfo({ provider, format });
+                    if (!['anthropic', 'openai', 'openai-responses', 'gemini'].includes(formatInfo.effective) ||
+                        (formatInfo.oauth && formatInfo.effective !== 'openai-responses')) {
+                        this.showStatus('候选上游协议无效；ChatGPT OAuth 仅支持 openai-responses', 'error');
+                        return;
+                    }
+
+                    const maxRetries = this.numOrNull(p.localRetry?.maxRetries);
+                    if (maxRetries !== null && (!Number.isInteger(maxRetries) || maxRetries < 0)) {
+                        this.showStatus('候选的最大本地重试次数须为非负整数', 'error');
+                        return;
+                    }
+                    const intervalMs = this.numOrNull(p.localRetry?.intervalMs);
+                    if (intervalMs !== null && (!Number.isInteger(intervalMs) || intervalMs < 0 || intervalMs > 60000)) {
+                        this.showStatus('候选的重试间隔须为 0–60000 ms 的整数', 'error');
+                        return;
+                    }
+                    if (this.candidatePopoverRetryModeInfo().mode === 'untilDisconnect') {
+                        const effectiveInterval = this.candidatePopoverRetryIntervalInfo();
+                        if (!Number.isInteger(effectiveInterval.value) || effectiveInterval.value <= 0 || effectiveInterval.value > 60000) {
+                            this.showStatus(`持续重试有效间隔须大于 0 且不超过 60000 ms（当前 ${effectiveInterval.value} ms，来自 ${effectiveInterval.source}）`, 'error');
+                            return;
+                        }
+                    }
+
+                    const crossFormat = formatInfo.crossFormat;
+                    const inheritHeaders = crossFormat && p.inheritProviderHeaders === true;
+                    const inheritBody = crossFormat && p.inheritProviderBody === true;
+                    const nextLocalRetry = this.localRetryPayload({
+                        mode: p.localRetry?.mode || '',
+                        maxRetries,
+                        intervalMs
+                    }, true);
+
+                    const snapshot = this.snapshotConfig();
+                    if (isNew) {
+                        const existingTargets = this.isFlatSingleRoute(route)
+                            ? [{ provider: route.provider || '', model: route.model || '' }]
+                            : route.targets.map((t) => ({ ...t }));
+                        const added = { provider, model };
+                        if (format) added.format = format;
+                        if (inheritHeaders) added.inheritProviderHeaders = true;
+                        if (inheritBody) added.inheritProviderBody = true;
+                        if (nextLocalRetry) added.localRetry = nextLocalRetry;
+                        existingTargets.push(added);
+                        route.targets = existingTargets;
+                        delete route.provider;
+                        delete route.model;
+                        if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
+                    } else if (this.isFlatSingleRoute(route)) {
+                        if (!format && !inheritHeaders && !inheritBody) {
+                            route.provider = provider;
+                            route.model = model;
+                            if (nextLocalRetry) route.localRetry = nextLocalRetry;
+                            else delete route.localRetry;
+                        } else {
+                            // 单候选配置了协议覆盖：升格为 targets 形态，避免落盘丢 format。
+                            const upgraded = { provider, model, format };
+                            if (inheritHeaders) upgraded.inheritProviderHeaders = true;
+                            if (inheritBody) upgraded.inheritProviderBody = true;
+                            if (nextLocalRetry) upgraded.localRetry = nextLocalRetry;
+                            route.targets = [upgraded];
+                            delete route.provider;
+                            delete route.model;
+                            delete route.localRetry;
+                        }
+                    } else {
+                        const target = route.targets?.[p.targetIndex];
+                        if (!target) {
+                            this.closeCandidatePopover(false);
+                            return;
+                        }
+                        target.provider = provider;
+                        target.model = model;
+                        if (format) target.format = format;
+                        else delete target.format;
+                        if (inheritHeaders) target.inheritProviderHeaders = true;
+                        else delete target.inheritProviderHeaders;
+                        if (inheritBody) target.inheritProviderBody = true;
+                        else delete target.inheritProviderBody;
+                        if (nextLocalRetry) target.localRetry = nextLocalRetry;
+                        else delete target.localRetry;
+                    }
+
+                    if (await this.persistConfig()) {
+                        this.closeCandidatePopover(true);
+                    } else {
+                        this.restoreConfig(snapshot);
+                    }
                 }
