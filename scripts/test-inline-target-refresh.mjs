@@ -9,7 +9,8 @@ const routes = readFileSync(new URL('app/12-routes.js.part', src), 'utf8');
 // 从实际模板取点击绑定，避免只测加载函数而漏掉仍绑定旧行为的按钮。
 test('列表候选放大镜在下拉展开或关闭时均刷新已保存的提供商', async () => {
     const buttons = [...template.matchAll(/<input id="inline-model-input"[^>]*placeholder="上游模型名"[^>]*>\s*<button[^>]*?@click="([^"]+)"/g)];
-    assert.equal(buttons.length, 2);
+    // 候选列表已统一为一处输入框；旧的双入口数量断言与现有模板不符。
+    assert.equal(buttons.length, 1);
     for (const [, click] of buttons) {
         const app = Function(`return ({${routes}})`)();
         const calls = [];
@@ -66,6 +67,194 @@ test('候选协议加载、复制、保存、载荷与预览保留单元素覆�
         assert.equal(app.config.routes[0].targets, undefined);
         assert.equal(app.config.routes[0].format, undefined);
     }
+});
+
+test('强制非流式仅规范化布尔 true，默认关闭且不物化 false', () => {
+    const app = createApp();
+    assert.equal(app.candidatePopover.disableStream, false);
+    assert.equal(app.routeForm.targets[0].disableStream, false);
+    for (const value of [undefined, false, true, 'true', 1]) {
+        for (const field of ['disableStream', 'DisableStream']) {
+            app.config = app.normalizeConfig({ providers: { p: {} }, routes: [{ match: '*', targets: [{ provider: 'p', model: 'm', [field]: value }] }] });
+            const target = app.config.routes[0].targets[0];
+            assert.equal(target.disableStream, value === true ? true : undefined);
+            assert.equal(app.configPayload().routes[0].targets[0].disableStream, value === true ? true : undefined);
+            assert.equal(app.routesYaml().includes('disableStream: true'), value === true);
+            assert.doesNotMatch(app.routesYaml(), /disableStream: false/);
+        }
+    }
+    app.addRoute();
+    assert.equal(app.routeForm.targets[0].disableStream, false);
+    app.addRouteTarget();
+    assert.equal(app.routeForm.targets[1].disableStream, false);
+});
+
+test('新建路由可启用强制非流式且不影响其他候选默认值', async () => {
+    const app = createApp();
+    app.config = app.normalizeConfig({ providers: { p: {} }, routes: [] });
+    app.addRoute();
+    app.routeForm.match = 'new-*';
+    app.routeForm.targets[0].model = 'm';
+    app.routeForm.targets[0].disableStream = true;
+    app.addRouteTarget();
+    app.routeForm.targets[1].model = 'other';
+    await app.saveRoute();
+    assert.equal(app.config.routes[0].targets[0].disableStream, true);
+    assert.equal(app.config.routes[0].targets[1].disableStream, undefined);
+    assert.equal(app.configPayload().routes[0].targets[0].disableStream, true);
+});
+
+test('强制非流式完整编辑、复制、保存、载荷及预览保留单候选与多候选配置', async () => {
+    const app = createApp();
+    for (const count of [1, 2]) {
+        app.config = app.normalizeConfig({ providers: { p: {} }, routes: [{
+            match: '*', maxTokens: 9000, contextWindow: 120000, timeoutMode: 'client',
+            localRetry: { mode: 'untilDisconnect', intervalMs: 1000 }, extraBody: { route: true },
+            targets: Array.from({ length: count }, (_, index) => ({
+                provider: 'p', model: 'm' + index, disableStream: index === 0,
+                maxTokens: 8000, contextWindow: 100000, timeoutMode: 'global',
+                localRetry: { mode: 'limited', maxRetries: 0 }, extraBody: { target: index }
+            }))
+        }] });
+        app.editRoute(0);
+        assert.equal(app.routeForm.targets[0].disableStream, true);
+        assert.equal(app.targetLimitCount(0), 6);
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets.length, count, '非流式候选不能被扁平化而丢失字段');
+        assert.equal(app.config.routes[0].targets[0].disableStream, true);
+        assert.equal(app.config.routes[0].maxTokens, 9000);
+        assert.equal(app.config.routes[0].targets[0].maxTokens, 8000);
+        assert.deepEqual(app.configPayload().routes, app.config.routes);
+        assert.match(app.fullConfigPreview(), /disableStream: true/);
+        assert.equal(app.routeListTargetOverrideCount(app.config.routes[0], 0), 6);
+        assert.match(app.routeListTargetOverrideTitle(app.config.routes[0], 0), /强制非流式/);
+        if (count === 2) assert.equal(app.config.routes[0].targets[1].disableStream, undefined);
+
+        app.duplicateRoute(0);
+        assert.equal(app.routeForm.targets[0].disableStream, true);
+        app.routeForm.match = 'copy';
+        await app.saveRoute();
+        assert.equal(app.config.routes[1].targets[0].disableStream, true);
+
+        app.editRoute(0);
+        app.routeForm.targets[0].disableStream = false;
+        await app.saveRoute();
+        if (count === 1) {
+            assert.equal(app.config.routes[0].targets, undefined, '关闭后可恢复扁平形态');
+            assert.equal(app.config.routes[0].maxTokens, 8000, '既有单候选覆盖折叠语义保持不变');
+        } else {
+            assert.equal(app.config.routes[0].targets[0].disableStream, undefined);
+        }
+    }
+});
+
+async function withCandidatePopover(callback) {
+    const previous = { document: globalThis.document, window: globalThis.window };
+    globalThis.document = { activeElement: null, querySelector: () => null, getElementById: () => null };
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    try {
+        const app = createApp();
+        app.$nextTick = (fn) => fn?.();
+        app.config = app.normalizeConfig({ providers: { p: {}, oauth: { format: 'openai-responses', authType: 'chatgptOAuth' } },
+            routes: [{ match: '*', provider: 'p', model: 'm', maxTokens: 9000, localRetry: { maxRetries: 3 } }] });
+        await callback(app);
+    } finally {
+        if (previous.document === undefined) delete globalThis.document;
+        else globalThis.document = previous.document;
+        if (previous.window === undefined) delete globalThis.window;
+        else globalThis.window = previous.window;
+    }
+}
+
+test('非流式快捷编辑可升格扁平候选、识别脏状态、重新打开并清除覆盖', async () => {
+    await withCandidatePopover(async (app) => {
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.disableStream, false);
+        assert.equal(app.candidatePopoverDirty(), false);
+        app.candidatePopover.disableStream = true;
+        assert.equal(app.candidatePopoverDirty(), true);
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].provider, undefined);
+        assert.equal(app.config.routes[0].targets[0].disableStream, true);
+        assert.equal(app.config.routes[0].targets[0].format, undefined, '只启用非流式不物化空协议');
+        assert.equal(app.config.routes[0].targets[0].localRetry.maxRetries, 3);
+        assert.equal(app.config.routes[0].maxTokens, 9000);
+        assert.equal(app.candidatePopover.routeIndex, -1);
+        assert.equal(app.candidatePopover.disableStream, false, '关闭时重置开关');
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.disableStream, true);
+        app.candidatePopover.disableStream = false;
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].disableStream, undefined);
+        assert.doesNotMatch(app.routesYaml(), /disableStream:/);
+    });
+});
+
+test('快捷新增与编辑候选保留各自的非流式值及未展示覆盖', async () => {
+    await withCandidatePopover(async (app) => {
+        app.openCandidatePopover(0, 'new');
+        assert.equal(app.candidatePopover.disableStream, false);
+        app.candidatePopover.model = 'second';
+        app.candidatePopover.disableStream = true;
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].disableStream, undefined);
+        assert.equal(app.config.routes[0].targets[1].disableStream, true);
+        app.config.routes[0].targets[1].extraBody = { preserved: true };
+        app.config.routes[0].targets[1].contextWindow = 100000;
+        app.openCandidatePopover(0, 1);
+        app.candidatePopover.model = 'renamed';
+        await app.commitCandidatePopover();
+        assert.equal(app.configPayload().routes[0].targets[1].disableStream, true);
+        assert.deepEqual(app.config.routes[0].targets[1].extraBody, { preserved: true });
+        assert.equal(app.config.routes[0].targets[1].contextWindow, 100000);
+        app.openCandidatePopover(0, 'new');
+        app.candidatePopover.model = 'third';
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[1].disableStream, true, '新增不能抹掉已有候选开关');
+        assert.equal(app.config.routes[0].targets[2].disableStream, undefined);
+    });
+});
+
+test('切换 OAuth 清除强制非流式，完整与快捷保存均兜底省略不兼容值', async () => {
+    await withCandidatePopover(async (app) => {
+        app.editRoute(0);
+        const target = app.routeForm.targets[0];
+        target.disableStream = true;
+        target.provider = 'oauth';
+        app.onRouteTargetProviderChange(0);
+        assert.equal(target.disableStream, false);
+        target.disableStream = true;
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].provider, 'oauth');
+        assert.equal(app.config.routes[0].targets, undefined);
+
+        app.openCandidatePopover(0, 0);
+        app.candidatePopover.provider = 'p';
+        app.candidatePopover.disableStream = true;
+        app.candidatePopover.provider = 'oauth';
+        app.onCandidatePopoverProviderChange();
+        assert.equal(app.candidatePopover.disableStream, false);
+        app.candidatePopover.disableStream = true;
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets, undefined);
+        assert.doesNotMatch(app.routesYaml(), /disableStream:/);
+    });
+});
+
+test('非流式界面绑定双入口开关与 OAuth 禁用状态，并提供候选摘要', () => {
+    for (const model of ['target', 'candidatePopover']) {
+        const index = template.indexOf(`x-model="${model}.disableStream"`);
+        assert.ok(index >= 0, `${model} 开关存在`);
+        const input = template.slice(template.lastIndexOf('<input', index), template.indexOf('>', index) + 1);
+        assert.ok(input.includes('type="checkbox"'));
+        const info = model === 'target' ? 'targetFormatInfo(target)' : 'candidatePopoverFormatInfo()';
+        assert.ok(input.includes(`:disabled="loading || ${info}.oauth"`));
+        assert.ok(input.includes('aria-describedby='));
+    }
+    assert.ok(template.includes('x-show="target.disableStream === true"'));
+    assert.ok(template.includes('>非流式</span>'));
+    assert.match(template, /ChatGPT OAuth 上游只支持流式，不能启用此项/);
+    assert.match(template, /客户端请求流式时仍合成为 SSE 回写/);
 });
 
 test('OAuth 候选拒绝非 Responses 协议，不静默清除覆盖', async () => {

@@ -31,6 +31,8 @@ type Candidate struct {
 	LocalRetryIntervalMs int
 	// LocalRetryMode 为 limited 或 untilDisconnect；由 target > route 解析，默认 limited。
 	LocalRetryMode string
+	// DisableStream 为 true 时，网关对该候选强制发非流式请求；客户端要求流式时由网关合成 SSE。
+	DisableStream bool
 }
 
 // Match 路由匹配结果。
@@ -145,6 +147,7 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 		LocalRetryMax:        localRetryMax,
 		LocalRetryIntervalMs: localRetryIntervalMs,
 		LocalRetryMode:       localRetryMode,
+		DisableStream:        target.DisableStream,
 	}
 }
 

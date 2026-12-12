@@ -451,6 +451,21 @@ func TestMatchRouteExtraBodyOverlay(t *testing.T) {
 	}
 }
 
+func TestMatchRouteDisableStream(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Routes = []config.Route{{Match: "*", Targets: []config.Target{
+		{Provider: "alpha", Model: "a", DisableStream: true},
+		{Provider: "alpha", Model: "b"},
+	}}}
+	matched := MatchRoute("requested", cfg)
+	if matched == nil || !matched.Candidates[0].DisableStream || matched.Candidates[1].DisableStream {
+		t.Fatalf("候选非流式开关未独立透传: %#v", matched)
+	}
+	if CandidateForProvider(cfg.Providers["alpha"], "a").DisableStream {
+		t.Fatal("Provider 隔离调试不应套用路由候选的非流式策略")
+	}
+}
+
 func TestMatchRouteExtraBodyNilWhenUnset(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Routes = []config.Route{{Match: "*", Provider: "alpha", Model: "upstream"}}

@@ -246,6 +246,7 @@
                                 if (t.format) base.push(`        format: ${t.format}`);
                                 if (t.inheritProviderHeaders) base.push(`        inheritProviderHeaders: true`);
                                 if (t.inheritProviderBody) base.push(`        inheritProviderBody: true`);
+                                if (t.disableStream === true) base.push(`        disableStream: true`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
                                 if (t.contextWindow != null) base.push(`        contextWindow: ${t.contextWindow}`);

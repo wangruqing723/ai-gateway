@@ -100,6 +100,7 @@
                                 if (targetFormat) tgt.format = targetFormat;
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
+                                if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
                                 if (targetTimeoutMode) tgt.timeoutMode = targetTimeoutMode;
                                 const tMax = pick(t, 'maxTokens', 'MaxTokens') ?? null;

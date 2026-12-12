@@ -598,6 +598,9 @@
                                                                     <span class="material-symbols-outlined text-[13px] leading-none" aria-hidden="true">close</span>
                                                                 </button>
                                                             </div>
+                                                            <span x-show="target.disableStream === true" x-cloak
+                                                                  class="tag bg-white/[.05] text-muted"
+                                                                  title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
                                                             <span x-show="routeTargetStatus(target.provider).breakerActive" x-cloak
                                                                   class="rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
                                                                   :class="routeTargetStatus(target.provider).breakerClass"
@@ -4169,6 +4172,7 @@
 
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
+                                        <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
                                             <span class="mx-1 text-line">·</span>
@@ -4220,6 +4224,17 @@
                                             </div>
                                             <p class="mt-1 text-xs text-muted" x-text="targetFormatInfo(target).summary"></p>
                                         </fieldset>
+                                        <div class="mb-3">
+                                            <label :for="'route-target-disable-stream-' + ti" class="flex items-center gap-1.5 text-xs">
+                                                <input type="checkbox" :id="'route-target-disable-stream-' + ti"
+                                                       :data-testid="'route-target-disable-stream-' + ti"
+                                                       :aria-describedby="'route-target-disable-stream-help-' + ti"
+                                                       x-model="target.disableStream" :disabled="loading || targetFormatInfo(target).oauth">
+                                                <span>强制非流式（上游关闭流式）</span>
+                                            </label>
+                                            <p :id="'route-target-disable-stream-help-' + ti" class="mt-1 text-xs text-muted"
+                                               x-text="targetFormatInfo(target).oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
+                                        </div>
                                         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                             <label :for="'route-target-timeout-mode-' + ti" class="block">
                                                 <span class="mb-1 block text-xs text-muted">超时模式</span>
@@ -5375,6 +5390,17 @@
                         <span>继承提供商请求体扩展</span>
                     </label>
                 </div>
+            </div>
+
+            <div>
+                <label for="candidate-popover-disable-stream" class="flex items-center gap-1.5 text-xs text-text">
+                    <input id="candidate-popover-disable-stream" type="checkbox" x-model="candidatePopover.disableStream"
+                           :disabled="loading || candidatePopoverFormatInfo().oauth"
+                           aria-describedby="candidate-popover-disable-stream-help">
+                    <span>强制非流式（上游关闭流式）</span>
+                </label>
+                <p id="candidate-popover-disable-stream-help" class="mt-1 text-xs leading-relaxed text-muted"
+                   x-text="candidatePopoverFormatInfo().oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
             </div>
 
             <!-- 重试次数与间隔 -->

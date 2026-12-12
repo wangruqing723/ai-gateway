@@ -598,6 +598,9 @@
                                                                     <span class="material-symbols-outlined text-[13px] leading-none" aria-hidden="true">close</span>
                                                                 </button>
                                                             </div>
+                                                            <span x-show="target.disableStream === true" x-cloak
+                                                                  class="tag bg-white/[.05] text-muted"
+                                                                  title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
                                                             <span x-show="routeTargetStatus(target.provider).breakerActive" x-cloak
                                                                   class="rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
                                                                   :class="routeTargetStatus(target.provider).breakerClass"
@@ -4169,6 +4172,7 @@
 
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
+                                        <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
                                             <span class="mx-1 text-line">·</span>
@@ -4220,6 +4224,17 @@
                                             </div>
                                             <p class="mt-1 text-xs text-muted" x-text="targetFormatInfo(target).summary"></p>
                                         </fieldset>
+                                        <div class="mb-3">
+                                            <label :for="'route-target-disable-stream-' + ti" class="flex items-center gap-1.5 text-xs">
+                                                <input type="checkbox" :id="'route-target-disable-stream-' + ti"
+                                                       :data-testid="'route-target-disable-stream-' + ti"
+                                                       :aria-describedby="'route-target-disable-stream-help-' + ti"
+                                                       x-model="target.disableStream" :disabled="loading || targetFormatInfo(target).oauth">
+                                                <span>强制非流式（上游关闭流式）</span>
+                                            </label>
+                                            <p :id="'route-target-disable-stream-help-' + ti" class="mt-1 text-xs text-muted"
+                                               x-text="targetFormatInfo(target).oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
+                                        </div>
                                         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                             <label :for="'route-target-timeout-mode-' + ti" class="block">
                                                 <span class="mb-1 block text-xs text-muted">超时模式</span>
@@ -5377,6 +5392,17 @@
                 </div>
             </div>
 
+            <div>
+                <label for="candidate-popover-disable-stream" class="flex items-center gap-1.5 text-xs text-text">
+                    <input id="candidate-popover-disable-stream" type="checkbox" x-model="candidatePopover.disableStream"
+                           :disabled="loading || candidatePopoverFormatInfo().oauth"
+                           aria-describedby="candidate-popover-disable-stream-help">
+                    <span>强制非流式（上游关闭流式）</span>
+                </label>
+                <p id="candidate-popover-disable-stream-help" class="mt-1 text-xs leading-relaxed text-muted"
+                   x-text="candidatePopoverFormatInfo().oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
+            </div>
+
             <!-- 重试次数与间隔 -->
             <div>
                 <div class="grid grid-cols-2 gap-2.5">
@@ -6124,6 +6150,7 @@
                     format: '',
                     inheritProviderHeaders: false,
                     inheritProviderBody: false,
+                    disableStream: false,
                     localRetry: { mode: '', maxRetries: null, intervalMs: null },
                     pos: null
                 },
@@ -6390,7 +6417,7 @@
                     // _id 是 x-for 的稳定 key（见 _routeTargetSeq）；这份初始占位在
                     // 真正打开弹窗前就会被 addRoute / editRoute 整体替换掉，给 0 只为
                     // 让首次渲染也有 key，不与 newRouteTarget 的自增值（从 1 起）撞车。
-                    targets: [{ _id: 0, provider: '', model: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
+                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
                     // 候选选择策略，空等同 failover（按配置顺序）
                     strategy: '',
                     timeoutMode: '',
@@ -6631,6 +6658,7 @@
                                 if (targetFormat) tgt.format = targetFormat;
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
+                                if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
                                 if (targetTimeoutMode) tgt.timeoutMode = targetTimeoutMode;
                                 const tMax = pick(t, 'maxTokens', 'MaxTokens') ?? null;
@@ -9176,6 +9204,7 @@
                                 if (t.format) base.push(`        format: ${t.format}`);
                                 if (t.inheritProviderHeaders) base.push(`        inheritProviderHeaders: true`);
                                 if (t.inheritProviderBody) base.push(`        inheritProviderBody: true`);
+                                if (t.disableStream === true) base.push(`        disableStream: true`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
                                 if (t.contextWindow != null) base.push(`        contextWindow: ${t.contextWindow}`);
@@ -11642,7 +11671,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true)),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -11674,7 +11703,7 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true)),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
@@ -11702,9 +11731,9 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false) {
+                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false) {
                     const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -11828,6 +11857,7 @@
                     if (this.numOrNull(t.contextWindow) !== null) n++;
                     if (t.timeoutMode) n++;
                     if (t.format) n++;
+                    if (t.disableStream === true) n++;
                     if (this.localRetryHasValue(t.localRetry)) n++;
                     if ((t.extraBody || []).some((r) => (r?.key || '').trim())) n++;
                     return n;
@@ -11844,6 +11874,7 @@
                 // 留着只会让人选错模型。已填的 model 不清——那是用户意图。
                 onRouteTargetProviderChange(ti) {
                     const target = this.routeForm.targets[ti];
+                    if (target && this.targetFormatInfo(target).oauth) target.disableStream = false;
                     if (target && this.modelPicker.key === 't:' + target._id) this.resetModelPicker();
                 },
 
@@ -12162,6 +12193,8 @@
                         if (t.format) out.format = t.format;
                         if (t.inheritProviderHeaders) out.inheritProviderHeaders = true;
                         if (t.inheritProviderBody) out.inheritProviderBody = true;
+                        // OAuth 上游只接受流式请求；保存时再次兜底，避免写入不兼容组合。
+                        if (t.disableStream === true && !this.targetFormatInfo(out).oauth) out.disableStream = true;
                         // 只在真配了才落盘：*int 字段带 null 进 yaml 会落一行 maxTokens: null，
                         // 后端解成 nil 虽无害，但预览和磁盘上多出一堆噪音。
                         const max = this.numOrNull(t.maxTokens);
@@ -12205,7 +12238,8 @@
                     }
 
                     // 单候选沿用 provider/model 写法，避免把用户配置擅自改成 targets 形态
-                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody;
+                    // disableStream 只有候选级字段，不能折进路由层；启用时必须保留 targets。
+                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody && !targets[0].disableStream;
                     const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
@@ -13199,6 +13233,7 @@
                     if (!src) return 0;
                     let n = 0;
                     if (src.format) n++;
+                    if (src.disableStream === true) n++;
                     if (this.localRetryHasValue(src.localRetry)) n++;
                     if (src.timeoutMode) n++;
                     if (this.numOrNull(src.maxTokens) !== null) n++;
@@ -13213,6 +13248,7 @@
                     if (!src) return '快捷编辑候选属性';
                     const parts = [];
                     if (src.format) parts.push(`协议: ${src.format}`);
+                    if (src.disableStream === true) parts.push('上游强制非流式');
                     const retry = src.localRetry;
                     if (this.localRetryHasValue(retry)) {
                         const rParts = [];
@@ -13243,6 +13279,7 @@
                         format: (p.format || '').trim(),
                         inheritProviderHeaders: p.inheritProviderHeaders === true,
                         inheritProviderBody: p.inheritProviderBody === true,
+                        disableStream: p.disableStream === true,
                         localRetry: {
                             mode: p.localRetry?.mode || '',
                             maxRetries: this.numOrNull(p.localRetry?.maxRetries),
@@ -13295,6 +13332,7 @@
                             format: '',
                             inheritProviderHeaders: false,
                             inheritProviderBody: false,
+                            disableStream: false,
                             localRetry: { mode: '', maxRetries: null, intervalMs: null }
                         };
                     } else {
@@ -13307,6 +13345,7 @@
                             format: target.format || '',
                             inheritProviderHeaders: target.inheritProviderHeaders === true,
                             inheritProviderBody: target.inheritProviderBody === true,
+                            disableStream: target.disableStream === true,
                             localRetry: this.localRetryForm(target.localRetry, true)
                         };
                     }
@@ -13348,6 +13387,7 @@
                         format: '',
                         inheritProviderHeaders: false,
                         inheritProviderBody: false,
+                        disableStream: false,
                         localRetry: { mode: '', maxRetries: null, intervalMs: null },
                         pos: lastPos
                     };
@@ -13420,6 +13460,7 @@
                 onCandidatePopoverProviderChange() {
                     if (this.modelPicker.key === 'cp') this.resetModelPicker();
                     const info = this.candidatePopoverFormatInfo();
+                    if (info.oauth) this.candidatePopover.disableStream = false;
                     if (info.oauth && this.candidatePopover.format && this.candidatePopover.format !== 'openai-responses') {
                         this.candidatePopover.format = '';
                     }
@@ -13577,6 +13618,7 @@
                     const crossFormat = formatInfo.crossFormat;
                     const inheritHeaders = crossFormat && p.inheritProviderHeaders === true;
                     const inheritBody = crossFormat && p.inheritProviderBody === true;
+                    const disableStream = !formatInfo.oauth && p.disableStream === true;
                     const nextLocalRetry = this.localRetryPayload({
                         mode: p.localRetry?.mode || '',
                         maxRetries,
@@ -13592,6 +13634,7 @@
                         if (format) added.format = format;
                         if (inheritHeaders) added.inheritProviderHeaders = true;
                         if (inheritBody) added.inheritProviderBody = true;
+                        if (disableStream) added.disableStream = true;
                         if (nextLocalRetry) added.localRetry = nextLocalRetry;
                         existingTargets.push(added);
                         route.targets = existingTargets;
@@ -13599,16 +13642,18 @@
                         delete route.model;
                         if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
                     } else if (this.isFlatSingleRoute(route)) {
-                        if (!format && !inheritHeaders && !inheritBody) {
+                        if (!format && !inheritHeaders && !inheritBody && !disableStream) {
                             route.provider = provider;
                             route.model = model;
                             if (nextLocalRetry) route.localRetry = nextLocalRetry;
                             else delete route.localRetry;
                         } else {
-                            // 单候选配置了协议覆盖：升格为 targets 形态，避免落盘丢 format。
-                            const upgraded = { provider, model, format };
+                            // 候选级协议或非流式覆盖不能落在路由层，升格为 targets 防止丢失。
+                            const upgraded = { provider, model };
+                            if (format) upgraded.format = format;
                             if (inheritHeaders) upgraded.inheritProviderHeaders = true;
                             if (inheritBody) upgraded.inheritProviderBody = true;
+                            if (disableStream) upgraded.disableStream = true;
                             if (nextLocalRetry) upgraded.localRetry = nextLocalRetry;
                             route.targets = [upgraded];
                             delete route.provider;
@@ -13629,6 +13674,8 @@
                         else delete target.inheritProviderHeaders;
                         if (inheritBody) target.inheritProviderBody = true;
                         else delete target.inheritProviderBody;
+                        if (disableStream) target.disableStream = true;
+                        else delete target.disableStream;
                         if (nextLocalRetry) target.localRetry = nextLocalRetry;
                         else delete target.localRetry;
                     }

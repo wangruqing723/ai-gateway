@@ -321,6 +321,9 @@ routes:
   #   targets:
   #     - provider: mimo
   #       model: "mimo-v2.5-pro"
+  #       # disableStream: true  # 可选：对该候选强制使用非流式请求上游（默认 false 跟随客户端）；
+  #                              # 客户端请求 stream=true 时由网关将完整 JSON 响应合成为合规 SSE 回写。
+  #                              # 不能用于 authType: chatgptOAuth 的候选。
   #     - provider: deepseek
   #       model: "deepseek-chat"
   #

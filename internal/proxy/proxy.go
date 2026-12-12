@@ -109,7 +109,8 @@ type Options struct {
 	ClientFormat          string // anthropic | openai-chat | openai-responses
 	OriginalModel         string
 	TargetModel           string // 上游目标模型名；Gemini 用于拼装模型端点
-	IsStreaming           bool
+	IsStreaming           bool   // 客户端期望的响应形态
+	ForceNonStream        bool   // 候选强制上游非流式，客户端流式时由网关合成 SSE
 	Log                   LogFunc
 	StartTime             time.Time
 	TimeoutMs             int
@@ -472,7 +473,8 @@ func Forward(opts *Options) (resultErr error) {
 	if targetModel == "" {
 		targetModel = opts.OriginalModel
 	}
-	upstreamURL, upstreamPath := buildUpstreamURLForTarget(opts.Provider, targetModel, opts.IsStreaming)
+	upstreamStreaming := opts.IsStreaming && !opts.ForceNonStream
+	upstreamURL, upstreamPath := buildUpstreamURLForTarget(opts.Provider, targetModel, upstreamStreaming)
 
 	// 请求超时用 context 控制；流式响应的活跃超时单独处理（见 handleStream）
 	ctx, cancel := context.WithCancel(opts.ClientReq.Context())
@@ -483,7 +485,7 @@ func Forward(opts *Options) (resultErr error) {
 		timeout = 0
 	}
 
-	if opts.IsStreaming {
+	if upstreamStreaming {
 		// 流式路径：对 Do 阶段加 header 响应超时，避免上游接受连接但不发字节时永久阻塞
 		// 拿到响应头后切换到活跃超时控制（见 handleStream）
 		// header 超时优先用 HeaderTimeoutMs（直通模式），为 0 时回退到整体 TimeoutMs
@@ -754,9 +756,62 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 		opts.Log("已还原 %d 个 namespace 工具名", len(opts.ToolNamespaces))
 	}
 
+	if opts.IsStreaming && opts.ForceNonStream {
+		return writeSynthesizedStream(ctx, opts, converter.SynthesizeSSE(result, opts.ClientFormat))
+	}
 	out, _ := json.Marshal(result)
 	markResponseStarted(opts)
 	return writeResponseWithDeadline(ctx, opts.ClientRes, http.StatusOK, out)
+}
+
+// writeSynthesizedStream 将非流式响应合成的 SSE 事件序列回写给流式客户端。
+func writeSynthesizedStream(ctx context.Context, opts *Options, events []string) error {
+	h := opts.ClientRes.Header()
+	h.Set("content-type", "text/event-stream")
+	h.Set("cache-control", "no-cache")
+	h.Set("connection", "keep-alive")
+	if opts.ClientFormat == "anthropic" {
+		h.Set("anthropic-version", "2023-06-01")
+	}
+
+	controller := http.NewResponseController(opts.ClientRes)
+	deadlineSet := false
+	if deadline, ok := ctx.Deadline(); ok && !deadline.IsZero() {
+		err := controller.SetWriteDeadline(deadline)
+		switch {
+		case err == nil:
+			deadlineSet = true
+		case !errors.Is(err, http.ErrNotSupported):
+			return err
+		}
+	}
+	if deadlineSet {
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+	}
+
+	markResponseStarted(opts)
+	opts.ClientRes.WriteHeader(http.StatusOK)
+	flusher, _ := opts.ClientRes.(http.Flusher)
+
+	firstByteMarked := false
+	for _, chunk := range events {
+		if _, err := opts.ClientRes.Write([]byte(chunk)); err != nil {
+			if clientRequestCanceled(opts) {
+				opts.Log("客户端断开连接")
+				return nil
+			}
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if !firstByteMarked {
+			markFirstByte(opts)
+			firstByteMarked = true
+		}
+	}
+	opts.responseCompleted = true
+	return nil
 }
 
 // setRequestHeaders 构造最终请求头，保留同协议客户端元数据后写入 OAuth 凭据。

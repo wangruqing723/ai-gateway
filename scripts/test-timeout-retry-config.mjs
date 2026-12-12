@@ -117,7 +117,7 @@ test('route timeout and retry modes survive load, edit, copy, save, payload, and
     assert.doesNotMatch(app.providersYaml(), /mode: (?:limited|untilDisconnect)/);
 });
 
-test('config transfer preview, apply, and export preserve timeout and retry YAML', async () => {
+test('config transfer preview, apply, and export preserve timeout, retry, and disableStream YAML', async () => {
     const app = createGatewayApp();
     const transferYaml = [
         'providers:',
@@ -137,6 +137,7 @@ test('config transfer preview, apply, and export preserve timeout and retry YAML
         '      - provider: primary',
         '        model: fixture-model',
         '        format: gemini',
+        '        disableStream: true',
         '        timeoutMode: global',
         '        localRetry:',
         '          mode: limited',
@@ -150,7 +151,7 @@ test('config transfer preview, apply, and export preserve timeout and retry YAML
             match: 'fixture-*', timeoutMode: 'client',
             localRetry: { mode: 'untilDisconnect', maxRetries: 6, intervalMs: 500 },
             targets: [{
-                provider: 'primary', model: 'fixture-model', format: 'gemini', timeoutMode: 'global',
+                provider: 'primary', model: 'fixture-model', format: 'gemini', disableStream: true, timeoutMode: 'global',
                 localRetry: { mode: 'limited', maxRetries: 2, intervalMs: 300 }
             }]
         }]
@@ -217,6 +218,9 @@ test('config transfer preview, apply, and export preserve timeout and retry YAML
         assert.equal(app.config.routes[0].timeoutMode, 'client', '导入后的配置加载保留 route timeoutMode');
         assert.equal(app.config.routes[0].localRetry.mode, 'untilDisconnect', '导入后的配置加载保留持续模式');
         assert.equal(app.config.routes[0].targets[0].format, 'gemini', '导入后保留单候选协议覆盖');
+        assert.equal(app.config.routes[0].targets[0].disableStream, true, '导入后保留强制非流式候选');
+        assert.equal(app.configPayload().routes[0].targets[0].disableStream, true, '全量保存载荷保留导入的强制非流式值');
+        assert.match(app.routesYaml(), /disableStream: true/, '导入后 YAML 预览保留强制非流式值');
         assert.equal(app.config.routes[0].targets[0].timeoutMode, 'global', '导入后的配置加载保留候选显式 global');
         assert.equal(app.config.routes[0].targets[0].localRetry.mode, 'limited', '导入后的配置加载保留候选显式 limited');
         assert.equal(app.config.providers.primary.localRetry.mode, undefined, 'Provider 导入数据不产生重试模式');
@@ -236,6 +240,7 @@ test('config transfer preview, apply, and export preserve timeout and retry YAML
         assert.match(await exportedBlob.text(), /timeoutMode: global/);
         assert.match(await exportedBlob.text(), /mode: limited/);
         assert.match(await exportedBlob.text(), /format: gemini/);
+        assert.match(await exportedBlob.text(), /disableStream: true/, '导出原样保留强制非流式配置');
     } finally {
         globalThis.fetch = previous.fetch;
         if (previous.document === undefined) delete globalThis.document;

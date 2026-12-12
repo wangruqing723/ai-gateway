@@ -1295,7 +1295,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				}
 			}
 			disableGenerationTimeout := candidate.TimeoutMode == config.TimeoutModeClient
-			chainRemaining := time.Duration(requestChainBudgetMsForMode(cfg, internal.Stream, disableGenerationTimeout)) * time.Millisecond
+			chainRemaining := time.Duration(requestChainBudgetMsForMode(cfg, internal.Stream && !candidate.DisableStream, disableGenerationTimeout)) * time.Millisecond
 			for {
 				var ticket *keypool.Ticket
 				allowKeySwitch := false
@@ -1997,6 +1997,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		p = &providerCopy
 	}
 	targetModel := in.candidate.TargetModel
+	upstreamStreaming := in.internal.Stream && !in.candidate.DisableStream
 
 	apiKey, keySource := "", "provider"
 	if in.keyTicket != nil {
@@ -2121,6 +2122,11 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	// 候选的 ExtraBody 已由 router 按 provider → route → target 叠加好，用于上游
 	// 要求而三种标准格式都不产出的私有字段，典型如 enable_thinking: true。
 	proxy.ApplyExtraBody(upstreamMap, in.candidate.ExtraBody)
+	if in.candidate.DisableStream && p.Format != "gemini" {
+		upstreamMap["stream"] = false
+		// include_usage 等选项仅对流式请求有效，透传客户端的字段不能带入非流式请求。
+		delete(upstreamMap, "stream_options")
+	}
 	if p.AuthType == "chatgptOAuth" {
 		// ChatGPT Codex Responses 端点只接受流式请求；非流式客户端由 proxy 在
 		// 收到 response.completed 后聚合成常规 JSON 响应。
@@ -2344,7 +2350,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	// 从这里开始即视为已准入：之后的暂停与冷却不再截断本次请求。
 	admission.Release()
 
-	timeoutMs, headerTimeoutMs, activityTimeoutMs := forwardAttemptTimeoutsForMode(cfg, in.internal.Stream, in.keyTicket != nil, in.chainBudgetMs, in.disableGenerationTimeout)
+	timeoutMs, headerTimeoutMs, activityTimeoutMs := forwardAttemptTimeoutsForMode(cfg, upstreamStreaming, in.keyTicket != nil, in.chainBudgetMs, in.disableGenerationTimeout)
 
 	// 告知客户端实际服务的候选与尝试次数（对齐 Cloudflare 的 cf-aig-step 思路）。
 	// 所有放弃都发生在 WriteHeader 之前，因此这里覆盖写入是安全的，流式响应也能带上。
@@ -2397,6 +2403,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		OriginalModel:              in.originalModel,
 		TargetModel:                targetModel,
 		IsStreaming:                in.internal.Stream,
+		ForceNonStream:             in.candidate.DisableStream,
 		Log:                        attemptLog,
 		StartTime:                  in.start,
 		TimeoutMs:                  timeoutMs,
