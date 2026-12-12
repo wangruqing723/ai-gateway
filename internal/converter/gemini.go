@@ -35,7 +35,7 @@ func ToGeminiBody(in *Internal, targetModel string) map[string]any {
 			config["stopSequences"] = v
 		}
 	}
-	if tc := geminiThinkingConfig(in.Extra); tc != nil {
+	if tc := geminiThinkingConfig(in.Extra, targetModel); tc != nil {
 		config["thinkingConfig"] = tc
 	}
 	body["generationConfig"] = config
@@ -462,20 +462,34 @@ func geminiResponseFormatChecked(extra map[string]any) (map[string]any, error) {
 	}
 }
 
-func geminiThinkingLevel(effort string) string {
+func geminiSupportsXHigh(targetModel string) bool {
+	m := strings.ToLower(strings.TrimSpace(targetModel))
+	// 去掉可能带的 models/ 或厂商前缀（如 google/gemini-4-neon）
+	if idx := strings.LastIndex(m, "/"); idx >= 0 {
+		m = m[idx+1:]
+	}
+	return strings.HasPrefix(m, "gemini-4-neon") || strings.HasPrefix(m, "gemini-4-hydrogen")
+}
+
+func geminiThinkingLevel(effort, targetModel string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "minimal", "low":
-		return "LOW"
+		return "low"
 	case "medium":
-		return "MEDIUM"
-	case "high", "xhigh", "max":
-		return "HIGH"
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "max":
+		if geminiSupportsXHigh(targetModel) {
+			return "xhigh"
+		}
+		return "high"
 	default:
 		return ""
 	}
 }
 
-func geminiThinkingConfig(extra map[string]any) map[string]any {
+func geminiThinkingConfig(extra map[string]any, targetModel string) map[string]any {
 	output, _ := extra["output_config"].(map[string]any)
 	outputEffort := getString(output, "effort")
 	if t, ok := extra["thinking"].(map[string]any); ok {
@@ -486,13 +500,13 @@ func geminiThinkingConfig(extra map[string]any) map[string]any {
 			out := map[string]any{"includeThoughts": true}
 			if n, ok := t["budget_tokens"]; ok {
 				out["thinkingBudget"] = n
-			} else if level := geminiThinkingLevel(outputEffort); level != "" {
+			} else if level := geminiThinkingLevel(outputEffort, targetModel); level != "" {
 				out["thinkingLevel"] = level
 			}
 			return out
 		case "adaptive":
 			out := map[string]any{"includeThoughts": true}
-			if level := geminiThinkingLevel(outputEffort); level != "" {
+			if level := geminiThinkingLevel(outputEffort, targetModel); level != "" {
 				out["thinkingLevel"] = level
 			}
 			return out
@@ -511,7 +525,7 @@ func geminiThinkingConfig(extra map[string]any) map[string]any {
 	if effort == "none" {
 		return map[string]any{"thinkingBudget": 0}
 	}
-	level := geminiThinkingLevel(effort)
+	level := geminiThinkingLevel(effort, targetModel)
 	if level == "" {
 		return nil
 	}

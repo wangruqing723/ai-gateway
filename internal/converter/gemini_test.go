@@ -63,7 +63,7 @@ func TestGeminiRequestToolsAndSignature(t *testing.T) {
 		t.Fatal(mediaParts)
 	}
 	config := body["generationConfig"].(map[string]any)
-	if config["responseMimeType"] != nil || config["responseSchema"] != nil || config["thinkingConfig"].(map[string]any)["thinkingLevel"] != "LOW" {
+	if config["responseMimeType"] != nil || config["responseSchema"] != nil || config["thinkingConfig"].(map[string]any)["thinkingLevel"] != "low" {
 		t.Fatal(config)
 	}
 	choice := body["toolConfig"].(map[string]any)["functionCallingConfig"].(map[string]any)
@@ -234,13 +234,23 @@ func TestGeminiToolResultDocuments(t *testing.T) {
 func TestGeminiHighReasoningEffort(t *testing.T) {
 	for _, effort := range []string{"xhigh", "max"} {
 		for _, extra := range []map[string]any{{"reasoning_effort": effort}, {"reasoning": map[string]any{"effort": effort}}} {
-			body, err := ToGeminiBodyChecked(&Internal{MaxTokens: 100, Extra: extra}, "m")
+			body, err := ToGeminiBodyChecked(&Internal{MaxTokens: 100, Extra: extra}, "gemini-3.1-pro-preview")
 			if err != nil {
 				t.Fatal(err)
 			}
 			thinking := body["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any)
-			if thinking["thinkingLevel"] != "HIGH" || thinking["includeThoughts"] != true {
+			if thinking["thinkingLevel"] != "high" || thinking["includeThoughts"] != true {
 				t.Fatal(thinking)
+			}
+			for _, model := range []string{"gemini-4-neon", "gemini-4-hydrogen", "google/gemini-4-neon"} {
+				body4, err := ToGeminiBodyChecked(&Internal{MaxTokens: 100, Extra: extra}, model)
+				if err != nil {
+					t.Fatal(err)
+				}
+				thinking4 := body4["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any)
+				if thinking4["thinkingLevel"] != "xhigh" || thinking4["includeThoughts"] != true {
+					t.Fatalf("model=%s thinking=%#v", model, thinking4)
+				}
 			}
 		}
 	}
@@ -249,60 +259,76 @@ func TestGeminiHighReasoningEffort(t *testing.T) {
 func TestGeminiAnthropicOutputConfigEffort(t *testing.T) {
 	cases := []struct {
 		name      string
+		model     string
 		extra     map[string]any
 		wantLevel any
 		wantBudg  any
 	}{
 		{
 			name:      "adaptive+low",
+			model:     "gemini-4-neon",
 			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "low"}},
-			wantLevel: "LOW",
+			wantLevel: "low",
 		},
 		{
 			name:      "adaptive+medium",
+			model:     "gemini-4-neon",
 			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "medium"}},
-			wantLevel: "MEDIUM",
+			wantLevel: "medium",
 		},
 		{
 			name:      "adaptive+high",
+			model:     "gemini-4-neon",
 			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "high"}},
-			wantLevel: "HIGH",
+			wantLevel: "high",
 		},
 		{
-			name:      "adaptive+xhigh",
+			name:      "adaptive+xhigh_on_neon",
+			model:     "gemini-4-neon",
 			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "summarized"}, "output_config": map[string]any{"effort": "xhigh"}},
-			wantLevel: "HIGH",
+			wantLevel: "xhigh",
 		},
 		{
-			name:      "adaptive+max",
+			name:      "adaptive+max_on_hydrogen",
+			model:     "gemini-4-hydrogen",
 			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "max"}},
-			wantLevel: "HIGH",
+			wantLevel: "xhigh",
+		},
+		{
+			name:      "adaptive+xhigh_on_carbon_clamped_to_high",
+			model:     "gemini-4-carbon",
+			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "xhigh"}},
+			wantLevel: "high",
 		},
 		{
 			name:      "adaptive_without_effort",
+			model:     "gemini-4-neon",
 			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}},
 			wantLevel: nil,
 		},
 		{
 			name:      "omit_thinking+output_config",
+			model:     "gemini-4-neon",
 			extra:     map[string]any{"output_config": map[string]any{"effort": "xhigh"}},
-			wantLevel: "HIGH",
+			wantLevel: "xhigh",
 		},
 		{
 			name:      "enabled_budget_wins_over_effort",
+			model:     "gemini-2.5-pro",
 			extra:     map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": 8192}, "output_config": map[string]any{"effort": "high"}},
 			wantLevel: nil,
 			wantBudg:  8192,
 		},
 		{
 			name:     "disabled_wins_over_effort",
+			model:    "gemini-2.5-pro",
 			extra:    map[string]any{"thinking": map[string]any{"type": "disabled"}, "output_config": map[string]any{"effort": "max"}},
 			wantBudg: 0,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body, err := ToGeminiBodyChecked(&Internal{MaxTokens: 100, Extra: tc.extra}, "m")
+			body, err := ToGeminiBodyChecked(&Internal{MaxTokens: 100, Extra: tc.extra}, tc.model)
 			if err != nil {
 				t.Fatal(err)
 			}
