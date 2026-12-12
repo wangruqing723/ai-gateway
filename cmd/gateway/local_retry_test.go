@@ -261,6 +261,131 @@ func TestLocalRetryAttemptsDoNotConsumeMaxAttemptsBeforeFailover(t *testing.T) {
 	}
 }
 
+func TestLocalRetryClientErrorPolicy(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name      string
+		status    int
+		allow     *bool
+		wantLocal bool
+	}{
+		{name: "默认400直接转移", status: 400},
+		{name: "默认401直接转移", status: 401},
+		{name: "默认403直接转移", status: 403},
+		{name: "默认404直接转移", status: 404},
+		{name: "默认422直接转移", status: 422},
+		{name: "默认408本地重试", status: 408, wantLocal: true},
+		{name: "默认429本地重试", status: 429, wantLocal: true},
+		{name: "显式开启400本地重试", status: 400, allow: &on, wantLocal: true},
+		{name: "显式关闭400直接转移", status: 400, allow: &off},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var primaryHits, backupHits atomic.Int32
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if primaryHits.Add(1) == 1 {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, `{"error":"rejected"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, anthropicOKBody)
+			}))
+			defer primary.Close()
+			backup := statusServer(http.StatusOK, &backupHits, nil)
+			defer backup.Close()
+			failover := defaultTestFailover()
+			on := true
+			failover.OnAuthError = &on
+			failover.LocalRetryOnClientError = tc.allow
+			route := config.Route{Match: "*", Targets: []config.Target{
+				{Provider: "primary", Model: "primary-model", LocalRetry: localRetryPolicy(2, 0)},
+				{Provider: "backup", Model: "backup-model"},
+			}}
+			srv := newFailoverTestServer(map[string]*config.Provider{
+				"primary": localRetryProvider("primary", primary.URL),
+				"backup":  localRetryProvider("backup", backup.URL),
+			}, route, primary.Client(), failover)
+			response := postInference(srv, "/v1/messages", anthropicReqBody)
+			wantPrimary, wantBackup := int32(1), int32(1)
+			if tc.wantLocal {
+				wantPrimary, wantBackup = 2, 0
+			}
+			if response.Code != http.StatusOK || primaryHits.Load() != wantPrimary || backupHits.Load() != wantBackup {
+				t.Fatalf("状态/主候选/备用候选命中 = %d/%d/%d，期望 200/%d/%d", response.Code, primaryHits.Load(), backupHits.Load(), wantPrimary, wantBackup)
+			}
+			entry := srv.metrics.Logs(metrics.LogFilter{Limit: 1})[0]
+			if len(entry.AttemptDetails) != 2 || entry.AttemptDetails[1].LocalRetry != tc.wantLocal {
+				t.Fatalf("本地重试裁决与日志不一致: %+v", entry)
+			}
+			if strings.Contains(entry.AttemptTrail, "local_retry") != tc.wantLocal {
+				t.Fatalf("不应消耗未获准的本地重试额度: %q", entry.AttemptTrail)
+			}
+		})
+	}
+}
+
+func TestLocalRetryClientErrorKeySwitchPrecedesLocalRetry(t *testing.T) {
+	for _, status := range []int{400, 401, 402, 403, 429} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var primaryHits, backupHits atomic.Int32
+			keys := make(chan string, 3)
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				primaryHits.Add(1)
+				key := r.Header.Get("x-api-key")
+				keys <- key
+				if key == "fake-a" {
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"error":"rejected"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, anthropicOKBody)
+			}))
+			defer primary.Close()
+			backup := statusServer(http.StatusOK, &backupHits, nil)
+			defer backup.Close()
+			provider := localRetryProvider("primary", primary.URL)
+			provider.APIKeys = []config.ProviderKey{{ID: "a", Value: "fake-a"}, {ID: "b", Value: "fake-b"}}
+			route := config.Route{Match: "*", Targets: []config.Target{
+				{Provider: "primary", Model: "primary-model", LocalRetry: localRetryPolicy(2, 0)},
+				{Provider: "backup", Model: "backup-model"},
+			}}
+			failover := defaultTestFailover()
+			on := true
+			failover.OnAuthError = &on
+			srv := newKeySwitchTestServer(map[string]*config.Provider{
+				"primary": provider,
+				"backup":  localRetryProvider("backup", backup.URL),
+			}, route, primary.Client(), failover)
+			response := postInference(srv, "/v1/messages", anthropicReqBody)
+			wantPrimary, wantBackup := int32(2), int32(0)
+			if status == http.StatusBadRequest {
+				wantPrimary, wantBackup = 1, 1
+			}
+			if response.Code != http.StatusOK || primaryHits.Load() != wantPrimary || backupHits.Load() != wantBackup {
+				t.Fatalf("状态/主候选/备用候选命中 = %d/%d/%d，期望 200/%d/%d", response.Code, primaryHits.Load(), backupHits.Load(), wantPrimary, wantBackup)
+			}
+			if key := <-keys; key != "fake-a" {
+				t.Fatalf("首次密钥 = %q，期望 fake-a", key)
+			}
+			if status != http.StatusBadRequest {
+				if key := <-keys; key != "fake-b" {
+					t.Fatalf("第二次密钥 = %q，期望切换为 fake-b", key)
+				}
+			}
+			entry := srv.metrics.Logs(metrics.LogFilter{Limit: 1})[0]
+			for _, detail := range entry.AttemptDetails {
+				if detail.LocalRetry {
+					t.Fatalf("换密钥或切换候选不应记作原地重试: %+v", entry)
+				}
+			}
+			if got := entry.AttemptDetails[0].Outcome == "key_switched"; got != (status != http.StatusBadRequest) {
+				t.Fatalf("密钥切换裁决不符合预期: %+v", entry)
+			}
+		})
+	}
+}
+
 func TestLocalRetryReportsBreakerOnceWithFinalResult(t *testing.T) {
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

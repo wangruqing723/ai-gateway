@@ -258,6 +258,7 @@
                         onTransportError: !!f.onTransportError,
                         onServerError: !!f.onServerError,
                         onClientError: !!f.onClientError,
+                        localRetryOnClientError: !!f.localRetryOnClientError,
                         onRateLimit: !!f.onRateLimit,
                         onQueueTimeout: !!f.onQueueTimeout,
                         onStreamHeaderTimeout: !!f.onStreamHeaderTimeout,

@@ -642,6 +642,8 @@ type Failover struct {
 	OnServerError *bool `yaml:"onServerError" json:"onServerError,omitempty"`
 	// OnClientError 上游 4xx（不含单独配置的 429、401、403）时转移。默认 true。
 	OnClientError *bool `yaml:"onClientError" json:"onClientError,omitempty"`
+	// LocalRetryOnClientError 允许普通 4xx 在同一候选内有限次重试，默认 false；不影响换密钥。
+	LocalRetryOnClientError *bool `yaml:"localRetryOnClientError" json:"localRetryOnClientError,omitempty"`
 	// OnRateLimit 上游 429 时转移。候选为不同厂商/账号时有效。默认 true。
 	OnRateLimit *bool `yaml:"onRateLimit" json:"onRateLimit,omitempty"`
 	// OnQueueTimeout 本地队列等待超时时转移。默认 true。
@@ -752,6 +754,11 @@ func (f *Failover) TransferOnRequestTimeout() bool { return BoolOr(f.OnRequestTi
 
 // TransferOnClientError 普通上游 4xx 是否转移。
 func (f *Failover) TransferOnClientError() bool { return BoolOr(f.OnClientError, true) }
+
+// RetryLocallyOnClientError 普通 4xx 是否允许有限次本地重试；默认关闭，408 / 429 另行判定。
+func (f *Failover) RetryLocallyOnClientError() bool {
+	return BoolOr(f.LocalRetryOnClientError, false)
+}
 
 // TransferOnAuthError 401 / 403 是否转移。
 func (f *Failover) TransferOnAuthError() bool { return BoolOr(f.OnAuthError, true) }
@@ -1045,6 +1052,9 @@ func applyFailoverDefaults(f *Failover) {
 	}
 	if f.OnClientError == nil {
 		f.OnClientError = boolPtr(true)
+	}
+	if f.LocalRetryOnClientError == nil {
+		f.LocalRetryOnClientError = boolPtr(false)
 	}
 	if f.OnRateLimit == nil {
 		f.OnRateLimit = boolPtr(true)

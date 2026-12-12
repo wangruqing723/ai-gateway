@@ -91,6 +91,9 @@ failover:
   onTransportError: true       # 连接失败、上游不可达（默认 true）
   onServerError: true          # 上游 5xx（默认 true）
   onClientError: true          # 上游其他 4xx，不含下面单独配置的 429 / 401 / 403（默认 true）
+  # 普通 4xx（如 400/401/403/404）默认不原地重试，直接按转移策略切换候选；不影响多密钥切换。
+  # 设为 true 仅放宽有限次本地重试，仍需对应 onClientError / onAuthError 开启；408 / 429 保持原有重试规则。
+  localRetryOnClientError: false
   onRateLimit: true            # 上游 429（默认 true）
   onQueueTimeout: true         # 本地排队等待超时（默认 true）
   onStreamHeaderTimeout: true  # 流式等响应头超时，此时客户端还没收到字节（默认 true）

@@ -258,6 +258,7 @@
                         onTransportError: true,
                         onServerError: true,
                         onClientError: true,
+                        localRetryOnClientError: false,
                         onRateLimit: true,
                         onQueueTimeout: true,
                         onStreamHeaderTimeout: true,

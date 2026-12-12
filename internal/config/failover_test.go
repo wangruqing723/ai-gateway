@@ -287,6 +287,9 @@ func TestFailoverDefaults(t *testing.T) {
 	if !f.TransferOnClientError() {
 		t.Error("onClientError 默认应为 true")
 	}
+	if f.LocalRetryOnClientError == nil || f.RetryLocallyOnClientError() {
+		t.Error("localRetryOnClientError 默认应填充为 false")
+	}
 	if !f.TransferOnRateLimit() {
 		t.Error("onRateLimit 默认应为 true")
 	}
@@ -308,6 +311,7 @@ func TestFailoverExplicitFalseNotOverridden(t *testing.T) {
   onTransportError: false
   onServerError: false
   onClientError: false
+  localRetryOnClientError: false
   onRateLimit: false
   onQueueTimeout: false
   onStreamHeaderTimeout: false
@@ -324,6 +328,7 @@ func TestFailoverExplicitFalseNotOverridden(t *testing.T) {
 		{"onTransportError", f.TransferOnTransportError()},
 		{"onServerError", f.TransferOnServerError()},
 		{"onClientError", f.TransferOnClientError()},
+		{"localRetryOnClientError", f.RetryLocallyOnClientError()},
 		{"onRateLimit", f.TransferOnRateLimit()},
 		{"onQueueTimeout", f.TransferOnQueueTimeout()},
 		{"onStreamHeaderTimeout", f.TransferOnStreamHeaderTimeout()},
@@ -340,10 +345,14 @@ func TestFailoverExplicitTrueRetained(t *testing.T) {
 	const failover = `failover:
   enabled: true
   onAuthError: true
+  localRetryOnClientError: true
 `
 	c, err := DecodeAndValidate([]byte(failoverConfigYAML(singleRoute, failover)))
 	if err != nil {
 		t.Fatalf("解析失败: %v", err)
+	}
+	if !c.Failover.RetryLocallyOnClientError() {
+		t.Error("localRetryOnClientError 显式 true 未生效")
 	}
 	if !c.Failover.TransferOnAuthError() {
 		t.Error("onAuthError 显式 true 未生效")

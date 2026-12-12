@@ -986,6 +986,16 @@
                                             </label>
                                             <label class="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-line bg-ink px-3 py-2 text-xs">
                                                 <span class="flex items-center gap-2 font-semibold text-text">
+                                                    <input autocomplete="off" type="checkbox" x-model="config.failover.localRetryOnClientError" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                                    <span>普通 4xx 本地重试</span>
+                                                </span>
+                                                <span class="gw-tip gw-tip-left" tabindex="0" role="note" @click.prevent>
+                                                    <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                                    <span class="gw-tip-body">默认关闭：400 / 401 / 403 / 404 等不在原候选重试，按故障转移开关切换候选；不影响多密钥切换与 429 / 408 重试。</span>
+                                                </span>
+                                            </label>
+                                            <label class="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-line bg-ink px-3 py-2 text-xs">
+                                                <span class="flex items-center gap-2 font-semibold text-text">
                                                     <input autocomplete="off" type="checkbox" x-model="config.failover.onRateLimit" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
                                                     <span>上游 429</span>
                                                 </span>

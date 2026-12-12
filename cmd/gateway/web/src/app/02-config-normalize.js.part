@@ -273,6 +273,7 @@
                         onTransportError: bool(f.onTransportError, true),
                         onServerError: bool(f.onServerError, true),
                         onClientError: bool(f.onClientError, true),
+                        localRetryOnClientError: bool(f.localRetryOnClientError, false),
                         onRateLimit: bool(f.onRateLimit, true),
                         onQueueTimeout: bool(f.onQueueTimeout, true),
                         onStreamHeaderTimeout: bool(f.onStreamHeaderTimeout, true),

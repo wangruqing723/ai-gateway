@@ -1451,7 +1451,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					}
 				}
 
-				willLocalRetry := outcome.abandoned && !outcome.keySwitch && !outcome.freeAttempt && localRetriesRemaining > 0
+				willLocalRetry := outcome.abandoned && outcome.allowLocalRetry && !outcome.keySwitch && !outcome.freeAttempt && localRetriesRemaining > 0
 				if persistentCandidateEntered {
 					willLocalRetry = outcome.abandoned && !outcome.keySwitch
 				}
@@ -1495,7 +1495,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				continue
 			}
 			// 触发共享冷却的那次失败不在同一账户上本地重试：重试一定会被冷却拦下。
-			if outcome.buildErr != "" || !outcome.abandoned || outcome.freeAttempt || localRetriesRemaining <= 0 || !outcome.cooldownUntil.IsZero() ||
+			if outcome.buildErr != "" || !outcome.abandoned || !outcome.allowLocalRetry || outcome.freeAttempt || localRetriesRemaining <= 0 || !outcome.cooldownUntil.IsZero() ||
 				(candidate.Provider.UsesKeyList() && (outcome.upstreamStatus == http.StatusUnauthorized || outcome.upstreamStatus == http.StatusPaymentRequired || outcome.upstreamStatus == http.StatusForbidden)) {
 				break
 			}
@@ -1912,12 +1912,22 @@ type forwardAttemptInput struct {
 	accountPreflight bool
 }
 
+// localRetryAllowedByStatus 将普通 4xx 的有限次本地重试与候选转移解耦。
+func localRetryAllowedByStatus(f *config.Failover, upstreamCode int) bool {
+	if upstreamCode < 400 || upstreamCode >= 500 || upstreamCode == http.StatusTooManyRequests || upstreamCode == http.StatusRequestTimeout {
+		return true
+	}
+	return f.RetryLocallyOnClientError()
+}
+
 // forwardAttemptOutcome 单次尝试结果。
 // buildErr 非空表示该候选无法构建上游请求，未发起任何网络请求；
 // abandoned 表示已发起请求但按 failover 策略放弃，且未向客户端写入任何字节。
 type forwardAttemptOutcome struct {
 	buildErr  string
 	abandoned bool
+	// allowLocalRetry 是本次失败的本地重试裁决，不等同于允许跨候选转移。
+	allowLocalRetry bool
 	// requestStarted 表示已实际调用上游 HTTP；构建/队列跳过不计入此编号。
 	requestStarted bool
 	trail          string // "provider:429/ratelimit"
@@ -2291,7 +2301,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 						in.detail.Reason = decision.reason
 					}
 					// 本地队列背压，不是上游故障
-					return forwardAttemptOutcome{abandoned: true, trail: p.Name + ":" + decision.reason, breakerOutcome: breaker.OutcomeIgnored}
+					return forwardAttemptOutcome{abandoned: true, allowLocalRetry: localOK, trail: p.Name + ":" + decision.reason, breakerOutcome: breaker.OutcomeIgnored}
 				}
 				in.reqLog.Error = err.Error()
 				writeJSONError(w, http.StatusServiceUnavailable, "queue_timeout", err.Error())
@@ -2350,6 +2360,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		// abandonReason / abandonBreaker / abandonFree 由 ShouldRetry 回调写、
 		// Forward 返回后读。与 OnUpstreamStatus 一样，回调与 Forward 同 goroutine
 		// 同步执行，用普通变量即可；atomic.Value 只会多一层装箱和类型断言的失败路径。
+		abandonLocalRetry bool
 		abandonReason     string
 		abandonFree       bool
 		abandonKeySwitch  bool
@@ -2478,7 +2489,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			}
 			decision := classifyFailure(&cfg.Failover, upstreamCode, retryAfter, err)
 			failoverOK := !in.continuousRetry && cfg.Failover.Enabled && in.allowFailoverTransfer && decision.transfer
-			localOK := in.allowLocalRetry && decision.transfer && !decision.freeAttempt
+			localOK := in.allowLocalRetry && decision.transfer && !decision.freeAttempt && localRetryAllowedByStatus(&cfg.Failover, upstreamCode)
 			if in.continuousRetry {
 				localOK = in.allowLocalRetry && decision.transfer && continuousFailureRetryable(upstreamCode, err)
 			}
@@ -2488,6 +2499,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			if !failoverOK && !localOK {
 				return false
 			}
+			abandonLocalRetry = localOK
 			abandonReason = decision.reason
 			abandonBreaker = breakerOutcomeFor(upstreamCode, err)
 			abandonFree = decision.freeAttempt
@@ -2576,6 +2588,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		return forwardAttemptOutcome{
 			invocation:       abandonedInvocation,
 			abandoned:        true,
+			allowLocalRetry:  abandonLocalRetry,
 			requestStarted:   true,
 			trail:            attemptTrail(p.Name, in.keyTicket, attemptStatus, reason),
 			breakerOutcome:   abandonBreaker,
