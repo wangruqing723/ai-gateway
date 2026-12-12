@@ -1584,20 +1584,28 @@ func StripUnsupportedCodexResponsesFields(body map[string]any) ([]string, error)
 
 // anthropicReasoningEffort 将显式思考配置投影为 OpenAI 推理档位。
 func anthropicReasoningEffort(extra map[string]any) (string, bool) {
+	output, _ := extra["output_config"].(map[string]any)
+	effort := getString(output, "effort")
+	mapOutputEffort := func() (string, bool) {
+		switch effort {
+		case "max", "xhigh":
+			return "xhigh", true
+		case "low", "medium", "high":
+			return effort, true
+		default:
+			return "", false
+		}
+	}
 	thinking, ok := extra["thinking"].(map[string]any)
 	if !ok {
-		return "", false
+		return mapOutputEffort()
 	}
 	switch getString(thinking, "type") {
 	case "disabled":
 		return "none", true
 	case "enabled", "adaptive":
-		output, _ := extra["output_config"].(map[string]any)
-		switch effort := getString(output, "effort"); effort {
-		case "max":
-			return "xhigh", true
-		case "low", "medium", "high":
-			return effort, true
+		if mapped, ok := mapOutputEffort(); ok {
+			return mapped, true
 		}
 		if getString(thinking, "type") == "adaptive" {
 			return "medium", true

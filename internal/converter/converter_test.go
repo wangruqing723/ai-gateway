@@ -1945,9 +1945,16 @@ func TestAnthropicReasoningEffortToOpenAI(t *testing.T) {
 		{"低优先", map[string]any{"type": "adaptive"}, map[string]any{"effort": "low"}, "low"},
 		{"中优先", map[string]any{"type": "enabled", "budget_tokens": 32768}, map[string]any{"effort": "medium"}, "medium"},
 		{"高优先", map[string]any{"type": "adaptive"}, map[string]any{"effort": "high"}, "high"},
+		{"超高优先", map[string]any{"type": "adaptive"}, map[string]any{"effort": "xhigh"}, "xhigh"},
+		{"省略thinking仅output_config", nil, map[string]any{"effort": "xhigh"}, "xhigh"},
+		{"省略thinking低档", nil, map[string]any{"effort": "low"}, "low"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := &Internal{Extra: map[string]any{"thinking": tc.thinking, "output_config": tc.output}}
+			extra := map[string]any{"output_config": tc.output}
+			if tc.thinking != nil {
+				extra["thinking"] = tc.thinking
+			}
+			in := &Internal{Extra: extra}
 			chat, err := ToOpenAIChatBodyChecked(in, "model")
 			if err != nil {
 				t.Fatal(err)

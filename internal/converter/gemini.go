@@ -462,7 +462,22 @@ func geminiResponseFormatChecked(extra map[string]any) (map[string]any, error) {
 	}
 }
 
+func geminiThinkingLevel(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "minimal", "low":
+		return "LOW"
+	case "medium":
+		return "MEDIUM"
+	case "high", "xhigh", "max":
+		return "HIGH"
+	default:
+		return ""
+	}
+}
+
 func geminiThinkingConfig(extra map[string]any) map[string]any {
+	output, _ := extra["output_config"].(map[string]any)
+	outputEffort := getString(output, "effort")
 	if t, ok := extra["thinking"].(map[string]any); ok {
 		switch getString(t, "type") {
 		case "disabled":
@@ -471,10 +486,16 @@ func geminiThinkingConfig(extra map[string]any) map[string]any {
 			out := map[string]any{"includeThoughts": true}
 			if n, ok := t["budget_tokens"]; ok {
 				out["thinkingBudget"] = n
+			} else if level := geminiThinkingLevel(outputEffort); level != "" {
+				out["thinkingLevel"] = level
 			}
 			return out
 		case "adaptive":
-			return map[string]any{"includeThoughts": true}
+			out := map[string]any{"includeThoughts": true}
+			if level := geminiThinkingLevel(outputEffort); level != "" {
+				out["thinkingLevel"] = level
+			}
+			return out
 		}
 	}
 	effort := getString(extra, "reasoning_effort")
@@ -482,17 +503,19 @@ func geminiThinkingConfig(extra map[string]any) map[string]any {
 		effort = getString(r, "effort")
 	}
 	if effort == "" {
+		effort = outputEffort
+	}
+	if effort == "" {
 		return nil
 	}
 	if effort == "none" {
 		return map[string]any{"thinkingBudget": 0}
 	}
-	if effort == "minimal" {
-		effort = "low"
-	} else if effort == "xhigh" || effort == "max" {
-		effort = "high"
+	level := geminiThinkingLevel(effort)
+	if level == "" {
+		return nil
 	}
-	return map[string]any{"includeThoughts": true, "thinkingLevel": strings.ToUpper(effort)}
+	return map[string]any{"includeThoughts": true, "thinkingLevel": level}
 }
 
 func geminiGenerationConfig(body map[string]any) map[string]any {

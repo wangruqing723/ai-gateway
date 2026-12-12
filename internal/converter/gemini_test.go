@@ -246,6 +246,77 @@ func TestGeminiHighReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestGeminiAnthropicOutputConfigEffort(t *testing.T) {
+	cases := []struct {
+		name      string
+		extra     map[string]any
+		wantLevel any
+		wantBudg  any
+	}{
+		{
+			name:      "adaptive+low",
+			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "low"}},
+			wantLevel: "LOW",
+		},
+		{
+			name:      "adaptive+medium",
+			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "medium"}},
+			wantLevel: "MEDIUM",
+		},
+		{
+			name:      "adaptive+high",
+			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "high"}},
+			wantLevel: "HIGH",
+		},
+		{
+			name:      "adaptive+xhigh",
+			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "summarized"}, "output_config": map[string]any{"effort": "xhigh"}},
+			wantLevel: "HIGH",
+		},
+		{
+			name:      "adaptive+max",
+			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "max"}},
+			wantLevel: "HIGH",
+		},
+		{
+			name:      "adaptive_without_effort",
+			extra:     map[string]any{"thinking": map[string]any{"type": "adaptive"}},
+			wantLevel: nil,
+		},
+		{
+			name:      "omit_thinking+output_config",
+			extra:     map[string]any{"output_config": map[string]any{"effort": "xhigh"}},
+			wantLevel: "HIGH",
+		},
+		{
+			name:      "enabled_budget_wins_over_effort",
+			extra:     map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": 8192}, "output_config": map[string]any{"effort": "high"}},
+			wantLevel: nil,
+			wantBudg:  8192,
+		},
+		{
+			name:     "disabled_wins_over_effort",
+			extra:    map[string]any{"thinking": map[string]any{"type": "disabled"}, "output_config": map[string]any{"effort": "max"}},
+			wantBudg: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := ToGeminiBodyChecked(&Internal{MaxTokens: 100, Extra: tc.extra}, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			thinking := body["generationConfig"].(map[string]any)["thinkingConfig"].(map[string]any)
+			if thinking["thinkingLevel"] != tc.wantLevel {
+				t.Fatalf("thinkingLevel = %#v, want %#v (all=%#v)", thinking["thinkingLevel"], tc.wantLevel, thinking)
+			}
+			if tc.wantBudg != nil && thinking["thinkingBudget"] != tc.wantBudg {
+				t.Fatalf("thinkingBudget = %#v, want %#v (all=%#v)", thinking["thinkingBudget"], tc.wantBudg, thinking)
+			}
+		})
+	}
+}
+
 func TestGeminiMidConversationInstructionStaysInPlace(t *testing.T) {
 	in := &Internal{MaxTokens: 100, Messages: []any{
 		map[string]any{"role": "system", "content": "开头指令"},
