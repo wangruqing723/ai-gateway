@@ -217,6 +217,8 @@ providers:
     #                     # 配得过小会让思考型模型烧光预算就被截断：工具调用参数被砍断后
     #                     # 客户端会丢弃整条响应重投，表现为「同一条命令反复执行」。
     # contextWindow: 200000       # 可选：该 Provider 的上下文窗口；只向下压输出预算
+    # maxReasoningEffort: high    # 可选：限制发往该上游的最高思考强度（minimal / low / medium / high / xhigh）；
+    #                             # 仅向下裁剪，不向上提升，覆盖跨格式转换与同格式透传；候选级优先于 Provider 级。
     # oneMContext: preserve # 可选：客户端模型名尾部 [1m] 标记是否转发给该上游。
     #                       # strip（默认，留空同义）= 剥掉后再转发；preserve = 原样拼回上游 model 名。
     #                       # 部分第三方中转靠这个后缀识别 1M 上下文，收不到就报
@@ -324,6 +326,8 @@ routes:
   #       # disableStream: true  # 可选：对该候选强制使用非流式请求上游（默认 false 跟随客户端）；
   #                              # 客户端请求 stream=true 时由网关将完整 JSON 响应合成为合规 SSE 回写。
   #                              # 不能用于 authType: chatgptOAuth 的候选。
+  #       # maxReasoningEffort: high # 可选：覆盖该候选发往上游的最高思考强度（minimal / low / medium / high / xhigh）；
+  #                                  # 省略继承 Provider，只向下裁剪不向上提升。
   #     - provider: deepseek
   #       model: "deepseek-chat"
   #

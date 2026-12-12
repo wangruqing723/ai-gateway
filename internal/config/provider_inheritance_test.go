@@ -114,3 +114,64 @@ func TestTargetDisableStreamValidationAndTransfer(t *testing.T) {
 		t.Fatalf("chatgptOAuth + disableStream=true 应报错，实际: %v", err)
 	}
 }
+
+func TestMaxReasoningEffortValidationAndTransfer(t *testing.T) {
+	// 1. 留空不物化进 YAML
+	cfg := transferTestConfig(t)
+	cfg.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m"}}}}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "maxReasoningEffort") {
+		t.Fatalf("默认空值不应写入 YAML:\n%s", raw)
+	}
+
+	// 2. 合法枚举经解码、导出、迁移后保持不变
+	for _, level := range []string{"minimal", "low", "medium", "high", "xhigh"} {
+		cfg := transferTestConfig(t)
+		cfg.Providers["primary"].MaxReasoningEffort = level
+		cfg.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", MaxReasoningEffort: level}}}}
+		data, err := yaml.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := DecodeAndValidate(data)
+		if err != nil {
+			t.Fatalf("maxReasoningEffort=%q 应合法: %v", level, err)
+		}
+		if loaded.Providers["primary"].MaxReasoningEffort != level || loaded.Routes[0].Targets[0].MaxReasoningEffort != level {
+			t.Fatalf("解码后丢失 maxReasoningEffort=%q", level)
+		}
+		exported, err := ExportTransfer(loaded, TransferExportRequest{Scope: "all"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := PlanTransfer(transferTestConfig(t), exported, TransferOptions{Mode: "replace"}, nil)
+		if err != nil || !plan.CanApply {
+			t.Fatalf("迁移失败: %v", err)
+		}
+		if plan.Config.Providers["primary"].MaxReasoningEffort != level || plan.Config.Routes[0].Targets[0].MaxReasoningEffort != level {
+			t.Fatalf("迁移后丢失 maxReasoningEffort=%q", level)
+		}
+	}
+
+	// 3. 非法值被拒绝（Provider 与 Target 均校验）
+	for _, bad := range []string{"max", "none", "HIGH", "ultra"} {
+		badProvider := transferTestConfig(t)
+		badProvider.Providers["primary"].MaxReasoningEffort = bad
+		if data, err := yaml.Marshal(badProvider); err != nil {
+			t.Fatal(err)
+		} else if _, err := DecodeAndValidate(data); err == nil || !strings.Contains(err.Error(), "maxReasoningEffort") {
+			t.Fatalf("Provider maxReasoningEffort=%q 应报错，实际: %v", bad, err)
+		}
+
+		badTarget := transferTestConfig(t)
+		badTarget.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", MaxReasoningEffort: bad}}}}
+		if data, err := yaml.Marshal(badTarget); err != nil {
+			t.Fatal(err)
+		} else if _, err := DecodeAndValidate(data); err == nil || !strings.Contains(err.Error(), "maxReasoningEffort") {
+			t.Fatalf("Target maxReasoningEffort=%q 应报错，实际: %v", bad, err)
+		}
+	}
+}

@@ -541,6 +541,10 @@
                                                                 <span x-show="target.disableStream === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.08] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
+                                                                <span x-show="target.maxReasoningEffort && !isInlineModel(index, ti)" x-cloak
+                                                                      class="rounded bg-white/[.08] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-muted"
+                                                                      :title="'思考强度上限：' + target.maxReasoningEffort + '（仅向下裁剪）'"
+                                                                      x-text="'≤' + target.maxReasoningEffort"></span>
 
                                                                 <!-- 模型就地编辑态 -->
                                                                 <template x-if="isInlineModel(index, ti)">
@@ -3818,6 +3822,23 @@
                             </div>
                             <label class="mt-4 block">
                                 <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
+                                    <span>思考强度上限</span>
+                                    <span class="gw-tip gw-tip-right" tabindex="0" role="note">
+                                        <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                        <span class="gw-tip-body">限制发往该上游的最高思考强度，仅向下裁剪不向上提升（覆盖跨格式与透传）。用于不支持 xhigh 等高档位的中转站。</span>
+                                    </span>
+                                </span>
+                                <select autocomplete="off" x-model="providerForm.maxReasoningEffort" class="field">
+                                    <option value="">不限制（默认）</option>
+                                    <option value="minimal">minimal</option>
+                                    <option value="low">low</option>
+                                    <option value="medium">medium</option>
+                                    <option value="high">high</option>
+                                    <option value="xhigh">xhigh</option>
+                                </select>
+                            </label>
+                            <label class="mt-4 block">
+                                <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
                                     <span>[1m] 标记转发</span>
                                     <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                         <span class="gw-tip-icon" aria-hidden="true">i</span>
@@ -4173,6 +4194,7 @@
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
+                                        <p x-show="target.maxReasoningEffort" x-cloak><span class="tag bg-white/[.05] font-mono text-muted" x-text="'≤' + target.maxReasoningEffort"></span> 思考强度上限（仅向下裁剪）</p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
                                             <span class="mx-1 text-line">·</span>
@@ -4269,6 +4291,20 @@
                                                 <span class="mb-1 block text-xs text-muted">上下文窗口 tokens</span>
                                                 <input autocomplete="off" :id="'route-target-context-window-' + ti" type="number" min="1" max="10000000" x-model.number="target.contextWindow"
                                                        placeholder="留空不启用预算" class="field py-1 text-xs">
+                                            </label>
+                                            <label :for="'route-target-max-reasoning-effort-' + ti" class="block sm:col-span-2">
+                                                <span class="mb-1 block text-xs text-muted">思考强度上限</span>
+                                                <select autocomplete="off" :id="'route-target-max-reasoning-effort-' + ti"
+                                                        :data-testid="'route-target-max-reasoning-effort-' + ti"
+                                                        :aria-label="'候选 ' + (ti + 1) + ' 思考强度上限'"
+                                                        x-model="target.maxReasoningEffort" class="field py-1 text-xs">
+                                                    <option value="">继承提供商（不限制或沿用提供商上限）</option>
+                                                    <option value="minimal">minimal</option>
+                                                    <option value="low">low</option>
+                                                    <option value="medium">medium</option>
+                                                    <option value="high">high</option>
+                                                    <option value="xhigh">xhigh</option>
+                                                </select>
                                             </label>
                                             <div x-show="localRetryModeInfo(target).mode !== 'untilDisconnect'" x-cloak>
                                                 <label :for="'route-target-local-retries-' + ti" class="block">
@@ -5401,6 +5437,20 @@
                 </label>
                 <p id="candidate-popover-disable-stream-help" class="mt-1 text-xs leading-relaxed text-muted"
                    x-text="candidatePopoverFormatInfo().oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
+            </div>
+
+            <div>
+                <label for="candidate-popover-max-reasoning-effort" class="mb-1 block text-xs font-semibold text-muted">思考强度上限</label>
+                <select id="candidate-popover-max-reasoning-effort" autocomplete="off"
+                        x-model="candidatePopover.maxReasoningEffort" :disabled="loading"
+                        class="field py-1.5 text-xs">
+                    <option value="">继承提供商（默认）</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                </select>
             </div>
 
             <!-- 重试次数与间隔 -->

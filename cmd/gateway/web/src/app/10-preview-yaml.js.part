@@ -216,6 +216,7 @@
                         );
                         if (p.maxTokens != null) lines.push(`    maxTokens: ${p.maxTokens}`);
                         if (p.contextWindow != null) lines.push(`    contextWindow: ${p.contextWindow}`);
+                        if (p.maxReasoningEffort) lines.push(`    maxReasoningEffort: ${p.maxReasoningEffort}`);
                         lines.push(...this.renderLocalRetryLines(p.localRetry, '    '));
                         // oneMContext / extraHeaders 按后端 omitempty：仅在配了时输出，否则预览与落盘不一致。
                         if (p.oneMContext) lines.push(`    oneMContext: ${p.oneMContext}`);
@@ -247,6 +248,7 @@
                                 if (t.inheritProviderHeaders) base.push(`        inheritProviderHeaders: true`);
                                 if (t.inheritProviderBody) base.push(`        inheritProviderBody: true`);
                                 if (t.disableStream === true) base.push(`        disableStream: true`);
+                                if (t.maxReasoningEffort) base.push(`        maxReasoningEffort: ${t.maxReasoningEffort}`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
                                 if (t.contextWindow != null) base.push(`        contextWindow: ${t.contextWindow}`);

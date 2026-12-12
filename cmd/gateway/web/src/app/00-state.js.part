@@ -193,6 +193,7 @@
                     inheritProviderHeaders: false,
                     inheritProviderBody: false,
                     disableStream: false,
+                    maxReasoningEffort: '',
                     localRetry: { mode: '', maxRetries: null, intervalMs: null },
                     pos: null
                 },
@@ -427,6 +428,7 @@
                     maxQueueWait: 30000,
                     maxTokens: null,
                     contextWindow: null,
+                    maxReasoningEffort: '',
                     localRetry: { maxRetries: null, intervalMs: null },
                     userAgent: '',
                     proxy: '',
@@ -459,7 +461,7 @@
                     // _id 是 x-for 的稳定 key（见 _routeTargetSeq）；这份初始占位在
                     // 真正打开弹窗前就会被 addRoute / editRoute 整体替换掉，给 0 只为
                     // 让首次渲染也有 key，不与 newRouteTarget 的自增值（从 1 起）撞车。
-                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
+                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
                     // 候选选择策略，空等同 failover（按配置顺序）
                     strategy: '',
                     timeoutMode: '',

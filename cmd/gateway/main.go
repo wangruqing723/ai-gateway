@@ -2122,6 +2122,9 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	// 候选的 ExtraBody 已由 router 按 provider → route → target 叠加好，用于上游
 	// 要求而三种标准格式都不产出的私有字段，典型如 enable_thinking: true。
 	proxy.ApplyExtraBody(upstreamMap, in.candidate.ExtraBody)
+	if in.candidate.MaxReasoningEffort != "" {
+		converter.ClampReasoningEffort(upstreamMap, p.Format, in.candidate.MaxReasoningEffort)
+	}
 	if in.candidate.DisableStream && p.Format != "gemini" {
 		upstreamMap["stream"] = false
 		// include_usage 等选项仅对流式请求有效，透传客户端的字段不能带入非流式请求。

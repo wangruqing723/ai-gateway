@@ -232,6 +232,9 @@ type Provider struct {
 	MaxTokens *int `yaml:"maxTokens,omitempty" json:"maxTokens,omitempty"`
 	// ContextWindow 是该 provider 的上下文窗口，nil 表示不启用窗口预算裁决。
 	ContextWindow *int `yaml:"contextWindow,omitempty" json:"contextWindow,omitempty"`
+	// MaxReasoningEffort 限制发往该 provider 的最高思考强度（minimal / low / medium / high / xhigh），
+	// 空值表示不限制。只向下裁剪，不向上提升；优先级 target > provider。
+	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 合成单候选本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
 	// OneMContext 决定客户端模型名尾部的 [1m] 标记是否随请求转发给该上游。
@@ -559,6 +562,9 @@ type Target struct {
 	MaxTokens *int `yaml:"maxTokens,omitempty" json:"maxTokens,omitempty"`
 	// ContextWindow 覆盖该目标的上下文窗口，nil 表示不覆盖。优先级 target > route > provider。
 	ContextWindow *int `yaml:"contextWindow,omitempty" json:"contextWindow,omitempty"`
+	// MaxReasoningEffort 覆盖该目标允许发往上游的最高思考强度（minimal / low / medium / high / xhigh），
+	// 空值继承 provider；只向下裁剪，优先级 target > provider。
+	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 覆盖本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
 	// ExtraBody 覆盖该目标转发时合并进请求体的自定义字段，nil 表示不覆盖。
@@ -1704,6 +1710,9 @@ func validateProvider(name string, p *Provider, validateLimits bool) error {
 	if err := validateExtraBody(fmt.Sprintf("providers.%s.extraBody", name), p.ExtraBody); err != nil {
 		return err
 	}
+	if err := validateMaxReasoningEffort(fmt.Sprintf("providers.%s.maxReasoningEffort", name), p.MaxReasoningEffort); err != nil {
+		return err
+	}
 	// Enabled 无需校验：nil 与 true 同义（默认启用），false 是合法的软停用状态。
 	// 三种取值都合法，没有可报错的边界。
 	return nil
@@ -2171,6 +2180,9 @@ func validateRouteTargets(c *Config, r *Route) error {
 		if err := validateContextWindow(fmt.Sprintf("route %q.targets[%d].contextWindow", r.Match, i), t.ContextWindow); err != nil {
 			return err
 		}
+		if err := validateMaxReasoningEffort(fmt.Sprintf("route %q.targets[%d].maxReasoningEffort", r.Match, i), t.MaxReasoningEffort); err != nil {
+			return err
+		}
 		if err := validateLocalRetry(fmt.Sprintf("route %q.targets[%d].localRetry", r.Match, i), t.LocalRetry, true); err != nil {
 			return err
 		}
@@ -2223,6 +2235,16 @@ func validateTimeoutMode(label, mode string) error {
 		return fmt.Errorf("%s 须为 %s 或 %s", label, TimeoutModeGlobal, TimeoutModeClient)
 	}
 	return nil
+}
+
+// validateMaxReasoningEffort 校验可选思考强度上限枚举；空值表示不限制或继承。
+func validateMaxReasoningEffort(label, value string) error {
+	switch value {
+	case "", "minimal", "low", "medium", "high", "xhigh":
+		return nil
+	default:
+		return fmt.Errorf("%s 须为 minimal、low、medium、high 或 xhigh", label)
+	}
 }
 
 // validateEffectiveRouteRetry 校验持续模式下每个实际候选继承后的固定间隔。

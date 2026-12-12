@@ -33,6 +33,9 @@ type Candidate struct {
 	LocalRetryMode string
 	// DisableStream 为 true 时，网关对该候选强制发非流式请求；客户端要求流式时由网关合成 SSE。
 	DisableStream bool
+	// MaxReasoningEffort 该候选允许发往上游的最高思考强度，空值表示不限制。
+	// 优先级：target > provider，由 MatchRoute / CandidateForProvider 合成。
+	MaxReasoningEffort string
 }
 
 // Match 路由匹配结果。
@@ -148,7 +151,19 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 		LocalRetryIntervalMs: localRetryIntervalMs,
 		LocalRetryMode:       localRetryMode,
 		DisableStream:        target.DisableStream,
+		MaxReasoningEffort:   resolveMaxReasoningEffort(target, provider),
 	}
+}
+
+// resolveMaxReasoningEffort 按优先级 target > provider 合成该候选的思考强度上限。
+func resolveMaxReasoningEffort(target config.Target, provider *config.Provider) string {
+	if target.MaxReasoningEffort != "" {
+		return target.MaxReasoningEffort
+	}
+	if provider != nil {
+		return provider.MaxReasoningEffort
+	}
+	return ""
 }
 
 func resolveTimeoutMode(target config.Target, route config.Route) string {

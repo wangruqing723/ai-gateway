@@ -541,6 +541,10 @@
                                                                 <span x-show="target.disableStream === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.08] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
+                                                                <span x-show="target.maxReasoningEffort && !isInlineModel(index, ti)" x-cloak
+                                                                      class="rounded bg-white/[.08] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-muted"
+                                                                      :title="'思考强度上限：' + target.maxReasoningEffort + '（仅向下裁剪）'"
+                                                                      x-text="'≤' + target.maxReasoningEffort"></span>
 
                                                                 <!-- 模型就地编辑态 -->
                                                                 <template x-if="isInlineModel(index, ti)">
@@ -3818,6 +3822,23 @@
                             </div>
                             <label class="mt-4 block">
                                 <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
+                                    <span>思考强度上限</span>
+                                    <span class="gw-tip gw-tip-right" tabindex="0" role="note">
+                                        <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                        <span class="gw-tip-body">限制发往该上游的最高思考强度，仅向下裁剪不向上提升（覆盖跨格式与透传）。用于不支持 xhigh 等高档位的中转站。</span>
+                                    </span>
+                                </span>
+                                <select autocomplete="off" x-model="providerForm.maxReasoningEffort" class="field">
+                                    <option value="">不限制（默认）</option>
+                                    <option value="minimal">minimal</option>
+                                    <option value="low">low</option>
+                                    <option value="medium">medium</option>
+                                    <option value="high">high</option>
+                                    <option value="xhigh">xhigh</option>
+                                </select>
+                            </label>
+                            <label class="mt-4 block">
+                                <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
                                     <span>[1m] 标记转发</span>
                                     <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                         <span class="gw-tip-icon" aria-hidden="true">i</span>
@@ -4173,6 +4194,7 @@
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
+                                        <p x-show="target.maxReasoningEffort" x-cloak><span class="tag bg-white/[.05] font-mono text-muted" x-text="'≤' + target.maxReasoningEffort"></span> 思考强度上限（仅向下裁剪）</p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
                                             <span class="mx-1 text-line">·</span>
@@ -4269,6 +4291,20 @@
                                                 <span class="mb-1 block text-xs text-muted">上下文窗口 tokens</span>
                                                 <input autocomplete="off" :id="'route-target-context-window-' + ti" type="number" min="1" max="10000000" x-model.number="target.contextWindow"
                                                        placeholder="留空不启用预算" class="field py-1 text-xs">
+                                            </label>
+                                            <label :for="'route-target-max-reasoning-effort-' + ti" class="block sm:col-span-2">
+                                                <span class="mb-1 block text-xs text-muted">思考强度上限</span>
+                                                <select autocomplete="off" :id="'route-target-max-reasoning-effort-' + ti"
+                                                        :data-testid="'route-target-max-reasoning-effort-' + ti"
+                                                        :aria-label="'候选 ' + (ti + 1) + ' 思考强度上限'"
+                                                        x-model="target.maxReasoningEffort" class="field py-1 text-xs">
+                                                    <option value="">继承提供商（不限制或沿用提供商上限）</option>
+                                                    <option value="minimal">minimal</option>
+                                                    <option value="low">low</option>
+                                                    <option value="medium">medium</option>
+                                                    <option value="high">high</option>
+                                                    <option value="xhigh">xhigh</option>
+                                                </select>
                                             </label>
                                             <div x-show="localRetryModeInfo(target).mode !== 'untilDisconnect'" x-cloak>
                                                 <label :for="'route-target-local-retries-' + ti" class="block">
@@ -5403,6 +5439,20 @@
                    x-text="candidatePopoverFormatInfo().oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
             </div>
 
+            <div>
+                <label for="candidate-popover-max-reasoning-effort" class="mb-1 block text-xs font-semibold text-muted">思考强度上限</label>
+                <select id="candidate-popover-max-reasoning-effort" autocomplete="off"
+                        x-model="candidatePopover.maxReasoningEffort" :disabled="loading"
+                        class="field py-1.5 text-xs">
+                    <option value="">继承提供商（默认）</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                </select>
+            </div>
+
             <!-- 重试次数与间隔 -->
             <div>
                 <div class="grid grid-cols-2 gap-2.5">
@@ -6151,6 +6201,7 @@
                     inheritProviderHeaders: false,
                     inheritProviderBody: false,
                     disableStream: false,
+                    maxReasoningEffort: '',
                     localRetry: { mode: '', maxRetries: null, intervalMs: null },
                     pos: null
                 },
@@ -6385,6 +6436,7 @@
                     maxQueueWait: 30000,
                     maxTokens: null,
                     contextWindow: null,
+                    maxReasoningEffort: '',
                     localRetry: { maxRetries: null, intervalMs: null },
                     userAgent: '',
                     proxy: '',
@@ -6417,7 +6469,7 @@
                     // _id 是 x-for 的稳定 key（见 _routeTargetSeq）；这份初始占位在
                     // 真正打开弹窗前就会被 addRoute / editRoute 整体替换掉，给 0 只为
                     // 让首次渲染也有 key，不与 newRouteTarget 的自增值（从 1 起）撞车。
-                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
+                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
                     // 候选选择策略，空等同 failover（按配置顺序）
                     strategy: '',
                     timeoutMode: '',
@@ -6594,6 +6646,7 @@
                             maxTokens: pick(p, 'maxTokens', 'MaxTokens') ?? null,
                             // contextWindow 同样是 *int：null 表示不启用窗口预算裁决。
                             contextWindow: pick(p, 'contextWindow', 'ContextWindow') ?? null,
+                            maxReasoningEffort: pick(p, 'maxReasoningEffort', 'MaxReasoningEffort') || '',
                             // localRetry 逐字段保留 null 与显式 0；空对象归一为 undefined，保存时整体省略。
                             localRetry: this.normalizeLocalRetry(pick(p, 'localRetry', 'LocalRetry')),
                             // userAgent 必须读出来，理由同下面 route.strategy 那条：
@@ -6659,6 +6712,8 @@
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
                                 if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
+                                const targetMaxEffort = pick(t, 'maxReasoningEffort', 'MaxReasoningEffort');
+                                if (targetMaxEffort) tgt.maxReasoningEffort = targetMaxEffort;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
                                 if (targetTimeoutMode) tgt.timeoutMode = targetTimeoutMode;
                                 const tMax = pick(t, 'maxTokens', 'MaxTokens') ?? null;
@@ -7624,6 +7679,7 @@
                             // 故表单存 0 时改发 null，由用户重新输入合法值。
                             maxTokens: provider.maxTokens ?? null,
                             contextWindow: provider.contextWindow ?? null,
+                            maxReasoningEffort: provider.maxReasoningEffort || undefined,
                             // 两项都留空时整体省略；分别保留 null（继承）与显式 0（关闭/立即重试）。
                             localRetry: this.localRetryPayload(provider.localRetry),
                             // userAgent 必须带上，理由同下面的 failover / breaker：PUT 是全量替换。
@@ -9174,6 +9230,7 @@
                         );
                         if (p.maxTokens != null) lines.push(`    maxTokens: ${p.maxTokens}`);
                         if (p.contextWindow != null) lines.push(`    contextWindow: ${p.contextWindow}`);
+                        if (p.maxReasoningEffort) lines.push(`    maxReasoningEffort: ${p.maxReasoningEffort}`);
                         lines.push(...this.renderLocalRetryLines(p.localRetry, '    '));
                         // oneMContext / extraHeaders 按后端 omitempty：仅在配了时输出，否则预览与落盘不一致。
                         if (p.oneMContext) lines.push(`    oneMContext: ${p.oneMContext}`);
@@ -9205,6 +9262,7 @@
                                 if (t.inheritProviderHeaders) base.push(`        inheritProviderHeaders: true`);
                                 if (t.inheritProviderBody) base.push(`        inheritProviderBody: true`);
                                 if (t.disableStream === true) base.push(`        disableStream: true`);
+                                if (t.maxReasoningEffort) base.push(`        maxReasoningEffort: ${t.maxReasoningEffort}`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
                                 if (t.contextWindow != null) base.push(`        contextWindow: ${t.contextWindow}`);
@@ -10891,6 +10949,7 @@
                         maxQueueWait: 30000,
                         maxTokens: null,
                         contextWindow: null,
+                        maxReasoningEffort: '',
                         localRetry: { maxRetries: null, intervalMs: null },
                         userAgent: '',
                         proxy: '',
@@ -10947,6 +11006,7 @@
                         maxQueueWait: p.maxQueueWait,
                         maxTokens: p.maxTokens ?? null,
                         contextWindow: p.contextWindow ?? null,
+                        maxReasoningEffort: p.maxReasoningEffort || '',
                         localRetry: this.localRetryForm(p.localRetry),
                         userAgent: p.userAgent || '',
                         proxy: p.proxy || '',
@@ -10992,6 +11052,7 @@
                         maxQueueWait: p.maxQueueWait,
                         maxTokens: p.maxTokens ?? null,
                         contextWindow: p.contextWindow ?? null,
+                        maxReasoningEffort: p.maxReasoningEffort || '',
                         localRetry: this.localRetryForm(p.localRetry),
                         userAgent: p.userAgent || '',
                         // 副本名在磁盘上没有旧密码可供 sentinel 回查，认证代理必须重填。
@@ -11096,6 +11157,8 @@
                         maxTokens: this.numOrNull(this.providerForm.maxTokens),
                         // 留空发送 null：contextWindow 为 nil 时完全不启用窗口预算裁决。
                         contextWindow: this.numOrNull(this.providerForm.contextWindow),
+                        // 留空发 undefined：不限制思考强度。
+                        maxReasoningEffort: this.providerForm.maxReasoningEffort || undefined,
                         // 两项皆空时整体省略；单项为空保留 null 以继续继承下层配置。
                         localRetry: this.localRetryPayload(this.providerForm.localRetry),
                         userAgent: this.providerForm.userAgent || undefined,
@@ -11288,6 +11351,7 @@
                     let n = 0;
                     if (this.numOrNull(f.maxTokens) !== null) n++;
                     if (this.numOrNull(f.contextWindow) !== null) n++;
+                    if (f.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(f.localRetry)) n++;
                     if (f.oneMContext) n++;
                     if ((f.userAgent || '').trim()) n++;
@@ -11671,7 +11735,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '')),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -11703,7 +11767,7 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '')),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
@@ -11731,9 +11795,9 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false) {
+                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false, maxReasoningEffort = '') {
                     const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, maxReasoningEffort: maxReasoningEffort || '', format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -11858,6 +11922,7 @@
                     if (t.timeoutMode) n++;
                     if (t.format) n++;
                     if (t.disableStream === true) n++;
+                    if (t.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(t.localRetry)) n++;
                     if ((t.extraBody || []).some((r) => (r?.key || '').trim())) n++;
                     return n;
@@ -12195,6 +12260,7 @@
                         if (t.inheritProviderBody) out.inheritProviderBody = true;
                         // OAuth 上游只接受流式请求；保存时再次兜底，避免写入不兼容组合。
                         if (t.disableStream === true && !this.targetFormatInfo(out).oauth) out.disableStream = true;
+                        if (t.maxReasoningEffort) out.maxReasoningEffort = t.maxReasoningEffort;
                         // 只在真配了才落盘：*int 字段带 null 进 yaml 会落一行 maxTokens: null，
                         // 后端解成 nil 虽无害，但预览和磁盘上多出一堆噪音。
                         const max = this.numOrNull(t.maxTokens);
@@ -12238,8 +12304,8 @@
                     }
 
                     // 单候选沿用 provider/model 写法，避免把用户配置擅自改成 targets 形态
-                    // disableStream 只有候选级字段，不能折进路由层；启用时必须保留 targets。
-                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody && !targets[0].disableStream;
+                    // disableStream / maxReasoningEffort 只有候选级字段，不能折进路由层；启用时必须保留 targets。
+                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody && !targets[0].disableStream && !targets[0].maxReasoningEffort;
                     const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
@@ -13234,6 +13300,7 @@
                     let n = 0;
                     if (src.format) n++;
                     if (src.disableStream === true) n++;
+                    if (src.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(src.localRetry)) n++;
                     if (src.timeoutMode) n++;
                     if (this.numOrNull(src.maxTokens) !== null) n++;
@@ -13249,6 +13316,7 @@
                     const parts = [];
                     if (src.format) parts.push(`协议: ${src.format}`);
                     if (src.disableStream === true) parts.push('上游强制非流式');
+                    if (src.maxReasoningEffort) parts.push(`思考上限: ${src.maxReasoningEffort}`);
                     const retry = src.localRetry;
                     if (this.localRetryHasValue(retry)) {
                         const rParts = [];
@@ -13280,6 +13348,7 @@
                         inheritProviderHeaders: p.inheritProviderHeaders === true,
                         inheritProviderBody: p.inheritProviderBody === true,
                         disableStream: p.disableStream === true,
+                        maxReasoningEffort: (p.maxReasoningEffort || '').trim(),
                         localRetry: {
                             mode: p.localRetry?.mode || '',
                             maxRetries: this.numOrNull(p.localRetry?.maxRetries),
@@ -13333,6 +13402,7 @@
                             inheritProviderHeaders: false,
                             inheritProviderBody: false,
                             disableStream: false,
+                            maxReasoningEffort: '',
                             localRetry: { mode: '', maxRetries: null, intervalMs: null }
                         };
                     } else {
@@ -13346,6 +13416,7 @@
                             inheritProviderHeaders: target.inheritProviderHeaders === true,
                             inheritProviderBody: target.inheritProviderBody === true,
                             disableStream: target.disableStream === true,
+                            maxReasoningEffort: target.maxReasoningEffort || '',
                             localRetry: this.localRetryForm(target.localRetry, true)
                         };
                     }
@@ -13388,6 +13459,7 @@
                         inheritProviderHeaders: false,
                         inheritProviderBody: false,
                         disableStream: false,
+                        maxReasoningEffort: '',
                         localRetry: { mode: '', maxRetries: null, intervalMs: null },
                         pos: lastPos
                     };
@@ -13619,6 +13691,7 @@
                     const inheritHeaders = crossFormat && p.inheritProviderHeaders === true;
                     const inheritBody = crossFormat && p.inheritProviderBody === true;
                     const disableStream = !formatInfo.oauth && p.disableStream === true;
+                    const maxReasoningEffort = (p.maxReasoningEffort || '').trim();
                     const nextLocalRetry = this.localRetryPayload({
                         mode: p.localRetry?.mode || '',
                         maxRetries,
@@ -13635,6 +13708,7 @@
                         if (inheritHeaders) added.inheritProviderHeaders = true;
                         if (inheritBody) added.inheritProviderBody = true;
                         if (disableStream) added.disableStream = true;
+                        if (maxReasoningEffort) added.maxReasoningEffort = maxReasoningEffort;
                         if (nextLocalRetry) added.localRetry = nextLocalRetry;
                         existingTargets.push(added);
                         route.targets = existingTargets;
@@ -13642,18 +13716,19 @@
                         delete route.model;
                         if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
                     } else if (this.isFlatSingleRoute(route)) {
-                        if (!format && !inheritHeaders && !inheritBody && !disableStream) {
+                        if (!format && !inheritHeaders && !inheritBody && !disableStream && !maxReasoningEffort) {
                             route.provider = provider;
                             route.model = model;
                             if (nextLocalRetry) route.localRetry = nextLocalRetry;
                             else delete route.localRetry;
                         } else {
-                            // 候选级协议或非流式覆盖不能落在路由层，升格为 targets 防止丢失。
+                            // 候选级协议、非流式或思考上限覆盖不能落在路由层，升格为 targets 防止丢失。
                             const upgraded = { provider, model };
                             if (format) upgraded.format = format;
                             if (inheritHeaders) upgraded.inheritProviderHeaders = true;
                             if (inheritBody) upgraded.inheritProviderBody = true;
                             if (disableStream) upgraded.disableStream = true;
+                            if (maxReasoningEffort) upgraded.maxReasoningEffort = maxReasoningEffort;
                             if (nextLocalRetry) upgraded.localRetry = nextLocalRetry;
                             route.targets = [upgraded];
                             delete route.provider;
@@ -13676,6 +13751,8 @@
                         else delete target.inheritProviderBody;
                         if (disableStream) target.disableStream = true;
                         else delete target.disableStream;
+                        if (maxReasoningEffort) target.maxReasoningEffort = maxReasoningEffort;
+                        else delete target.maxReasoningEffort;
                         if (nextLocalRetry) target.localRetry = nextLocalRetry;
                         else delete target.localRetry;
                     }

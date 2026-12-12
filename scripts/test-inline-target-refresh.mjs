@@ -257,6 +257,48 @@ test('非流式界面绑定双入口开关与 OAuth 禁用状态，并提供候�
     assert.match(template, /客户端请求流式时仍合成为 SSE 回写/);
 });
 
+test('思考强度上限在 Provider 与 Target 上规范化、预览、保存与快捷编辑均生效', async () => {
+    await withCandidatePopover(async (app) => {
+        app.config = app.normalizeConfig({
+            providers: { p: { baseUrl: 'https://example.invalid', format: 'openai-responses', maxReasoningEffort: 'high' } },
+            routes: [{ match: '*', targets: [{ provider: 'p', model: 'm', maxReasoningEffort: 'medium' }] }]
+        });
+        assert.equal(app.config.providers.p.maxReasoningEffort, 'high');
+        assert.equal(app.config.routes[0].targets[0].maxReasoningEffort, 'medium');
+        assert.equal(app.configPayload().providers.p.maxReasoningEffort, 'high');
+        assert.equal(app.configPayload().routes[0].targets[0].maxReasoningEffort, 'medium');
+        assert.match(app.providersYaml(), /maxReasoningEffort: high/);
+        assert.match(app.routesYaml(), /maxReasoningEffort: medium/);
+
+        app.editRoute(0);
+        assert.equal(app.routeForm.targets[0].maxReasoningEffort, 'medium');
+        assert.equal(app.targetLimitCount(0), 1);
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets.length, 1, '设置思考强度上限的单候选不应被扁平化');
+        assert.equal(app.config.routes[0].targets[0].maxReasoningEffort, 'medium');
+
+        app.editRoute(0);
+        app.routeForm.targets[0].maxReasoningEffort = '';
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets, undefined, '清空后恢复扁平单候选');
+        assert.doesNotMatch(app.routesYaml(), /maxReasoningEffort:/);
+
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.maxReasoningEffort, '');
+        app.candidatePopover.maxReasoningEffort = 'high';
+        assert.equal(app.candidatePopoverDirty(), true);
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].maxReasoningEffort, 'high');
+        assert.match(app.routeListTargetOverrideTitle(app.config.routes[0], 0), /思考上限: high/);
+
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.maxReasoningEffort, 'high');
+        app.candidatePopover.maxReasoningEffort = '';
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].maxReasoningEffort, undefined);
+    });
+});
+
 test('OAuth 候选拒绝非 Responses 协议，不静默清除覆盖', async () => {
     const app = createApp();
     app.config = app.normalizeConfig({ providers: { p: { format: 'openai-responses', authType: 'chatgptOAuth' } },

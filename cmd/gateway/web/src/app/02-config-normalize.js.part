@@ -36,6 +36,7 @@
                             maxTokens: pick(p, 'maxTokens', 'MaxTokens') ?? null,
                             // contextWindow 同样是 *int：null 表示不启用窗口预算裁决。
                             contextWindow: pick(p, 'contextWindow', 'ContextWindow') ?? null,
+                            maxReasoningEffort: pick(p, 'maxReasoningEffort', 'MaxReasoningEffort') || '',
                             // localRetry 逐字段保留 null 与显式 0；空对象归一为 undefined，保存时整体省略。
                             localRetry: this.normalizeLocalRetry(pick(p, 'localRetry', 'LocalRetry')),
                             // userAgent 必须读出来，理由同下面 route.strategy 那条：
@@ -101,6 +102,8 @@
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
                                 if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
+                                const targetMaxEffort = pick(t, 'maxReasoningEffort', 'MaxReasoningEffort');
+                                if (targetMaxEffort) tgt.maxReasoningEffort = targetMaxEffort;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
                                 if (targetTimeoutMode) tgt.timeoutMode = targetTimeoutMode;
                                 const tMax = pick(t, 'maxTokens', 'MaxTokens') ?? null;

@@ -466,6 +466,28 @@ func TestMatchRouteDisableStream(t *testing.T) {
 	}
 }
 
+func TestMatchRouteMaxReasoningEffortPriority(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Providers["alpha"].MaxReasoningEffort = "high"
+	cfg.Routes = []config.Route{{Match: "*", Targets: []config.Target{
+		{Provider: "alpha", Model: "a", MaxReasoningEffort: "medium"},
+		{Provider: "alpha", Model: "b"},
+	}}}
+	matched := MatchRoute("requested", cfg)
+	if matched == nil || len(matched.Candidates) != 2 {
+		t.Fatalf("期望命中 2 个候选: %#v", matched)
+	}
+	if got := matched.Candidates[0].MaxReasoningEffort; got != "medium" {
+		t.Fatalf("候选 0 应由 target 覆盖为 medium，实际 = %q", got)
+	}
+	if got := matched.Candidates[1].MaxReasoningEffort; got != "high" {
+		t.Fatalf("候选 1 应继承 provider 的 high，实际 = %q", got)
+	}
+	if got := CandidateForProvider(cfg.Providers["alpha"], "a").MaxReasoningEffort; got != "high" {
+		t.Fatalf("Provider 隔离调试应继承 provider 的 high，实际 = %q", got)
+	}
+}
+
 func TestMatchRouteExtraBodyNilWhenUnset(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Routes = []config.Route{{Match: "*", Provider: "alpha", Model: "upstream"}}
