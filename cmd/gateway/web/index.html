@@ -538,6 +538,9 @@
                                                                           x-text="target.model || '(沿用)'"></span>
                                                                 </template>
                                                                 <span x-show="target.format && !isInlineModel(index, ti)" x-cloak class="text-xs text-cyan" x-text="target.format" title="候选上游协议覆盖"></span>
+                                                                <span x-show="target.disableStream === true && !isInlineModel(index, ti)" x-cloak
+                                                                      class="rounded bg-white/[.08] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
+                                                                      title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
 
                                                                 <!-- 模型就地编辑态 -->
                                                                 <template x-if="isInlineModel(index, ti)">
@@ -598,9 +601,6 @@
                                                                     <span class="material-symbols-outlined text-[13px] leading-none" aria-hidden="true">close</span>
                                                                 </button>
                                                             </div>
-                                                            <span x-show="target.disableStream === true" x-cloak
-                                                                  class="tag bg-white/[.05] text-muted"
-                                                                  title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
                                                             <span x-show="routeTargetStatus(target.provider).breakerActive" x-cloak
                                                                   class="rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none"
                                                                   :class="routeTargetStatus(target.provider).breakerClass"
@@ -5976,8 +5976,8 @@
                     { id: 'monitor', label: '监控仪表盘', icon: 'monitoring', fillIcon: false },
                     { id: 'providers', label: '提供商', icon: 'dns', fillIcon: true },
                     { id: 'routes', label: '路由', icon: 'alt_route', fillIcon: true },
-                    { id: 'debug', label: '调试', icon: 'bolt', fillIcon: false },
                     { id: 'logs', label: '请求日志', icon: 'receipt_long', fillIcon: false },
+                    { id: 'debug', label: '调试', icon: 'bolt', fillIcon: false },
                     { id: 'settings', label: '全局设置', icon: 'tune', fillIcon: true }
                 ],
                 editMode: 'visual',

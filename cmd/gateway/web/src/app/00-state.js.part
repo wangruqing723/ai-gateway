@@ -18,8 +18,8 @@
                     { id: 'monitor', label: '监控仪表盘', icon: 'monitoring', fillIcon: false },
                     { id: 'providers', label: '提供商', icon: 'dns', fillIcon: true },
                     { id: 'routes', label: '路由', icon: 'alt_route', fillIcon: true },
-                    { id: 'debug', label: '调试', icon: 'bolt', fillIcon: false },
                     { id: 'logs', label: '请求日志', icon: 'receipt_long', fillIcon: false },
+                    { id: 'debug', label: '调试', icon: 'bolt', fillIcon: false },
                     { id: 'settings', label: '全局设置', icon: 'tune', fillIcon: true }
                 ],
                 editMode: 'visual',
