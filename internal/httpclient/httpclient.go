@@ -3,6 +3,7 @@ package httpclient
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -72,12 +73,20 @@ func (p *Pool) Reconcile(active map[string]struct{}) {
 }
 
 func newClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	// 自建 Transport 的零值不会继承 http.DefaultTransport 的底层保护：缺 DialContext
+	// 就没有建连超时，缺 TLSHandshakeTimeout 时 TLS 握手可能永久挂住。显式补齐
+	// 标准库默认参数；设置 DialContext 后必须同时打开 ForceAttemptHTTP2，
+	// 否则 HTTP/2 自动协商会被意外关闭。
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:               proxy,
-			MaxIdleConns:        200,
-			MaxIdleConnsPerHost: 100,
-			IdleConnTimeout:     90 * time.Second,
+			Proxy:                 proxy,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			MaxIdleConns:          200,
+			MaxIdleConnsPerHost:   100,
+			IdleConnTimeout:       90 * time.Second,
 		},
 	}
 }

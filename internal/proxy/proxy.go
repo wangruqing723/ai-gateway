@@ -32,13 +32,16 @@ const (
 	// maxObservedErrorBodyBytes 限制写入请求日志的上游错误正文。实际回传仍沿用
 	// maxErrorBodyBytes 的既有保护上限，观测能力不能扩大内存或泄露风险。
 	maxObservedErrorBodyBytes = 8 << 10
-	// observedErrorBodyTimeout 限制即将放弃的候选采集错误正文和 drain 的时间，
-	// 不能让诊断信息读取占用下一次故障转移的时间预算。
-	observedErrorBodyTimeout = 100 * time.Millisecond
-	maxSSEEventBytes         = 8 << 20
+	maxSSEEventBytes          = 8 << 20
 	// maxDrainBytes 放弃尝试时最多 drain 的响应体字节数，用于保住连接复用。
 	maxDrainBytes = 64 << 10
 )
+
+// observedErrorBodyTimeout 限制即将放弃的候选采集错误正文和 drain 的时间。
+// 跨国链路或分包传输的错误正文常晚于毫秒级到达，100ms 会把真实报错误判成
+// 「上游未提供正文」；放宽到 1 秒仍在故障转移的时间预算内。声明成变量便于
+// 单测用短超时快速覆盖超时分支。
+var observedErrorBodyTimeout = 1000 * time.Millisecond
 
 var (
 	errResponseBodyTooLarge  = errors.New("上游响应体超过大小限制")
@@ -188,13 +191,23 @@ func recordUpstreamHeaders(opts *Options, resp *http.Response) {
 }
 
 func recordErrorBody(opts *Options, body string, truncated bool) {
+	recordErrorBodyWithState(opts, body, truncated, false)
+}
+
+// recordErrorBodyWithState 记录上游错误正文，并区分「上游确实没给正文」与
+// 「读取超时/读错导致没采集到」。此前两者都落成 not_provided，掩盖了真实失败原因。
+func recordErrorBodyWithState(opts *Options, body string, truncated, captureFailed bool) {
 	body = SanitizeDiagnostic(body, diagnosticSecrets(opts)...)
 	if opts.OnErrorBody != nil {
 		opts.OnErrorBody(body, truncated)
 	}
 	d := ErrorDiagnostic{Source: "upstream", Category: "upstream_http_error", Body: body, Truncated: truncated}
 	if body == "" {
-		d.BodyState = "not_provided"
+		if captureFailed {
+			d.BodyState = "not_captured"
+		} else {
+			d.BodyState = "not_provided"
+		}
 	}
 	var data map[string]any
 	if json.Unmarshal([]byte(body), &data) == nil {
@@ -343,19 +356,33 @@ func truncateUTF8(value string, limit int) string {
 }
 
 // readObservedErrorBody 读取即将放弃的候选的短错误正文，并在同一短计时器内 drain。
-// 计时器取消请求上下文以打断卡住的读取；正常完成时仍会 drain 以保持连接复用。
-func readObservedErrorBody(cancel context.CancelFunc, resp *http.Response, secrets ...string) (string, bool) {
+// 计时器取消请求上下文以打断卡住的读取；只有正常读完才 drain 以保持连接复用，
+// 超时或读错时连接已不可信，跳过 drain 交给调用方的 defer resp.Body.Close()。
+//
+// captureFailed 表示读取超时或读错，用于把空正文标成 not_captured 而不是
+// not_provided；正文只读到一部分时同时把 truncated 置为 true。
+func readObservedErrorBody(cancel context.CancelFunc, resp *http.Response, secrets ...string) (observed string, truncated bool, captureFailed bool) {
+	var timedOut atomic.Bool
 	timerDone := make(chan struct{})
 	timer := time.AfterFunc(observedErrorBodyTimeout, func() {
+		timedOut.Store(true)
 		cancel()
 		close(timerDone)
 	})
-	_, observed, truncated, _ := readErrorBody(resp.Body, maxObservedErrorBodyBytes, secrets...)
-	drainBody(resp)
+	_, observed, truncated, readErr := readErrorBody(resp.Body, maxObservedErrorBodyBytes, secrets...)
+	if readErr == nil && !timedOut.Load() {
+		drainBody(resp)
+	}
 	if !timer.Stop() {
 		<-timerDone
 	}
-	return observed, truncated
+	if timedOut.Load() || (readErr != nil && !errors.Is(readErr, errResponseBodyTooLarge)) {
+		captureFailed = true
+	}
+	if captureFailed && observed != "" {
+		truncated = true
+	}
+	return observed, truncated, captureFailed
 }
 
 // readStreamErrorBody 为“已拿到流响应头、且必须回传错误正文”的阶段保留活跃超时。
@@ -546,7 +573,9 @@ func Forward(opts *Options) (resultErr error) {
 			// 此处尚未向客户端写入任何字节，可安全放弃本次尝试交给调用方换候选。
 			retryErr := err
 			if isHeaderTimeout {
-				retryErr = fmt.Errorf("%w: %v", ErrStreamHeaderTimeout, err)
+				// 双 %w：既满足 errors.Is(ErrStreamHeaderTimeout) 供转移与终态分类，
+				// 又保留 errors.Is(context.DeadlineExceeded) 的既有语义。
+				retryErr = fmt.Errorf("%w: %w", ErrStreamHeaderTimeout, err)
 			}
 			if abandonAttempt(opts, 0, 0, retryErr) {
 				return ErrAttemptAbandoned
@@ -554,11 +583,11 @@ func Forward(opts *Options) (resultErr error) {
 			if isHeaderTimeout {
 				markResponseStarted(opts)
 				writeJSONError(opts.ClientRes, http.StatusGatewayTimeout, "timeout_error", fmt.Sprintf("上游响应头超时 (%d秒)", headerTimeoutMs/1000))
-				return err
+				return retryErr
 			}
 			markResponseStarted(opts)
 			writeJSONError(opts.ClientRes, http.StatusBadGateway, "proxy_error", err.Error())
-			return err
+			return retryErr
 		}
 		defer resp.Body.Close()
 
@@ -567,12 +596,12 @@ func Forward(opts *Options) (resultErr error) {
 		if resp.StatusCode >= 400 {
 			opts.Log("← HTTP %d [%dms]", resp.StatusCode, elapsed)
 			if abandonAttempt(opts, resp.StatusCode, parseRetryAfter(resp.Header, time.Now()), nil) {
-				observed, truncated := readObservedErrorBody(cancel, resp, diagnosticSecrets(opts)...)
-				recordErrorBody(opts, observed, truncated)
+				observed, truncated, captureFailed := readObservedErrorBody(cancel, resp, diagnosticSecrets(opts)...)
+				recordErrorBodyWithState(opts, observed, truncated, captureFailed)
 				return ErrAttemptAbandoned
 			}
 			raw, observed, truncated, readErr := readStreamErrorBody(ctx, cancel, resp.Body, opts, maxErrorBodyBytes)
-			recordErrorBody(opts, observed, truncated)
+			recordErrorBodyWithState(opts, observed, truncated, readErr != nil && !errors.Is(readErr, errResponseBodyTooLarge))
 			drainBody(resp)
 			return handleStreamErrorPayload(ctx, resp.StatusCode, raw, readErr, opts)
 		}
@@ -614,7 +643,8 @@ func Forward(opts *Options) (resultErr error) {
 		isTimeout := errors.Is(err, context.DeadlineExceeded)
 		retryErr := err
 		if isTimeout {
-			retryErr = fmt.Errorf("%w: %v", ErrRequestTimeout, err)
+			// 双 %w：同时保留 ErrRequestTimeout 与 context.DeadlineExceeded。
+			retryErr = fmt.Errorf("%w: %w", ErrRequestTimeout, err)
 		}
 		if abandonAttempt(opts, 0, 0, retryErr) {
 			return ErrAttemptAbandoned
@@ -622,11 +652,11 @@ func Forward(opts *Options) (resultErr error) {
 		if isTimeout {
 			markResponseStarted(opts)
 			writeJSONError(opts.ClientRes, http.StatusGatewayTimeout, "timeout_error", fmt.Sprintf("上游请求超时 (%d秒)", opts.TimeoutMs/1000))
-			return err
+			return retryErr
 		}
 		markResponseStarted(opts)
 		writeJSONError(opts.ClientRes, http.StatusBadGateway, "proxy_error", err.Error())
-		return err
+		return retryErr
 	}
 	defer resp.Body.Close()
 
@@ -635,12 +665,12 @@ func Forward(opts *Options) (resultErr error) {
 	if resp.StatusCode >= 400 {
 		opts.Log("← HTTP %d [%dms]", resp.StatusCode, elapsed)
 		if abandonAttempt(opts, resp.StatusCode, parseRetryAfter(resp.Header, time.Now()), nil) {
-			observed, truncated := readObservedErrorBody(cancel2, resp, diagnosticSecrets(opts)...)
-			recordErrorBody(opts, observed, truncated)
+			observed, truncated, captureFailed := readObservedErrorBody(cancel2, resp, diagnosticSecrets(opts)...)
+			recordErrorBodyWithState(opts, observed, truncated, captureFailed)
 			return ErrAttemptAbandoned
 		}
 		raw, observed, truncated, readErr := readErrorBody(resp.Body, maxErrorBodyBytes, diagnosticSecrets(opts)...)
-		recordErrorBody(opts, observed, truncated)
+		recordErrorBodyWithState(opts, observed, truncated, readErr != nil && !errors.Is(readErr, errResponseBodyTooLarge))
 		drainBody(resp)
 		return handleErrorPayload(ctx, resp.StatusCode, raw, readErr, opts)
 	}

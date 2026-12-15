@@ -111,6 +111,11 @@ func TestForwardStreamErrorBodyTimeout(t *testing.T) {
 }
 
 func TestForwardAbandonsStalledErrorBodyAfterShortObservation(t *testing.T) {
+	// 采集窗口默认放宽到 1s，这里用短超时覆盖「不能等满上游活跃超时」这条断言。
+	oldTimeout := observedErrorBodyTimeout
+	observedErrorBodyTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { observedErrorBodyTimeout = oldTimeout })
+
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		w.(http.Flusher).Flush()

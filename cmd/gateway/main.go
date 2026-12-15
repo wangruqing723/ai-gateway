@@ -2394,6 +2394,10 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		headersReceived bool
 		// errorBody 是脱敏后的上游错误正文，用于识别账户级额度耗尽。
 		errorBody string
+		// abandonErr 记录被转移/本地重试尝试的底层错误。传输错误与超时在
+		// Forward 返回后只剩 ErrAttemptAbandoned，不回填就永远看不到 EOF、
+		// connection reset、context deadline exceeded 等排障信息。
+		abandonErr error
 	)
 	opts := &proxy.Options{
 		ClientReq:                  r,
@@ -2494,6 +2498,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 					abandonKeySwitch = true
 					abandonRetryAfter = retryAfter
 					abandonStatus = upstreamCode
+					abandonErr = err
 					return true
 				}
 			}
@@ -2515,6 +2520,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			abandonFree = decision.freeAttempt
 			abandonRetryAfter = retryAfter
 			abandonStatus = upstreamCode
+			abandonErr = err
 			return true
 		}
 	}
@@ -2529,7 +2535,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			return
 		}
 		secrets := []string{p.APIKey, oauthAccessToken, r.Header.Get("x-api-key"), r.Header.Get("x-goog-api-key"), clientToken}
-		in.detail.Error = proxy.SanitizeDiagnostic(in.detail.Error, secrets...)
+		in.detail.Error = truncateDiagnosticText(proxy.SanitizeDiagnostic(in.detail.Error, secrets...), maxAttemptErrorBytes)
 		in.reqLog.Error = proxy.SanitizeDiagnostic(in.reqLog.Error, secrets...)
 		if in.detail.ErrorSource == "client" {
 			in.detail.Error = "客户端中断"
@@ -2562,6 +2568,15 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			}
 			in.detail.Reason = reason
 			in.detail.FreeAttempt = abandonFree
+			// 只在还没有任何错误摘要时补写底层错误。流内上游错误已由
+			// UpstreamErrorMessage 与 ErrorBody 承载，不能再把 UpstreamStreamError
+			// 的格式化文本塞进来重复展示。
+			if in.detail.Error == "" && abandonErr != nil {
+				var streamErr *proxy.UpstreamStreamError
+				if !errors.As(abandonErr, &streamErr) {
+					in.detail.Error = abandonErr.Error()
+				}
+			}
 		}
 		// 被转移的 4xx/5xx 同样要抓取转发请求体：排查「哪个字段触发上游拒绝」
 		// 只需要这个。终态分支（下面的 upstreamStatus >= 400）抓不到这里，因为
@@ -2743,6 +2758,18 @@ func attemptTrail(provider string, ticket *keypool.Ticket, status int, reason st
 		return provider + ":" + reason
 	}
 	return fmt.Sprintf("%s:%d", provider, status)
+}
+
+// maxAttemptErrorBytes 限制尝试明细里本地错误摘要的长度，避免极端底层错误
+// 信息膨胀内存日志；截断保持完整 UTF-8。
+const maxAttemptErrorBytes = 512
+
+// truncateDiagnosticText 按字节上限截断诊断文本，并移除截断处不完整的 UTF-8 序列。
+func truncateDiagnosticText(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	return strings.ToValidUTF8(value[:limit], "")
 }
 
 func setAttemptBuildError(detail *metrics.AttemptDetail, err error) {

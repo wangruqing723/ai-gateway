@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -234,8 +235,15 @@ func classifyDiagnosticError(opts *Options, err error) {
 		return
 	}
 	source, category := "transport", "transport_error"
-	if errors.Is(err, ErrConversion) {
+	switch {
+	case errors.Is(err, ErrConversion):
 		source, category = "unknown", "response_conversion_error"
+	case errors.Is(err, ErrStreamHeaderTimeout):
+		// 与 cmd/gateway 的 attemptFailureReason 命名对齐：响应头超时单独成类，
+		// 不再和连接错误混记为 transport_error。
+		category = "header_timeout"
+	case errors.Is(err, ErrRequestTimeout) || errors.Is(err, context.DeadlineExceeded):
+		category = "timeout"
 	}
 	reportDiagnostic(opts, ErrorDiagnostic{Source: source, Category: category})
 }

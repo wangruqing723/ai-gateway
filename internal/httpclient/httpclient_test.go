@@ -1,8 +1,10 @@
 package httpclient
 
 import (
+	"net/http"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestPoolForCachesNormalizedProxy(t *testing.T) {
@@ -96,4 +98,45 @@ func TestPoolForConcurrent(t *testing.T) {
 			t.Fatal("并发 For 返回了不同 client")
 		}
 	}
+}
+
+// assertHardenedTransport 校验自定义 Transport 补齐了标准库默认的底层保护，
+// 并保留既有连接池参数。
+func assertHardenedTransport(t *testing.T, client *http.Client) *http.Transport {
+	t.Helper()
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport 类型 = %T, want *http.Transport", client.Transport)
+	}
+	if transport.DialContext == nil {
+		t.Fatal("DialContext 为空：缺少建连超时保护")
+	}
+	if !transport.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 未开启：显式 DialContext 会关闭 HTTP/2 自动协商")
+	}
+	if transport.TLSHandshakeTimeout != 10*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %s, want 10s", transport.TLSHandshakeTimeout)
+	}
+	if transport.ExpectContinueTimeout != time.Second {
+		t.Fatalf("ExpectContinueTimeout = %s, want 1s", transport.ExpectContinueTimeout)
+	}
+	if transport.MaxIdleConns != 200 || transport.MaxIdleConnsPerHost != 100 || transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("连接池参数被改动：maxIdle=%d perHost=%d idleTimeout=%s", transport.MaxIdleConns, transport.MaxIdleConnsPerHost, transport.IdleConnTimeout)
+	}
+	if transport.Proxy == nil {
+		t.Fatal("Proxy 为空：代理选择语义被破坏")
+	}
+	return transport
+}
+
+func TestDefaultTransportHardened(t *testing.T) {
+	assertHardenedTransport(t, NewPool().Default())
+}
+
+func TestProxyTransportHardened(t *testing.T) {
+	client, err := NewPool().For("http://proxy.example.com:7890")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHardenedTransport(t, client)
 }
