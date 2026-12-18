@@ -163,7 +163,7 @@ providers:
 
 ```bash
 node scripts/verify-provider-route-transfer.cjs
-docker exec ai-gateway-dev-verify go test ./cmd/gateway -run TestConfigTransferSmokeLocalHTTP -count=1 -v
+go test ./cmd/gateway -run TestConfigTransferSmokeLocalHTTP -count=1 -v
 ```
 
 ### 全局默认请求扩展与 User-Agent
@@ -203,18 +203,23 @@ Provider 的 `userAgent` 仍同时作用于模型列表查询（`GET /api/provid
 
 ## 本地开发
 
+开发、编译、测试与竞态检测直接使用本机 Go 工具链（Go 1.27）。如访问官方模块代理超时，可先执行一次 `go env -w GOPROXY=https://goproxy.cn,direct`：
+
 ```bash
 go run ./cmd/gateway
 CGO_ENABLED=0 go build -o ai-gateway ./cmd/gateway
 go vet ./...
+gofmt -w ./cmd ./internal
 go test ./...
+go test -race ./...
+go run ./cmd/webbuild -check
 ```
 
 仓库测试覆盖 converter、queue、proxy、vision、config、metrics、Provider 健康检测和 `cmd/gateway` HTTP 边界。新增行为仍应优先补 table-driven 回归测试。
 
-### Docker 内验证
+### 无本机 Go 环境时的 Docker 验证（备选）
 
-本项目 Go 开发验证优先在 Docker 容器中执行。运行镜像是 distroless，不含 Go 工具链；格式化、测试、vet 使用 `golang:1.27-alpine` 临时容器，容器名固定为 `ai-gateway-dev-verify`：
+如果开发机未安装 Go，可使用 `golang:1.27-alpine` 临时容器执行常规检查（容器名固定为 `ai-gateway-dev-verify`；运行镜像为 distroless，不含 Go 工具链）：
 
 ```bash
 docker run --pull never --rm --name ai-gateway-dev-verify \

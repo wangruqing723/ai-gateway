@@ -92,7 +92,7 @@ This file provides guidance to AI coding assistants (Claude Code, Codex, and oth
 - 首次委托前展示 `TASKS.md` 摘要并**等用户明确确认**，才用 `/codex:rescue` 委托；续做时用户说「继续」即视为确认（仍须先 `/codex:setup`）。
 - 委托 prompt 开头必须写：`[DELEGATED] 你是被委托的实现方，规划已完成，直接按 TASKS.md 实现，勿反问协作模式、勿重新规划`。漏写会被反问卡住。
 - 验收通过的条目由 Claude 在 `TASKS.md` 勾选（续做时据此判断剩余条目）。
-- **验收不信自述，只信实跑输出**：Codex 自报「测试全绿」不作为验收依据，Claude 必须自己在容器内跑一遍并贴出完整输出。改了 `cmd/gateway/web/src/` 的任务，还要单独确认 `webbuild -check` exit=0 —— 已连续两轮出现「改了前端源码、忘了重建 `index.html` 产物」却自报全绿的情况，`TestRepoArtifactMatchesSources` 会失败但不会被自述暴露。
+- **验收不信自述，只信实跑输出**：Codex 自报「测试全绿」不作为验收依据，Claude 必须自己在本机直接用 Go 工具链实跑一遍并贴出完整输出。改了 `cmd/gateway/web/src/` 的任务，还要单独确认 `webbuild -check` exit=0 —— 已连续两轮出现「改了前端源码、忘了重建 `index.html` 产物」却自报全绿的情况，`TestRepoArtifactMatchesSources` 会失败但不会被自述暴露。
 - 默认**不自动提交**；Codex 产出后走全局「提交确认」规则，由用户拍板 `git commit`。
 - 未用 worktree 时提交即止，不 cherry-pick / merge / push（详见全局「开发与提交规范」）。
 
@@ -131,34 +131,26 @@ Go 源码注释、日志、README 主要使用中文；新增说明请保持这�
 
 ## Build, Test, and Development Commands
 
-本项目 Go 开发验证必须优先在 Docker 容器内执行；不要因为宿主机缺少 `go`/`gofmt` 就判定无法验证。验证容器名固定使用 `ai-gateway-dev-verify`，避免与正式服务容器混淆。运行服务镜像是 distroless，不含 Go 工具链；格式化、测试和 vet 应使用 `golang:1.27-alpine` 临时容器运行，例如：
+本项目日常 Go 编译、格式化、测试、竞态检测与 `webbuild` 校验直接使用本机 Go 工具链（Go 1.27，本机已配置 `GOPROXY=https://goproxy.cn,direct` 且自带 C 编译器可运行 `-race`），无需再通过 Docker 容器执行：
 
 ```bash
-docker run --pull never --rm --name ai-gateway-dev-verify -v "$PWD":/work -w /work golang:1.27-alpine go test ./...
-docker run --pull never --rm --name ai-gateway-dev-verify -v "$PWD":/work -w /work golang:1.27-alpine gofmt -w ./cmd ./internal
-docker run --pull never --rm --name ai-gateway-dev-verify -v "$PWD":/work -w /work golang:1.27-alpine go vet ./...
-```
-
-race 检测需使用 Debian 版镜像（预装 gcc）：
-
-```bash
-docker run --pull never --rm --name ai-gateway-dev-verify -v "$PWD":/work -w /work golang:1.27 go test -race ./...
-```
-
-`golang:1.27-alpine` 没有 gcc；临时从 alpine 源安装 `gcc`/`musl-dev` 曾两次分别卡住
-18 分钟和 17 分钟。其余检查继续使用 Alpine 镜像，以保持镜像体积小、启动快。
-
-```bash
-go run ./cmd/gateway
-CGO_ENABLED=0 go build -o ai-gateway ./cmd/gateway
+go test ./...
+go test -race ./...
 go vet ./...
 gofmt -w ./cmd ./internal
-go test ./...
+go run ./cmd/webbuild -check
+go run ./cmd/gateway
+CGO_ENABLED=0 go build -o ai-gateway ./cmd/gateway
+```
+
+仅在未安装本机 Go 的环境中才回退到 Docker 临时容器（容器名固定 `ai-gateway-dev-verify`，`golang:1.27-alpine` 用于常规检查，`golang:1.27` 用于 `-race`；`golang:1.27-alpine` 无 gcc，切勿在容器内临时安装 `gcc`/`musl-dev`）。
+
+Go 静态构建必须设置 `CGO_ENABLED=0`，以保持 distroless 镜像和纯 Go SQLite 驱动兼容。如需容器运行或打包：
+
+```bash
 docker build -t ai-gateway:go .
 docker compose up -d
 ```
-
-Go 静态构建必须设置 `CGO_ENABLED=0`，以保持 distroless 镜像和纯 Go SQLite 驱动兼容。
 
 ## Coding Style & Naming Conventions
 
