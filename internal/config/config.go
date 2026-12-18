@@ -70,7 +70,7 @@ const (
 	// 名称多为中文，按字节算一个汉字占 3 字节，100 字节只剩 33 个汉字可用。
 	// 名称会进日志、响应头 x-ai-gateway-provider 和前端表格，需要有个上限。
 	maxProviderNameRunes = 100
-	maxProviderKeys      = 10
+	maxProviderKeys      = 100
 	maxProviderKeyID     = 32
 	maxProviderKeyName   = 64
 	maxKeyCooldownMs     = 86_400_000

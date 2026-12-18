@@ -1417,8 +1417,8 @@
 
                 addProviderKey() {
                     if (!Array.isArray(this.providerForm.apiKeys)) this.providerForm.apiKeys = [];
-                    if (this.providerForm.apiKeys.length >= 10) {
-                        this.showStatus('每个 Provider 最多 10 个密钥', 'error');
+                    if (this.providerForm.apiKeys.length >= 100) {
+                        this.showStatus('每个 Provider 最多 100 个密钥', 'error');
                         return;
                     }
                     this.providerForm.keyListMode = true;
