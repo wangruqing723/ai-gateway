@@ -71,6 +71,7 @@ const (
 	// 名称会进日志、响应头 x-ai-gateway-provider 和前端表格，需要有个上限。
 	maxProviderNameRunes = 100
 	maxProviderKeys      = 100
+	maxProviderAccounts  = 100
 	maxProviderKeyID     = 32
 	maxProviderKeyName   = 64
 	maxKeyCooldownMs     = 86_400_000
@@ -218,7 +219,8 @@ type Provider struct {
 	KeyCooldown   *KeyCooldown     `yaml:"keyCooldown,omitempty" json:"keyCooldown,omitempty"`
 	Format        string           `yaml:"format" json:"format"`                           // anthropic | openai | openai-responses | gemini
 	AuthType      string           `yaml:"authType,omitempty" json:"authType,omitempty"`   // 空值使用 API Key；chatgptOAuth 使用 ChatGPT OAuth 账户
-	AccountID     string           `yaml:"accountId,omitempty" json:"accountId,omitempty"` // chatgptOAuth 账户管理器中的 ID
+	AccountID     string           `yaml:"accountId,omitempty" json:"accountId,omitempty"` // chatgptOAuth 账户管理器中的单个 ID
+	AccountIDs    []string         `yaml:"accountIds,omitempty" json:"accountIds,omitempty"`
 	UserAgent     string           `yaml:"userAgent,omitempty" json:"userAgent,omitempty"` // 上游请求 UA，留空则转发客户端值；两处 omitempty 见 validate 注释
 	Proxy         string           `yaml:"proxy,omitempty" json:"proxy,omitempty"`         // 上游代理，留空继承全局代理；两处 omitempty 理由同 userAgent
 	MaxConcurrent int              `yaml:"maxConcurrent" json:"maxConcurrent"`             // 最大并发
@@ -274,6 +276,44 @@ type Provider struct {
 	// applyDefaults 有意不物化它（理由同 OneMContext）：物化后每次 PUT 保存
 	// 都会给每个 provider 落一行 enabled: true，纯噪音。读取统一走 IsEnabled()。
 	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+}
+
+// UsesAccountList 报告 Provider 是否使用有序 ChatGPT OAuth 账户列表。
+func (p *Provider) UsesAccountList() bool { return p != nil && len(p.AccountIDs) > 0 }
+
+// BoundAccountIDs 返回 OAuth Provider 绑定的账户 ID 副本；非 OAuth Provider 返回 nil。
+func (p *Provider) BoundAccountIDs() []string {
+	if p == nil || p.AuthType != "chatgptOAuth" {
+		return nil
+	}
+	if len(p.AccountIDs) > 0 {
+		return append([]string(nil), p.AccountIDs...)
+	}
+	if p.AccountID != "" {
+		return []string{p.AccountID}
+	}
+	return nil
+}
+
+// HasBoundAccount 判断指定账户是否绑定到该 OAuth Provider。
+func (p *Provider) HasBoundAccount(id string) bool {
+	for _, bound := range p.BoundAccountIDs() {
+		if bound == id {
+			return true
+		}
+	}
+	return false
+}
+
+// PrimaryAccountID 返回 OAuth Provider 的首个绑定账户 ID，供单账户兼容路径使用。
+func (p *Provider) PrimaryAccountID() string {
+	if p == nil || p.AuthType != "chatgptOAuth" {
+		return ""
+	}
+	if len(p.AccountIDs) > 0 {
+		return p.AccountIDs[0]
+	}
+	return p.AccountID
 }
 
 // UpstreamExtras 是按上游格式追加的请求扩展。headers 和 body 均为可选的浅合并项；
@@ -831,8 +871,8 @@ type ChatGPTAccountLimits struct {
 	MaxConcurrent *int `yaml:"maxConcurrent,omitempty" json:"maxConcurrent,omitempty"`
 	// MaxPerSecond 账户级每秒最多准入请求数，0 表示不限制，与 Provider 同名字段口径一致。
 	MaxPerSecond int `yaml:"maxPerSecond,omitempty" json:"maxPerSecond,omitempty"`
-	// SharedCooldown 显式开启账户级额度冷却：上游明确报告账户用量上限时，
-	// 冷却该账户绑定的全部 Provider，直到上游给出的重置时间。默认 false。
+	// SharedCooldown 保留用于兼容旧配置解析；运行时所有 ChatGPT OAuth 账户均常开共享冷却，
+	// 此字段不再关闭冷却。
 	SharedCooldown bool `yaml:"sharedCooldown,omitempty" json:"sharedCooldown,omitempty"`
 }
 
@@ -1634,6 +1674,9 @@ func validateProvider(name string, p *Provider, validateLimits bool) error {
 		if p.AccountID != "" {
 			return fmt.Errorf("providers.%s.accountId 仅可与 authType: chatgptOAuth 一起使用", name)
 		}
+		if len(p.AccountIDs) > 0 {
+			return fmt.Errorf("providers.%s.accountIds 仅可与 authType: chatgptOAuth 一起使用", name)
+		}
 	case "chatgptOAuth":
 		if p.Format != "openai-responses" {
 			return fmt.Errorf("providers.%s.format 必须为 openai-responses 才能使用 ChatGPT OAuth", name)
@@ -1641,8 +1684,27 @@ func validateProvider(name string, p *Provider, validateLimits bool) error {
 		if p.APIKey != "" {
 			return fmt.Errorf("providers.%s 使用 ChatGPT OAuth 时不能同时配置 apiKey", name)
 		}
-		if strings.TrimSpace(p.AccountID) == "" && p.IsEnabled() {
-			return fmt.Errorf("providers.%s.accountId 不能为空，除非 Provider 已禁用", name)
+		if p.AccountID != "" && len(p.AccountIDs) > 0 {
+			return fmt.Errorf("providers.%s 不能同时配置 accountId 与 accountIds", name)
+		}
+		if len(p.AccountIDs) > maxProviderAccounts {
+			return fmt.Errorf("providers.%s.accountIds 最多 %d 个（当前 %d）", name, maxProviderAccounts, len(p.AccountIDs))
+		}
+		seenAccounts := make(map[string]struct{}, len(p.AccountIDs))
+		for index, id := range p.AccountIDs {
+			if strings.TrimSpace(id) == "" {
+				return fmt.Errorf("providers.%s.accountIds[%d] 不能为空", name, index)
+			}
+			if len(id) > 128 || id != strings.TrimSpace(id) || hasControlCharacter(id) || strings.Contains(id, "/") {
+				return fmt.Errorf("providers.%s.accountIds[%d] 格式不合法", name, index)
+			}
+			if _, exists := seenAccounts[id]; exists {
+				return fmt.Errorf("providers.%s.accountIds[%d] 重复: %s", name, index, id)
+			}
+			seenAccounts[id] = struct{}{}
+		}
+		if p.IsEnabled() && (len(p.BoundAccountIDs()) == 0 || (p.AccountID != "" && strings.TrimSpace(p.AccountID) == "")) {
+			return fmt.Errorf("providers.%s 使用 ChatGPT OAuth 时须配置 accountId 或 accountIds，除非 Provider 已禁用", name)
 		}
 		if p.BaseURL != "https://chatgpt.com/backend-api/codex" {
 			return fmt.Errorf("providers.%s.baseUrl 使用 ChatGPT OAuth 时必须为 https://chatgpt.com/backend-api/codex", name)
@@ -2098,6 +2160,7 @@ func ProviderWithInheritance(provider *Provider, format string, inheritHeaders, 
 		return nil
 	}
 	view := *provider
+	view.AccountIDs = append([]string(nil), provider.AccountIDs...)
 	if view.RuntimeSource == nil {
 		view.RuntimeSource = provider
 	}

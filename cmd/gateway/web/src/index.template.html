@@ -1090,13 +1090,9 @@
                                         <h2 class="text-lg font-bold text-white">ChatGPT 账户共享约束</h2>
                                         <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                             <span class="gw-tip-icon" aria-hidden="true">i</span>
-                                            <span class="gw-tip-body">同一 OAuth 账户绑定的全部 Provider 共用这些上限。开启共享额度冷却后，上游 429 usage_limit_reached 会按重置时间（默认 60 秒，最长 30 天）暂停该账户全部 Provider 准入，仅存于内存且可手动解除。</span>
+                                            <span class="gw-tip-body">同一 OAuth 账户绑定的全部 Provider 共用这些上限。所有 ChatGPT OAuth 账户默认常开跨 Provider 共享冷却（额度耗尽、限流、鉴权/付费拒绝或临时刷新失败自动冷却），直通模式下同样生效，可在账户管理页手动解除。</span>
                                         </span>
                                     </div>
-                                    <label class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-line bg-ink px-3 py-2">
-                                        <input autocomplete="off" type="checkbox" x-model="config.chatgptAccountLimits.sharedCooldown" data-testid="chatgpt-shared-cooldown" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
-                                        <span class="text-sm font-bold">共享额度冷却</span>
-                                    </label>
                                 </div>
                                 <div class="grid grid-cols-1 gap-4 md:grid-cols-2" :class="config.directMode ? 'opacity-55' : ''">
                                     <label class="block">
@@ -1114,7 +1110,7 @@
                                         <input autocomplete="off" type="number" min="0" max="100" x-model.number="config.chatgptAccountLimits.maxPerSecond" data-testid="chatgpt-account-max-per-second" placeholder="0 = 不限制（0–100）" class="field">
                                     </label>
                                 </div>
-                                <p x-show="config.directMode" x-cloak class="mt-2 text-xs text-amber-300">直通模式跳过本地排队，并发与速率上限不生效；共享额度冷却仍生效。</p>
+                                <p x-show="config.directMode" x-cloak class="mt-2 text-xs text-amber-300">直通模式跳过本地排队，并发与速率上限不生效；账户共享冷却仍生效。</p>
                             </section>
 
                             <!-- 后台刷新默认全部关闭；状态行来自 GET /api/chatgpt/background，读取失败或旧后端时不显示。 -->
@@ -1350,14 +1346,23 @@
                                                         </div>
                                                     </td>
                                                     <td class="px-3 py-2.5 text-center" style="overflow-wrap: anywhere">
-                                                <span x-show="provider.authType === 'chatgptOAuth'"
-                                                      class="tag" :class="providerChatGPTAccountPaused(provider) ? 'bg-warn/10 text-amber-100' : 'bg-cyan2/10 text-cyan'"
-                                                      data-testid="provider-oauth-badge"
-                                                      @mouseenter="showTip(providerChatGPTAccountPaused(provider) ? '配置启用，但绑定的 ChatGPT 账户已暂停，不参与转发' : 'ChatGPT OAuth 账户', $event)"
-                                                      @mouseleave="hideTip()"
-                                                      @focus="showTip(providerChatGPTAccountPaused(provider) ? '配置启用，但绑定的 ChatGPT 账户已暂停，不参与转发' : 'ChatGPT OAuth 账户', $event)"
-                                                      @blur="hideTip()"
-                                                      tabindex="0" x-text="providerChatGPTAccountPaused(provider) ? 'OAuth · 账户暂停' : 'OAuth'"></span>
+                                                <div x-show="provider.authType === 'chatgptOAuth'" class="flex flex-col items-center gap-1">
+                                                    <span class="tag"
+                                                          :class="providerChatGPTAccountPaused(provider) ? 'bg-warn/10 text-amber-100' : (providerChatGPTAccountSummary(provider).count === 0 ? 'bg-warn/10 text-amber-100' : 'bg-cyan2/10 text-cyan')"
+                                                          data-testid="provider-oauth-badge"
+                                                          @mouseenter="showTip(providerChatGPTAccountSummary(provider).title, $event)"
+                                                          @mouseleave="hideTip()"
+                                                          @focus="showTip(providerChatGPTAccountSummary(provider).title, $event)"
+                                                          @blur="hideTip()"
+                                                          tabindex="0"
+                                                          x-text="providerChatGPTAccountSummary(provider).count === 0 ? '未绑定账户' : (providerChatGPTAccountPaused(provider) ? 'OAuth · 账户暂停' : 'OAuth')"></span>
+                                                    <span x-show="providerChatGPTAccountSummary(provider).count > 0" class="block max-w-full truncate text-[11px] text-muted"
+                                                          :title="providerChatGPTAccountSummary(provider).title"
+                                                          x-text="providerChatGPTAccountSummary(provider).summaryText"></span>
+                                                    <span x-show="providerChatGPTAccountSummary(provider).count >= 2" class="tag bg-white/[.06] text-muted"
+                                                          :title="providerChatGPTAccountSummary(provider).title"
+                                                          x-text="providerChatGPTAccountSummary(provider).hint"></span>
+                                                </div>
                                                 <span x-show="provider.authType !== 'chatgptOAuth' && hasProviderKeyList(provider)"
                                                       class="tag bg-cyan2/10 text-cyan"
                                                       :title="providerKeyListBadge(name, provider)"
@@ -1640,7 +1645,7 @@
                                                                     <span class="tag bg-white/[.06] text-muted" x-text="account.usage?.planType || account.plan || '类型未知'"></span>
                                                                     <span class="tag" :class="chatGPTAccountStatusInfo(account).badgeClass" :title="chatGPTAccountStatusInfo(account).title" x-text="chatGPTAccountStatusInfo(account).label"></span>
                                                                     <!-- 授权徽章只说明凭据条件；这枚徽章才是经网关发出的真实调用结果。 -->
-                                                                    <span x-show="chatGPTCooldownActive(account)" x-cloak class="tag bg-danger/10 text-rose-100" data-testid="chatgpt-cooldown-badge" :title="'上游报告用量额度已耗尽，账户冷却至 ' + formatChatGPTDate(account.cooldownUntil) + '：同账户全部 Provider 暂停准入，可在详情中手动解除'">额度冷却</span>
+                                                                    <span x-show="chatGPTCooldownActive(account)" x-cloak class="tag bg-danger/10 text-rose-100" data-testid="chatgpt-cooldown-badge" :title="chatGPTCooldownBadgeTitle(account)" x-text="chatGPTCooldownBadgeLabel(account)"></span>
                                                                     <span x-show="account.enabled === false" class="tag bg-warn/10 text-amber-100" data-testid="chatgpt-paused-badge" :title="'账户已暂停' + (account.pausedAt ? '（' + formatChatGPTDate(account.pausedAt) + '）' : '') + '：网关不再经此账户转发新请求，绑定与 Provider 启停设置保持不变'">已暂停</span>
                                                                     <span class="tag" data-testid="chatgpt-invocation-badge" :class="chatGPTInvocationInfo(account).badgeClass" :title="chatGPTInvocationInfo(account).title" x-text="chatGPTInvocationInfo(account).label"></span>
                                                                 </div>
@@ -1697,12 +1702,12 @@
                                                                     <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="chatGPTAccountProviderState(account, providerName).dotClass" aria-hidden="true"></span>
                                                                     <span class="min-w-0 max-w-36 truncate font-mono text-text" x-text="providerName" :title="chatGPTAccountProviderState(account, providerName).title"></span>
                                                                     <span x-show="chatGPTAccountProviderState(account, providerName).label" class="text-[11px] text-muted" data-testid="chatgpt-provider-effective" :title="chatGPTAccountProviderState(account, providerName).title" x-text="chatGPTAccountProviderState(account, providerName).label"></span>
-                                                                    <button type="button" @click.stop="unbindChatGPTAccountProvider(account, providerName)" :disabled="loading || !!unbindingChatGPTProvider || !!bindingChatGPTAccountId" :title="'解除绑定并停用 Provider ' + providerName" class="rounded text-amber-100 transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2 disabled:opacity-40" :aria-label="'解除 Provider ' + providerName + ' 的账户绑定并停用'">解绑</button>
+                                                                    <button type="button" @click.stop="unbindChatGPTAccountProvider(account, providerName)" :disabled="loading || !!unbindingChatGPTProvider || !!bindingChatGPTAccountId" :title="chatGPTAccountProviderUnbindTitle(account, providerName)" class="rounded text-amber-100 transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2 disabled:opacity-40" :aria-label="chatGPTAccountProviderUnbindLabel(account, providerName)">解绑</button>
                                                                 </div>
                                                             </template>
                                                             <button type="button" @click.stop="openChatGPTAccountBindDialog(account)"
                                                                     :disabled="account.status !== 'ready' || loading || !!unbindingChatGPTProvider || !!bindingChatGPTAccountId"
-                                                                    :title="account.status !== 'ready' ? '请先重新授权此账户，再绑定 Provider' : '选择已有 Provider；如果它已绑定其他账户，原账户会自动解除绑定'"
+                                                                    :title="account.status !== 'ready' ? '请先重新授权此账户，再绑定 Provider' : '选择已有 Provider；多账户 Provider 会追加到列表末尾，单账户 Provider 会解除原账户绑定'"
                                                                     class="cursor-pointer rounded text-cyan transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2 disabled:cursor-not-allowed disabled:opacity-40"
                                                                     x-text="Array.isArray(account.providers) && account.providers.length > 0 ? '换绑已有 Provider' : '绑定已有 Provider'"></button>
                                                             <button type="button" @click.stop="addProvider(account)"
@@ -1895,10 +1900,11 @@
                                                                         <div x-show="chatGPTAdmissionRows(account).length > 0" class="mt-3 border-t border-line pt-3" data-testid="chatgpt-account-admission">
                                                                             <div class="flex flex-wrap items-center justify-between gap-2">
                                                                                 <div class="text-xs font-bold text-muted">准入与冷却</div>
-                                                                                <button type="button" x-show="chatGPTCooldownActive(account)" x-cloak @click.stop="clearChatGPTCooldown(account)" :disabled="clearingChatGPTCooldown === account.id" data-testid="chatgpt-cooldown-clear" class="btn btn-secondary px-2.5 py-1.5 text-xs disabled:cursor-wait disabled:opacity-60" :aria-label="'解除 ' + (account.email || account.id) + ' 的额度冷却'">
+                                                                                <button type="button" @click.stop="clearChatGPTCooldown(account)" :disabled="clearingChatGPTCooldown === account.id" data-testid="chatgpt-cooldown-clear" class="btn btn-secondary px-2.5 py-1.5 text-xs disabled:cursor-wait disabled:opacity-60" :aria-label="'解除 ' + (account.email || account.id) + ' 的账户冷却'">
                                                                                     解除冷却
                                                                                 </button>
                                                                             </div>
+                                                                            <p x-show="chatGPTCooldownActive(account)" class="mt-2 rounded border border-warn/25 bg-warn/5 px-2.5 py-1.5 text-xs text-amber-100" data-testid="chatgpt-cooldown-detail" x-text="'当前冷却原因：' + chatGPTCooldownReasonLabel(account.cooldownReason) + (Number(account.cooldownStatus) > 0 ? '（HTTP ' + account.cooldownStatus + '）' : '') + (chatGPTCooldownRemainingText(account) ? '，剩余 ' + chatGPTCooldownRemainingText(account) : '') + '，冷却至 ' + formatChatGPTDate(account.cooldownUntil)"></p>
                                                                             <dl class="mt-2 space-y-1 text-xs">
                                                                                 <template x-for="row in chatGPTAdmissionRows(account)" :key="row.key">
                                                                                     <div class="flex flex-wrap gap-x-3 gap-y-0.5" data-testid="chatgpt-admission-row" :data-admission="row.key">
@@ -3202,6 +3208,7 @@
                                                                     <div x-show="detail.keyName" class="mt-0.5 text-[11px] text-muted" x-text="'密钥名称：' + detail.keyName"></div>
                                                                     <div x-show="detail.keyId" class="font-mono text-[11px] text-muted" x-text="'密钥身份：' + detail.keyId"></div>
                                                                     <div x-show="detail.keyFingerprint" class="font-mono text-[11px] text-muted" x-text="'密钥指纹：' + detail.keyFingerprint"></div>
+                                                                    <div x-show="detail.accountId" class="font-mono text-[11px] text-muted" data-testid="attempt-account-id" x-text="'账户：' + attemptAccountLabel(detail.accountId)"></div>
                                                                 </td>
                                                                 <td x-show="detail.rowType === 'detail'" class="whitespace-nowrap px-3 py-2 font-mono text-muted" x-text="detail.providerFormat"></td>
                                                                 <td x-show="detail.rowType === 'detail'" class="whitespace-nowrap px-3 py-2 font-mono" :class="attemptHasError(detail) ? 'text-rose-100' : 'text-text'" x-text="attemptStatusLabel(detail)"></td>
@@ -3631,19 +3638,75 @@
                     </section>
                     <div x-show="providerModalTab === 'basic'" x-cloak class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
                         <div x-show="providerForm.authType === 'chatgptOAuth'" x-cloak class="block sm:col-span-2">
-                            <div class="mb-1.5 flex items-center justify-between gap-2">
-                                <label for="provider-chatgpt-account-trigger" class="text-xs font-bold text-muted">ChatGPT 账户</label>
-                                <button type="button" @click="openChatGPTOAuthDialog()" :disabled="startingChatGPTOAuth" class="text-xs text-cyan hover:text-white disabled:opacity-60">+ 连接新账户</button>
+                            <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                                <span class="flex items-center gap-1.5 text-xs font-bold text-muted">
+                                    <span>ChatGPT 账户（按顺序优先使用）</span>
+                                    <span class="gw-tip gw-tip-right" tabindex="0" role="note">
+                                        <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                        <span class="gw-tip-body">按列表顺序依次尝试账户；额度耗尽、限流、鉴权/付费拒绝或令牌刷新失败时自动切换到下一个账户。单账户保存为 accountId，多账户保存为 accountIds。</span>
+                                    </span>
+                                </span>
+                                <span class="flex items-center gap-2">
+                                    <span class="chip bg-white/[.06] px-2 py-0 text-[11px] font-medium text-muted" data-testid="provider-chatgpt-account-count"
+                                          x-text="'已绑定 ' + providerFormAccountIds().length + ' / 100'"></span>
+                                    <button type="button" @click="openChatGPTOAuthDialog()" :disabled="startingChatGPTOAuth" class="text-xs text-cyan hover:text-white disabled:opacity-60">+ 连接新账户</button>
+                                </span>
                             </div>
+                            <div x-show="providerFormAccountIds().length > 0" class="mb-2 overflow-hidden rounded-lg border border-line bg-panel/60">
+                                <ul data-testid="provider-chatgpt-account-list" aria-label="已绑定的 ChatGPT 账户（按顺序优先使用）" class="divide-y divide-line">
+                                    <template x-for="(row, rowIndex) in providerFormChatGPTAccountRows()" :key="row.id">
+                                        <li class="flex flex-wrap items-center gap-2 px-2.5 py-2 text-xs" :data-account-id="row.id">
+                                            <span class="shrink-0 font-mono text-muted" x-text="'#' + (rowIndex + 1)"></span>
+                                            <div class="min-w-0 flex-1">
+                                                <div class="flex flex-wrap items-center gap-1.5">
+                                                    <span class="min-w-0 truncate font-semibold text-white" :title="row.label" x-text="row.label"></span>
+                                                    <span x-show="row.plan" class="tag bg-white/[.06] text-muted" x-text="row.plan"></span>
+                                                    <span x-show="row.reauth" class="tag bg-danger/10 text-danger" title="该账户需要重新授权或不存在，转发时会跳过">需重新授权</span>
+                                                    <span x-show="row.paused" class="tag bg-white/[.06] text-muted" title="账户已暂停，新请求不再经此账户转发">已暂停</span>
+                                                    <span x-show="row.cooling" class="tag bg-warn/10 text-amber-100"
+                                                          :title="'共享冷却中：' + row.coolingReason + (row.coolingRemaining ? '，剩余 ' + row.coolingRemaining : '') + '，冷却至 ' + row.coolingUntil"
+                                                          x-text="'冷却中 · ' + row.coolingReason + (row.coolingRemaining ? ' · 剩余 ' + row.coolingRemaining : '')"></span>
+                                                    <span x-show="row.primaryRemaining !== null" class="tag bg-cyan2/10 text-cyan"
+                                                          title="新鲜主窗口剩余用量" x-text="'主窗口剩余 ' + row.primaryRemaining + '%'"></span>
+                                                </div>
+                                                <div x-show="row.reauth || row.cooling" class="mt-0.5 text-[11px] text-muted">
+                                                    <span x-show="row.cooling" x-text="'冷却至 ' + row.coolingUntil"></span>
+                                                    <span x-show="row.reauth && !row.cooling">该账户需重新授权，保存后转发时会被跳过</span>
+                                                </div>
+                                            </div>
+                                            <div class="flex shrink-0 items-center gap-0.5">
+                                                <button type="button" @click="moveProviderChatGPTAccount(row.id, -1)" :disabled="rowIndex === 0"
+                                                        class="rounded p-0.5 text-muted transition hover:text-cyan focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2 disabled:cursor-not-allowed disabled:opacity-35"
+                                                        :title="'上移 ' + row.label" :aria-label="'上移 ' + row.label">
+                                                    <span class="material-symbols-outlined text-[16px]">keyboard_arrow_up</span>
+                                                </button>
+                                                <button type="button" @click="moveProviderChatGPTAccount(row.id, 1)" :disabled="rowIndex === providerFormAccountIds().length - 1"
+                                                        class="rounded p-0.5 text-muted transition hover:text-cyan focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2 disabled:cursor-not-allowed disabled:opacity-35"
+                                                        :title="'下移 ' + row.label" :aria-label="'下移 ' + row.label">
+                                                    <span class="material-symbols-outlined text-[16px]">keyboard_arrow_down</span>
+                                                </button>
+                                                <button type="button" @click="removeProviderChatGPTAccount(row.id)"
+                                                        class="rounded p-0.5 text-muted transition hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2"
+                                                        :title="'移除 ' + row.label" :aria-label="'移除 ' + row.label">
+                                                    <span class="material-symbols-outlined text-[16px]">close</span>
+                                                </button>
+                                            </div>
+                                        </li>
+                                    </template>
+                                </ul>
+                            </div>
+                            <p x-show="providerFormAccountIds().length === 0" class="mb-2 rounded-lg border border-warn/25 bg-warn/5 px-3 py-1.5 text-xs text-warn">
+                                尚未绑定账户。启用状态的 Provider 至少绑定 1 个已连接的 ChatGPT 账户；禁用状态下可暂时留空。
+                            </p>
                             <div class="relative" @click.away="providerChatGPTAccountPickerOpen && closeProviderChatGPTAccountPicker()">
                                 <button autocomplete="off" id="provider-chatgpt-account-trigger" type="button"
                                         @click="toggleProviderChatGPTAccountPicker()"
                                         @keydown="onProviderChatGPTAccountPickerKeydown($event)"
                                         role="combobox" aria-haspopup="listbox" aria-controls="provider-chatgpt-account-options"
                                         :aria-expanded="String(providerChatGPTAccountPickerOpen)"
-                                        class="field flex w-full items-center justify-between gap-3 text-left">
-                                    <span class="min-w-0 truncate" :class="selectedProviderChatGPTAccount() ? 'text-text' : 'text-muted'"
-                                          x-text="selectedProviderChatGPTAccount() ? providerChatGPTAccountOptionLabel({ account: selectedProviderChatGPTAccount() }) : '选择已连接账户'"></span>
+                                        :disabled="providerFormAccountIds().length >= 100"
+                                        class="field flex w-full items-center justify-between gap-3 text-left disabled:cursor-not-allowed disabled:opacity-60">
+                                    <span class="min-w-0 truncate text-muted">+ 添加已连接账户到列表末尾</span>
                                     <span class="material-symbols-outlined shrink-0 text-[18px] text-muted" x-text="providerChatGPTAccountPickerOpen ? 'keyboard_arrow_up' : 'keyboard_arrow_down'"></span>
                                 </button>
                                 <div x-show="providerChatGPTAccountPickerOpen" x-cloak x-transition
@@ -3658,13 +3721,13 @@
                                     </div>
                                     <ul id="provider-chatgpt-account-options" role="listbox" aria-label="ChatGPT 账户"
                                         class="max-h-56 overflow-y-auto py-1 text-sm">
-                                        <template x-for="(option, optionIndex) in providerChatGPTAccountPickerOptions()" :key="option.id || '__empty__'">
+                                        <template x-for="(option, optionIndex) in providerChatGPTAccountPickerOptions()" :key="option.id">
                                             <li :id="'provider-chatgpt-account-option-' + optionIndex" role="option"
-                                                :aria-selected="String(providerForm.accountId === option.id)"
+                                                :aria-selected="String(option.added)"
                                                 :aria-disabled="String(option.disabled)"
                                                 @click.prevent="!option.disabled && chooseProviderChatGPTAccount(option.id)"
                                                 @mouseenter="!option.disabled && (providerChatGPTAccountActive = optionIndex)"
-                                                :class="option.disabled ? 'cursor-not-allowed text-muted/50' : (providerChatGPTAccountActive === optionIndex ? 'bg-cyan2/15 text-white' : (providerForm.accountId === option.id ? 'text-cyan' : 'text-text'))"
+                                                :class="option.disabled ? 'cursor-not-allowed text-muted/50' : (providerChatGPTAccountActive === optionIndex ? 'bg-cyan2/15 text-white' : 'text-text')"
                                                 class="cursor-pointer truncate px-3 py-2"
                                                 x-text="providerChatGPTAccountOptionLabel(option)"></li>
                                         </template>
@@ -5198,7 +5261,7 @@
         </div>
     </div>
 
-    <!-- 从账户行选择一个已有 OAuth Provider；若 Provider 当前属于其他账户，改绑时自动替换旧关联。 -->
+    <!-- 从账户行选择一个已有 OAuth Provider；多账户 Provider 追加到列表末尾，单账户 Provider 改绑时替换旧关联。 -->
     <div x-show="showChatGPTAccountBindDialog" x-transition.opacity x-cloak
          @keydown.escape.window="closeChatGPTAccountBindDialog()"
          @click.self="closeChatGPTAccountBindDialog()"
@@ -5230,7 +5293,7 @@
                 <button type="button" @click="closeChatGPTAccountBindDialog()" :disabled="!!bindingChatGPTAccountId" class="btn btn-secondary disabled:opacity-50">取消</button>
                 <button type="button" @click="bindChatGPTAccountToProvider()" :disabled="!chatGPTAccountBindProvider || !!bindingChatGPTAccountId || chatGPTOAuthProvidersForAccountBinding().length === 0" class="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50">
                     <span x-show="bindingChatGPTAccountId" x-cloak class="material-symbols-outlined gw-spin text-[18px]">progress_activity</span>
-                    <span x-text="bindingChatGPTAccountId ? '正在换绑…' : '确认换绑' "></span>
+                    <span x-text="chatGPTAccountBindSubmitText()"></span>
                 </button>
             </div>
         </div>

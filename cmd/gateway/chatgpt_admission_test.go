@@ -158,31 +158,40 @@ func TestAllAccountsCooledDownReturnsAccountUsageLimited(t *testing.T) {
 	}
 }
 
-func TestSharedCooldownOffKeepsProviderSemantics(t *testing.T) {
+// ADR 0004：账户共享冷却常开，旧配置未写 sharedCooldown 也不能关闭冷却。
+func TestSharedCooldownAlwaysOnWithoutLegacyFlag(t *testing.T) {
 	up := newDiagnoseUpstream(t)
 	srv, first, _ := newCooldownServer(t, up, "")
 	limitedFor(up, map[string]bool{"fake-access-a": true}, usageLimitBody(3600))
 	for i := 0; i < 2; i++ {
 		calls := up.responsesCalls.Load()
 		recorder := responsesRequest(t, srv, nil)
-		if recorder.Code != http.StatusOK || up.responsesCalls.Load() != calls+2 {
-			t.Fatalf("第 %d 次：未开启共享冷却时每次都应先试 codex：%d calls %d→%d", i+1, recorder.Code, calls, up.responsesCalls.Load())
+		if recorder.Code != http.StatusOK || recorder.Header().Get("x-ai-gateway-provider") != "codex2" {
+			t.Fatalf("第 %d 次：应转移到 codex2：%d %s", i+1, recorder.Code, recorder.Body.String())
+		}
+		if i == 0 && up.responsesCalls.Load() != calls+2 {
+			t.Fatalf("第 1 次应尝试两个候选：calls %d→%d", calls, up.responsesCalls.Load())
+		}
+		if i == 1 && up.responsesCalls.Load() != calls+1 {
+			t.Fatalf("第 2 次应直接跳过冷却账户：calls %d→%d", calls, up.responsesCalls.Load())
 		}
 	}
-	if !srv.chatgptAuth.CooldownUntil(first).IsZero() {
-		t.Fatal("未开启时不应冷却")
+	if srv.chatgptAuth.CooldownUntil(first).IsZero() {
+		t.Fatal("未写 sharedCooldown 时也应进入冷却")
 	}
 }
 
-func TestNonUsageLimit429DoesNotCooldown(t *testing.T) {
+// 普通 429（非 usage_limit_reached）现在也会进入 rate_limit 分类冷却；无本地重试时立即生效。
+func TestNonUsageLimit429CreatesRateLimitCooldown(t *testing.T) {
 	up := newDiagnoseUpstream(t)
 	srv, first, _ := newCooldownServer(t, up, accountLimitsSharedCooldown)
 	limitedFor(up, map[string]bool{"fake-access-a": true}, `{"error":{"type":"rate_limit_exceeded","message":"slow down"}}`)
-	if recorder := responsesRequest(t, srv, nil); recorder.Code != http.StatusOK {
-		t.Fatalf("请求 = %d", recorder.Code)
+	if recorder := responsesRequest(t, srv, nil); recorder.Code != http.StatusOK || recorder.Header().Get("x-ai-gateway-provider") != "codex2" {
+		t.Fatalf("请求 = %d provider=%q", recorder.Code, recorder.Header().Get("x-ai-gateway-provider"))
 	}
-	if !srv.chatgptAuth.CooldownUntil(first).IsZero() {
-		t.Fatal("普通 429 不应升级为账户冷却")
+	until, reason, status := srv.chatgptAuth.CooldownInfo(first)
+	if until.IsZero() || reason != chatgptauth.CooldownRateLimit || status != http.StatusTooManyRequests {
+		t.Fatalf("普通 429 冷却 = %v %q %d", until, reason, status)
 	}
 }
 
@@ -251,12 +260,12 @@ func TestClearCooldownEndpoint(t *testing.T) {
 	if srv.chatgptAuth.CooldownUntil(first).IsZero() {
 		t.Fatal("解除后上游仍耗尽，应再次冷却")
 	}
-	// 关闭共享冷却的热重载清除全部冷却。
+	// ADR 0004：sharedCooldown 常开，applyChatGPTAccountLimits 不再清除已有冷却。
 	off := *srv.cfg
 	off.ChatGPTAccountLimits = config.ChatGPTAccountLimits{}
 	srv.applyChatGPTAccountLimits(&off)
-	if !srv.chatgptAuth.CooldownUntil(first).IsZero() {
-		t.Fatal("关闭 sharedCooldown 应清除冷却")
+	if srv.chatgptAuth.CooldownUntil(first).IsZero() || !srv.chatgptAuth.SharedCooldownEnabled() {
+		t.Fatal("常开共享冷却不应被 applyChatGPTAccountLimits 清除")
 	}
 }
 
@@ -375,7 +384,7 @@ func TestAccountConcurrencySharedAcrossProviders(t *testing.T) {
 		t.Fatalf("账户排队不应占用 codex2 槽位：%+v", status)
 	}
 	admission := accountAdmission(t, srv, id)
-	if !admission.Limited || admission.Running != 1 || admission.Queued != 1 || admission.MaxConcurrent != 1 || admission.SharedCooldown {
+	if !admission.Limited || admission.Running != 1 || admission.Queued != 1 || admission.MaxConcurrent != 1 || !admission.SharedCooldown {
 		t.Fatalf("admission = %#v", admission)
 	}
 	close(release)
@@ -560,8 +569,8 @@ func TestApplyRuntimeConfigPropagatesAccountLimits(t *testing.T) {
 	if got := srv.qm.GroupLimitsSnapshot(); got.MaxConcurrent != 3 || got.MaxPerSecond != 4 {
 		t.Fatalf("热重载后组上限 = %+v", got)
 	}
-	if srv.chatgptAuth.SharedCooldownEnabled() || !srv.chatgptAuth.CooldownUntil(first).IsZero() {
-		t.Fatal("热重载关闭 sharedCooldown 应清除冷却")
+	if !srv.chatgptAuth.SharedCooldownEnabled() || srv.chatgptAuth.CooldownUntil(first).IsZero() {
+		t.Fatal("热重载不应关闭常开共享冷却或清除已有冷却")
 	}
 }
 

@@ -105,7 +105,7 @@ const config = {
 
         // 1. 配置回读与回传：未改动时 payload 与原始配置一致，不制造多余字段。
         const payload = JSON.parse(JSON.stringify(await app(() => window.Alpine.$data(document.body).configPayload())));
-        assert.deepEqual(payload.chatgptAccountLimits, { maxConcurrent: 2, sharedCooldown: true });
+        assert.deepEqual(payload.chatgptAccountLimits, { maxConcurrent: 2 });
         assert.equal(payload.routes[0].quotaAware, true);
         assert.equal(await app(() => window.Alpine.$data(document.body).isDirty()), false, '回读后不应显示未保存');
         console.log('通过：账户共享约束与 quotaAware 完整回读并回传，未改动不显示未保存');
@@ -130,7 +130,7 @@ const config = {
         await page.waitForFunction(() => !window.Alpine.$data(document.body).chatgptAccounts[0].cooldownUntil);
         assert.deepEqual(state.deletes, ['fake-1']);
         await badge.waitFor({ state: 'hidden' });
-        await body.getByTestId('chatgpt-cooldown-clear').waitFor({ state: 'hidden' });
+        assert(await body.getByTestId('chatgpt-cooldown-clear').isVisible(), '解除冷却按钮应常驻显示');
         await page.waitForFunction(() => /当前未冷却/.test(document.querySelector('[data-testid="chatgpt-account-admission"]')?.textContent || ''));
         console.log('通过：冷却徽章、准入说明与冷却跳过计数，手动解除后徽章与按钮消失');
         await page.screenshot({ path: '/tmp/chatgpt-admission-account-1440.png', animations: 'disabled' });
@@ -143,7 +143,7 @@ const config = {
         assert(await limits.isVisible());
         await page.getByTestId('chatgpt-account-max-concurrent').fill('');
         await page.getByTestId('chatgpt-account-max-per-second').fill('5');
-        await page.getByTestId('chatgpt-shared-cooldown').uncheck();
+        assert.equal(await page.getByTestId('chatgpt-shared-cooldown').count(), 0, '共享冷却常开后不应再显示开关');
         const edited = await app(() => window.Alpine.$data(document.body).configPayload().chatgptAccountLimits);
         assert.deepEqual(JSON.parse(JSON.stringify(edited)), { maxPerSecond: 5 });
         assert.equal(await app(() => window.Alpine.$data(document.body).isDirty()), true);
@@ -180,7 +180,7 @@ const config = {
         await app(() => window.Alpine.$data(document.body).selectNav('monitor'));
         await settle();
         const labels = await app(() => window.Alpine.$data(document.body).runEvents.map(event => window.Alpine.$data(document.body).runEventLabel(event)));
-        assert.deepEqual(labels, ['额度冷却', '解除冷却']);
+        assert.deepEqual(labels, ['账户冷却', '解除冷却']);
         const explain = await app(() => window.Alpine.$data(document.body).attemptDetailExplanation({ kind: 'account_cooldown', reason: 'account_cooldown', retryAfterMs: 61000 }));
         assert.equal(explain, '绑定账户额度冷却中，约 61 秒后可重试');
         console.log('通过：冷却事件与尝试明细的文案');

@@ -81,7 +81,9 @@ type AccountView struct {
 	Enabled  bool   `json:"enabled"`
 	PausedAt string `json:"pausedAt,omitempty"`
 	// CooldownUntil 是共享额度冷却的截止时间，只在冷却未到期时出现。
-	CooldownUntil string `json:"cooldownUntil,omitempty"`
+	CooldownUntil  string `json:"cooldownUntil,omitempty"`
+	CooldownReason string `json:"cooldownReason,omitempty"`
+	CooldownStatus int    `json:"cooldownStatus,omitempty"`
 	// Background 是后台刷新调度状态，只在任一后台功能运行时出现。
 	Background *BackgroundView `json:"background,omitempty"`
 }
@@ -156,10 +158,12 @@ type account struct {
 	usageMu   contextMutex
 	// watchers 是等待准入的暂停监听，只属于当前进程。
 	watchers pauseWatchers
-	// cooldownUntil 是共享额度冷却截止时间，cooldownFloor 是手动解除或关闭冷却时的请求序号下限，
-	// 不大于它的请求迟到的额度错误不再生效。两者只在内存中，由 m.mu 保护。
-	cooldownUntil time.Time
-	cooldownFloor uint64
+	// cooldownUntil 是共享冷却截止时间，cooldownFloor 是手动解除或凭据重置时的请求序号下限，
+	// 不大于它的请求迟到的冷却结果不再生效。两者只在内存中，由 m.mu 保护。
+	cooldownUntil  time.Time
+	cooldownFloor  uint64
+	cooldownReason CooldownClass
+	cooldownStatus int
 
 	// 以下是只属于当前进程的运行状态，不写入账户文件（未导出字段不参与 JSON）。
 	// lastRefreshFailure 与 credentialsUnsaved 由 m.mu 保护。
@@ -169,10 +173,10 @@ type account struct {
 	// 不能排在账户文件 fsync 后面。
 	invocation          *invocationRecord
 	providerInvocations map[string]*invocationRecord
-	// invocationFloor 是凭据被外部替换（重新授权）时的序号；不大于它的在途尝试结果
-	// 属于旧凭据，迟到后不能写进新凭据的调用状态。
-	invocationFloor uint64
-	// awaitingRecovery 表示异常账户已替换凭据，等待之后的第一次成功调用产生恢复事件。由 m.invocationMu 保护。
+	// cooldownAbnormalSeq 与恢复判断字段由 m.invocationMu 保护。
+	cooldownAbnormalSeq uint64
+	invocationFloor     uint64
+	// awaitingRecovery 表示凭据替换后等待之后的第一次成功调用产生恢复事件；由 m.invocationMu 保护。
 	awaitingRecovery bool
 	// alertKind 是当前授权或刷新告警，用于只在状态转移时产生事件。由 m.mu 保护。
 	alertKind string
@@ -251,7 +255,7 @@ type Manager struct {
 	callback    string
 	callbackErr error
 
-	// invocationMu 保护各账户的调用记录；锁顺序为先 mu 后 invocationMu。
+	// invocationMu 保护各账户的调用记录与冷却恢复序号；锁顺序为先 mu 后 invocationMu。
 	invocationMu  sync.Mutex
 	invocationSeq atomic.Uint64
 
@@ -259,8 +263,6 @@ type Manager struct {
 	statsMu            sync.Mutex
 	statsWindowMinutes int
 	statsSince         time.Time
-	// sharedCooldown 是共享额度冷却开关，由 m.mu 保护。
-	sharedCooldown bool
 
 	// 后台刷新（background.go）。bgCtlMu 串行化启停；bgMu 是叶子锁，保护 bg 与各账户 background；
 	// bgSettings 是正在运行的设置，未运行时为 nil，供视图无锁读取。
@@ -1654,6 +1656,8 @@ func (m *Manager) viewOf(item *account) AccountView {
 	}
 	if until := m.cooldownUntilLocked(item); !until.IsZero() {
 		view.CooldownUntil = until.UTC().Format(time.RFC3339)
+		view.CooldownReason = string(item.cooldownReason)
+		view.CooldownStatus = item.cooldownStatus
 	}
 	view.Background = m.backgroundViewLocked(item, now)
 	if !item.ExpiresAt.IsZero() {

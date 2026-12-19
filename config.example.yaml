@@ -154,8 +154,8 @@ metrics:
 # chatgptAccountLimits:
 #   maxConcurrent: 2       # 账户级并发；省略表示不限制，显式写 1-100（写 0 会报错）
 #   maxPerSecond: 0        # 账户级每秒准入数，0 表示不限制（范围 0-100）
-#   sharedCooldown: false  # 上游明确报告账户用量上限（429 usage_limit_reached）时，
-#                          # 冷却该账户的全部 Provider 到上游给出的重置时间；直通模式下同样生效
+#   # 所有 ChatGPT OAuth 账户默认常开共享冷却；旧配置的 sharedCooldown 仍可解析，
+#   # 但不再需要配置，也不能关闭冷却。
 
 # ── ChatGPT OAuth 后台刷新（可选，默认全部关闭）────────────────
 # 只处理活跃账户：本进程在 activeWindowMinutes 内为它发起过真实上游调用（不含诊断），
@@ -172,7 +172,10 @@ metrics:
 # format: anthropic | openai（Chat Completions）| openai-responses（Responses API）| gemini（Gemini Developer API）
 # Gemini Provider 示例：baseUrl: "https://generativelanguage.googleapis.com"，format: gemini；不支持 Vertex AI。
 # ChatGPT OAuth Provider 使用 authType: chatgptOAuth 与 accountId，并固定 Responses 格式。
-# 账户需先在 Web 管理页「提供商」中连接；保存 Provider 时选择该账户。
+# 账户需先在 Web 管理页「提供商」中连接；保存 Provider 时选择账户。
+# 可改用 accountIds 按顺序绑定多个账户（最多 100 个，与 accountId 互斥），例如：
+#   authType: chatgptOAuth
+#   accountIds: ["acc_01", "acc_02", "acc_03"]
 # apiKey 可选：留空则从客户端请求头中自动提取
 # apiKeys 与 apiKey 互斥，最多 100 个。列表模式按配置顺序选择密钥：id 是 Provider 内唯一身份，
 # name 仅用于展示，value 是密钥值，enabled: false 表示停用（省略时默认启用）。

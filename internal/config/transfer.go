@@ -86,14 +86,15 @@ type TransferRouteIdentity struct {
 }
 
 type TransferProviderEntry struct {
-	BalanceTokenConfigured bool   `json:"balanceTokenConfigured"`
-	Name                   string `json:"name"`
-	KeyCount               int    `json:"keyCount"`
-	APIKeyConfigured       bool   `json:"apiKeyConfigured"`
-	SourceAccountID        string `json:"sourceAccountId,omitempty"`
-	RouteIndexes           []int  `json:"routeIndexes"`
-	Selected               bool   `json:"selected"`
-	Conflict               bool   `json:"conflict"`
+	BalanceTokenConfigured bool     `json:"balanceTokenConfigured"`
+	Name                   string   `json:"name"`
+	KeyCount               int      `json:"keyCount"`
+	APIKeyConfigured       bool     `json:"apiKeyConfigured"`
+	SourceAccountID        string   `json:"sourceAccountId,omitempty"`
+	SourceAccountIDs       []string `json:"sourceAccountIds,omitempty"`
+	RouteIndexes           []int    `json:"routeIndexes"`
+	Selected               bool     `json:"selected"`
+	Conflict               bool     `json:"conflict"`
 }
 
 type TransferRouteEntry struct {
@@ -281,15 +282,20 @@ func PlanTransfer(current *Config, content []byte, options TransferOptions, acco
 	accountSet := make(map[string]bool)
 	for _, name := range transferProviderNames(source.Providers) {
 		provider := source.Providers[name]
-		entry := TransferProviderEntry{Name: name, KeyCount: transferKeyCount(provider), APIKeyConfigured: provider.APIKey != "", BalanceTokenConfigured: provider.Balance != nil && provider.Balance.AccessToken != "", SourceAccountID: provider.AccountID, RouteIndexes: []int{}, Selected: selectedProviders[name], Conflict: current.Providers[name] != nil}
+		boundAccountIDs := provider.BoundAccountIDs()
+		primaryAccountID := ""
+		if len(boundAccountIDs) == 1 {
+			primaryAccountID = boundAccountIDs[0]
+		}
+		entry := TransferProviderEntry{Name: name, KeyCount: transferKeyCount(provider), APIKeyConfigured: provider.APIKey != "", BalanceTokenConfigured: provider.Balance != nil && provider.Balance.AccessToken != "", SourceAccountID: primaryAccountID, SourceAccountIDs: append([]string(nil), boundAccountIDs...), RouteIndexes: []int{}, Selected: selectedProviders[name], Conflict: current.Providers[name] != nil}
 		for index, route := range source.Routes {
 			if transferReferences(route, name) {
 				entry.RouteIndexes = append(entry.RouteIndexes, index)
 			}
 		}
 		plan.Catalog.Providers = append(plan.Catalog.Providers, entry)
-		if provider.AuthType == "chatgptOAuth" && provider.AccountID != "" {
-			accountSet[provider.AccountID] = true
+		for _, id := range boundAccountIDs {
+			accountSet[id] = true
 		}
 	}
 	for index, route := range source.Routes {
@@ -317,8 +323,9 @@ func PlanTransfer(current *Config, content []byte, options TransferOptions, acco
 			continue
 		}
 		before := current.Providers[name]
-		// 仅改写候选账户 ID；其余嵌套字段在规划期间只读，源目录保持不变。
+		// 仅改写候选账户 ID；账户列表另行深拷贝，避免映射污染源配置。
 		providerCopy := *source.Providers[name]
+		providerCopy.AccountIDs = append([]string(nil), source.Providers[name].AccountIDs...)
 		after := &providerCopy
 		action := "add"
 		if options.Mode == "merge" && before != nil && transferProviderConflict(options, name) == "keep" {
@@ -326,14 +333,39 @@ func PlanTransfer(current *Config, content []byte, options TransferOptions, acco
 			after = before
 		} else {
 			if after.AuthType == "chatgptOAuth" {
-				mapped := options.AccountMappings[after.AccountID]
-				if mapped == "" && after.AccountID != "" && accountIDs[after.AccountID] {
-					mapped = after.AccountID
-				}
-				if after.AccountID == "" || mapped == "" || !accountIDs[mapped] {
-					plan.Blockers = append(plan.Blockers, TransferIssue{Code: "unresolved_account_mapping", Message: "该 OAuth 提供商需要有效的目标账户绑定", Provider: name, Field: "accountId"})
-				} else {
-					after.AccountID = mapped
+				boundAccountIDs := after.BoundAccountIDs()
+				if len(boundAccountIDs) == 0 && !after.IsEnabled() {
+					// 停用且未绑定账户的 OAuth Provider 无需账户映射。
+				} else if after.AccountID != "" {
+					mapped := options.AccountMappings[after.AccountID]
+					if mapped == "" && accountIDs[after.AccountID] {
+						mapped = after.AccountID
+					}
+					if mapped == "" || !accountIDs[mapped] {
+						plan.Blockers = append(plan.Blockers, TransferIssue{Code: "unresolved_account_mapping", Message: "该 OAuth 提供商需要有效的目标账户绑定", Provider: name, Field: "accountId"})
+					} else {
+						after.AccountID = mapped
+					}
+				} else if len(after.AccountIDs) > 0 {
+					mappedIDs := make([]string, len(after.AccountIDs))
+					seenMapped := make(map[string]struct{}, len(after.AccountIDs))
+					for index, sourceID := range after.AccountIDs {
+						mapped := options.AccountMappings[sourceID]
+						if mapped == "" && accountIDs[sourceID] {
+							mapped = sourceID
+						}
+						if mapped == "" || !accountIDs[mapped] {
+							plan.Blockers = append(plan.Blockers, TransferIssue{Code: "unresolved_account_mapping", Message: "该 OAuth 提供商需要有效的目标账户绑定", Provider: name, Field: "accountIds"})
+							continue
+						}
+						if _, exists := seenMapped[mapped]; exists {
+							plan.Blockers = append(plan.Blockers, TransferIssue{Code: "duplicate_account_mapping", Message: "多个源账户不能映射到同一个目标账户", Provider: name, Field: "accountIds"})
+						} else {
+							seenMapped[mapped] = struct{}{}
+						}
+						mappedIDs[index] = mapped
+					}
+					after.AccountIDs = mappedIDs
 				}
 			}
 			candidate.Providers[name] = after
@@ -701,8 +733,8 @@ func normalizeTransferOptions(source, current *Config, options TransferOptions) 
 	}
 	ids := make(map[string]bool)
 	for _, provider := range source.Providers {
-		if provider.AuthType == "chatgptOAuth" && provider.AccountID != "" {
-			ids[provider.AccountID] = true
+		for _, id := range provider.BoundAccountIDs() {
+			ids[id] = true
 		}
 	}
 	for sourceID, targetID := range options.AccountMappings {

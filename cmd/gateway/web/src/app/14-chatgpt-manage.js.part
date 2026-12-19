@@ -282,9 +282,30 @@
                 // 影响清单只按已落盘配置计算；页面上未保存的 Provider 改动不代表当前转发状态。
                 chatGPTAccountSavedProviders(account) {
                     return Object.entries(this._serverConfigData?.providers || {})
-                        .filter(([, provider]) => provider?.authType === 'chatgptOAuth' && provider.accountId === account?.id)
+                        .filter(([, provider]) => provider?.authType === 'chatgptOAuth' && this.providerBoundAccountIds(provider).includes(account?.id))
                         .sort(([a], [b]) => a.localeCompare(b))
-                        .map(([name, provider]) => ({ name, configEnabled: provider.enabled !== false }));
+                        .map(([name, provider]) => ({
+                            name,
+                            configEnabled: provider.enabled !== false,
+                            otherAccounts: this.providerBoundAccountIds(provider).filter(id => id !== account?.id).length
+                        }));
+                },
+
+                // 账户绑定列的「解绑」按钮文案：多账户时只移除该账户，最后一个账户才会停用 Provider。
+                chatGPTAccountProviderUnbindTitle(account, providerName) {
+                    const provider = this._serverConfigData?.providers?.[providerName] || this.config.providers?.[providerName];
+                    const remaining = this.providerBoundAccountIds(provider).filter(id => id !== account?.id).length;
+                    return remaining > 0
+                        ? `从 Provider ${providerName} 移除该账户（剩余 ${remaining} 个账户，Provider 保持原启停状态）`
+                        : `解除绑定并停用 Provider ${providerName}`;
+                },
+
+                chatGPTAccountProviderUnbindLabel(account, providerName) {
+                    const provider = this._serverConfigData?.providers?.[providerName] || this.config.providers?.[providerName];
+                    const remaining = this.providerBoundAccountIds(provider).filter(id => id !== account?.id).length;
+                    return remaining > 0
+                        ? `从 Provider ${providerName} 移除账户`
+                        : `解除 Provider ${providerName} 的账户绑定并停用`;
                 },
 
                 chatGPTAccountProviderState(account, providerName) {
@@ -293,15 +314,27 @@
                         return { effective: 'provider_disabled', label: '已停用', dotClass: 'bg-line', title: `Provider ${providerName} 在配置中已停用，不参与转发` };
                     }
                     if (account?.enabled === false) {
-                        return { effective: 'account_paused', label: '账户暂停', dotClass: 'bg-warn', title: `Provider ${providerName} 配置启用，但绑定账户已暂停，不参与转发` };
+                        const others = this.providerBoundAccountIds(provider).filter(id => id !== account.id).length;
+                        return {
+                            effective: 'account_paused',
+                            label: '账户暂停',
+                            dotClass: 'bg-warn',
+                            title: others > 0
+                                ? `Provider ${providerName} 配置启用，该账户已暂停；该 Provider 还绑定其他 ${others} 个账户，仍可能经其他账户转发`
+                                : `Provider ${providerName} 配置启用，但绑定账户已暂停，不参与转发`
+                        };
                     }
                     return { effective: 'active', label: '', dotClass: 'bg-good', title: `Provider ${providerName} 配置启用，参与转发` };
                 },
 
-                // Provider 表 OAuth 标记：配置启用但绑定账户暂停时提示实际不可用。
+                // Provider 表 OAuth 标记：仅当全部绑定账户均暂停时提示实际不可用。
                 providerChatGPTAccountPaused(provider) {
-                    if (provider?.authType !== 'chatgptOAuth' || !provider.accountId || provider.enabled === false) return false;
-                    return this.chatgptAccounts.some(account => account.id === provider.accountId && account.enabled === false);
+                    if (provider?.authType !== 'chatgptOAuth' || provider.enabled === false) return false;
+                    const ids = this.providerBoundAccountIds(provider);
+                    if (!ids.length) return false;
+                    const known = ids.map(id => this.chatgptAccounts.find(account => account.id === id));
+                    if (known.some(account => !account)) return false;
+                    return known.every(account => account.enabled === false);
                 },
 
                 chatGPTAccountPauseImpactText(account, pause) {
@@ -312,17 +345,21 @@
                             ? `暂停 ${name} 后网关不再经此账户转发新请求。该账户当前没有绑定 Provider，暂停不改动任何配置。`
                             : `恢复 ${name} 后，之后绑定的 Provider 可以经此账户转发。该账户当前没有绑定 Provider。`;
                     }
-                    const enabled = providers.filter(item => item.configEnabled).map(item => item.name);
+                    const enabled = providers.filter(item => item.configEnabled);
                     const disabled = providers.filter(item => !item.configEnabled).map(item => item.name);
+                    const exclusive = enabled.filter(item => !item.otherAccounts).map(item => item.name);
+                    const shared = enabled.filter(item => item.otherAccounts > 0).map(item => item.name);
                     const parts = [];
                     if (pause) {
                         parts.push(`暂停 ${name} 后，已开始的请求继续完成，新请求和排队中的请求不再经此账户转发。`);
-                        if (enabled.length) parts.push(`受影响的 Provider：${enabled.join('、')}。它们的配置仍为启用，但实际不参与转发，路由会尝试其他候选。`);
+                        if (exclusive.length) parts.push(`受影响的 Provider：${exclusive.join('、')}。它们的配置仍为启用，但实际不参与转发，路由会尝试其他候选。`);
+                        if (shared.length) parts.push(`仍可经其他绑定账户转发的 Provider：${shared.join('、')}。`);
                         if (disabled.length) parts.push(`已停用的 Provider：${disabled.join('、')}，保持停用。`);
                         parts.push('绑定和 Provider 启停设置都不会改动。');
                     } else {
                         parts.push(`恢复 ${name} 后，账户重新参与转发。`);
-                        if (enabled.length) parts.push(`恢复转发的 Provider：${enabled.join('、')}。`);
+                        if (exclusive.length) parts.push(`恢复转发的 Provider：${exclusive.join('、')}。`);
+                        if (shared.length) parts.push(`同时绑定多个账户的 Provider：${shared.join('、')}。`);
                         if (disabled.length) parts.push(`已停用的 Provider：${disabled.join('、')}，恢复账户不会启用它们，需要在 Provider 配置中单独启用。`);
                     }
                     return parts.join('');

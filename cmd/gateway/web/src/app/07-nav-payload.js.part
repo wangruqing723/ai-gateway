@@ -133,6 +133,7 @@
                 configPayload() {
                     const providers = {};
                     Object.entries(this.config.providers || {}).forEach(([name, provider]) => {
+                        const boundAccountIds = this.providerBoundAccountIds(provider);
                         providers[name] = {
                             baseUrl: provider.baseUrl || '',
                             apiKey: provider.apiKey || '',
@@ -148,7 +149,9 @@
                             keyCooldown: this.keyCooldownPayload(provider.keyCooldown),
                             format: provider.format || 'anthropic',
                             authType: provider.authType || undefined,
-                            accountId: provider.accountId || undefined,
+                            // 单账户写 accountId，多账户写 accountIds；两者互斥，空列表在停用态合法。
+                            accountId: boundAccountIds.length === 1 ? boundAccountIds[0] : undefined,
+                            accountIds: boundAccountIds.length >= 2 ? boundAccountIds : undefined,
                             balance: this.providerBalancePayload(provider.balance),
                             modelCatalog: provider.authType === 'chatgptOAuth' && provider.modelCatalog ? { clientVersion: provider.modelCatalog.clientVersion || '0.167.0' } : undefined,
                             maxConcurrent: provider.maxConcurrent || 5,
@@ -235,8 +238,7 @@
                     const maxPerSecond = this.numOrNull(limits.maxPerSecond);
                     return {
                         maxConcurrent: maxConcurrent === null ? undefined : maxConcurrent,
-                        maxPerSecond: maxPerSecond || undefined,
-                        sharedCooldown: limits.sharedCooldown === true ? true : undefined
+                        maxPerSecond: maxPerSecond || undefined
                     };
                 },
 

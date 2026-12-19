@@ -101,14 +101,72 @@
                     return stats?.loadedAt ? '读取于 ' + new Date(stats.loadedAt).toLocaleTimeString() : '';
                 },
 
-                // ── 账户共享约束与额度冷却 ──
+                // ── 账户共享约束与常开共享冷却 ──
                 // 冷却截止只在后端判定未到期时下发；页面再按本地时间兜底，到期后不再显示。
                 chatGPTCooldownActive(account) {
                     const until = Date.parse(account?.cooldownUntil || '');
-                    return Number.isFinite(until) && until > Date.now();
+                    return Number.isFinite(until) && until > (this.chatGPTNow || Date.now());
                 },
 
-                // 准入说明行：没有 admission 字段（旧后端）时不显示。
+                // 冷却原因枚举到中文标签的统一映射，缺失或未知时给出中性说明。
+                chatGPTCooldownReasonLabel(reason) {
+                    return {
+                        usage_limit: '额度耗尽',
+                        quota: '付费/配额拒绝',
+                        auth: '鉴权/权限拒绝',
+                        rate_limit: '触发限流',
+                        refresh: '刷新失败'
+                    }[reason] || '共享冷却';
+                },
+
+                // 账户列表与详情共用的冷却摘要：原因 + 可选 HTTP 状态码 + 截止时间。
+                chatGPTCooldownBadgeLabel(account) {
+                    if (!this.chatGPTCooldownActive(account)) return '';
+                    return {
+                        usage_limit: '额度冷却',
+                        quota: '配额冷却',
+                        auth: '鉴权冷却',
+                        rate_limit: '限流冷却',
+                        refresh: '刷新冷却'
+                    }[account?.cooldownReason] || '共享冷却';
+                },
+
+                // 冷却徽章悬停提示：原因 + HTTP 状态码 + 截止时间 + 手动解除说明。
+                chatGPTCooldownBadgeTitle(account) {
+                    if (!this.chatGPTCooldownActive(account)) return '';
+                    const reason = this.chatGPTCooldownReasonLabel(account?.cooldownReason);
+                    const status = Number(account?.cooldownStatus) || 0;
+                    return `账户共享冷却（${reason}${status > 0 ? '，HTTP ' + status : ''}），冷却至 ${this.formatChatGPTDate(account.cooldownUntil)}：同账户全部 Provider 暂停准入，可在详情中手动解除`;
+                },
+
+                chatGPTCooldownRemainingText(account) {
+                    const until = Date.parse(account?.cooldownUntil || '');
+                    const now = this.chatGPTNow || Date.now();
+                    if (!Number.isFinite(until) || until <= now) return '';
+                    const seconds = Math.ceil((until - now) / 1000);
+                    if (seconds >= 3600) {
+                        const hours = Math.floor(seconds / 3600);
+                        const minutes = Math.floor((seconds % 3600) / 60);
+                        return `${hours} 小时${minutes > 0 ? ' ' + minutes + ' 分钟' : ''}`;
+                    }
+                    if (seconds >= 60) {
+                        const minutes = Math.floor(seconds / 60);
+                        const rest = seconds % 60;
+                        return `${minutes} 分钟${rest > 0 ? ' ' + rest + ' 秒' : ''}`;
+                    }
+                    return `${seconds} 秒`;
+                },
+
+                chatGPTCooldownSummaryText(account) {
+                    if (!this.chatGPTCooldownActive(account)) return '常开，当前未冷却';
+                    const reason = this.chatGPTCooldownReasonLabel(account?.cooldownReason);
+                    const status = Number(account?.cooldownStatus) || 0;
+                    const remaining = this.chatGPTCooldownRemainingText(account);
+                    return `冷却中（${reason}${status > 0 ? '，HTTP ' + status : ''}）${remaining ? '，剩余 ' + remaining : ''}，冷却至 ${this.formatChatGPTDate(account.cooldownUntil)}`;
+                },
+
+                // 准入说明行：没有 admission 字段（旧后端）时不显示。共享冷却始终开启，
+                // 不再依据兼容字段 admission.sharedCooldown 隐藏冷却状态。
                 chatGPTAdmissionRows(account) {
                     const admission = this.chatGPTStatsOf(account).data?.admission;
                     if (!admission || typeof admission !== 'object') return [];
@@ -121,9 +179,12 @@
                     } else {
                         rows.push({ key: 'limits', label: '共享约束', value: this.config.directMode ? '直通模式下不生效' : '未启用，按各 Provider 自身上限' });
                     }
-                    rows.push({ key: 'cooldown', label: '额度冷却', value: !admission.sharedCooldown
-                        ? '未开启'
-                        : (admission.cooldownUntil ? '冷却至 ' + this.formatChatGPTDate(admission.cooldownUntil) : '已开启，当前未冷却') });
+                    const cooldownAccount = {
+                        cooldownUntil: admission.cooldownUntil || account?.cooldownUntil,
+                        cooldownReason: admission.cooldownReason || account?.cooldownReason,
+                        cooldownStatus: admission.cooldownStatus || account?.cooldownStatus
+                    };
+                    rows.push({ key: 'cooldown', label: '共享冷却', value: this.chatGPTCooldownSummaryText(cooldownAccount) });
                     return rows;
                 },
 
@@ -131,8 +192,8 @@
                     if (!account?.id || this.clearingChatGPTCooldown) return;
                     this.clearingChatGPTCooldown = account.id;
                     try {
-                        if (!(await this.askConfirm('手动解除后，该账户绑定的全部 Provider 立即恢复准入。上游额度若仍未恢复，下一次请求会再次触发冷却。', {
-                            title: '解除额度冷却', confirmText: '解除冷却'
+                        if (!(await this.askConfirm('手动解除后，该账户绑定的全部 Provider 立即恢复准入。上游额度或凭据若仍未恢复，下一次请求会再次触发冷却。', {
+                            title: '解除账户冷却', confirmText: '解除冷却'
                         }))) return;
                         const res = await fetch('/api/chatgpt/accounts/' + encodeURIComponent(account.id) + '/cooldown', { method: 'DELETE' });
                         if (!res.ok) throw new Error(await this.errorText(res, '解除冷却失败'));
@@ -140,7 +201,7 @@
                         if (data?.data?.account?.id === account.id) {
                             this.chatgptAccounts = this.chatgptAccounts.map(item => item.id === account.id ? data.data.account : item);
                         }
-                        this.showStatus(data?.data?.changed ? '已解除额度冷却' : '账户当前没有冷却', 'success');
+                        this.showStatus(data?.data?.changed ? '已解除账户冷却' : '账户当前没有冷却', 'success');
                         if (this.chatGPTStatsOf(account).data) void this.loadChatGPTAccountMetrics(account);
                     } catch (err) {
                         this.showStatus(err.message, 'error');

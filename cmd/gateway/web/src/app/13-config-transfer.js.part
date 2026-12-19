@@ -284,7 +284,10 @@
                 configTransferProviderKeyCountText(name) {
                     const provider = this.config?.providers?.[name];
                     if (!provider) return '不存在';
-                    if (provider.authType === 'chatgptOAuth' || provider.accountId) return 'OAuth 账户凭据';
+                    const accountIds = this.providerBoundAccountIds(provider);
+                    if (provider.authType === 'chatgptOAuth' || provider.accountId || (Array.isArray(provider.accountIds) && provider.accountIds.length > 0)) {
+                        return accountIds.length >= 2 ? `OAuth 账户凭据（${accountIds.length} 个）` : 'OAuth 账户凭据';
+                    }
                     const count = this.configTransferProviderKeyCount(provider);
                     const balance = provider.balance?.accessTokenConfigured || provider.balance?.accessToken ? ' · 独立余额查询令牌 1 个已配置' : '';
                     if (Array.isArray(provider.apiKeys) && provider.apiKeys.length) return `列表密钥 ${count} 个${balance}`;
@@ -330,7 +333,7 @@
 
                 configTransferExportHasOAuth() {
                     return Object.values(this.config?.providers || {}).some((provider) => (
-                        provider && (provider.authType === 'chatgptOAuth' || provider.accountId)
+                        provider && (provider.authType === 'chatgptOAuth' || provider.accountId || (Array.isArray(provider.accountIds) && provider.accountIds.length > 0))
                     ));
                 },
 
@@ -651,7 +654,17 @@
                     else if (provider?.apiKeyConfigured) parts.push('单值密钥已配置');
                     else parts.push('无密钥');
                     if (provider?.balanceTokenConfigured) parts.push('独立余额查询令牌 1 个已配置');
-                    if (provider?.sourceAccountId) parts.push(`OAuth 账户 ${provider.sourceAccountId}`);
+                    // 多账户优先使用 sourceAccountIds（单账户也填单元素数组）；旧后端只有 sourceAccountId。
+                    const sourceAccountIds = Array.isArray(provider?.sourceAccountIds)
+                        ? provider.sourceAccountIds.map(id => String(id || '')).filter(Boolean)
+                        : [];
+                    if (sourceAccountIds.length >= 2) {
+                        parts.push(`OAuth 账户 ${sourceAccountIds.length} 个（${sourceAccountIds.join('、')}）`);
+                    } else if (sourceAccountIds.length === 1) {
+                        parts.push(`OAuth 账户 ${sourceAccountIds[0]}`);
+                    } else if (provider?.sourceAccountId) {
+                        parts.push(`OAuth 账户 ${provider.sourceAccountId}`);
+                    }
                     return parts.join(' · ');
                 },
 

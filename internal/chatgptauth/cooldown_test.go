@@ -9,15 +9,19 @@ import (
 
 // 第五阶段：账户共享额度冷却。只使用临时目录与假账户。
 
-func TestReportUsageLimitRequiresSharedCooldown(t *testing.T) {
+func TestReportUsageLimitIsAlwaysEnabled(t *testing.T) {
 	env := newTestEnv(t)
 	id := env.addAccount("remote-1", "one@example.invalid", "fake-refresh", env.clock.Now().Add(time.Hour))
 	ticket := env.m.BeginInvocation(id, "codex", "gpt-x")
-	if got := env.m.ReportUsageLimit(ticket, env.clock.Now().Add(time.Hour)); !got.IsZero() {
-		t.Fatalf("未开启共享冷却时不应生效：%v", got)
+	env.m.SetSharedCooldown(false)
+	if !env.m.SharedCooldownEnabled() {
+		t.Fatal("共享冷却应始终开启")
 	}
-	if !env.m.CooldownUntil(id).IsZero() {
-		t.Fatal("未开启时不应冷却")
+	if got := env.m.ReportUsageLimit(ticket, env.clock.Now().Add(time.Hour)); got.IsZero() {
+		t.Fatal("SetSharedCooldown(false) 不应关闭账户冷却")
+	}
+	if env.m.CooldownUntil(id).IsZero() {
+		t.Fatal("报告额度耗尽后应进入冷却")
 	}
 	if got := env.m.ReportUsageLimit(nil, time.Time{}); !got.IsZero() {
 		t.Fatal("nil ticket 应为空操作")
@@ -137,38 +141,47 @@ func TestClearCooldownFloorAndEvents(t *testing.T) {
 	}
 }
 
-func TestCooldownSurvivesSuccessAndReauthButNotDisable(t *testing.T) {
+func TestCooldownSurvivesSuccessAndCredentialResetClears(t *testing.T) {
 	env := newTestEnv(t)
 	recorder := recordEvents(env.m)
-	env.m.SetSharedCooldown(true)
 	id := env.addAccount("remote-1", "one@example.invalid", "fake-refresh", env.clock.Now().Add(time.Hour))
 	inflight := env.m.BeginInvocation(id, "codex", "m")
 	env.m.ReportUsageLimit(env.m.BeginInvocation(id, "codex", "m"), env.clock.Now().Add(time.Hour))
 
-	// 成功请求与凭据替换都不解除冷却。
-	env.m.FinishInvocation(inflight, InvocationResult{Success: true})
+	// 成功不解除仍未到期的冷却。
+	env.m.FinishInvocation(env.m.BeginInvocation(id, "codex", "m"), InvocationResult{Success: true, HTTPStatus: 200})
+	if env.m.CooldownUntil(id).IsZero() {
+		t.Fatal("成功调用不应解除冷却")
+	}
+	// 迟到的旧成功同样不能清除冷却。
+	env.m.FinishInvocation(inflight, InvocationResult{Success: true, HTTPStatus: 200})
+	if env.m.CooldownUntil(id).IsZero() {
+		t.Fatal("旧成功不应解除冷却")
+	}
+
+	// 凭据替换清空冷却，并将异常恢复证据转交给凭据替换后的调用。
 	env.m.mu.Lock()
 	env.m.resetInvocationsLocked(env.m.accounts[id])
 	env.m.mu.Unlock()
-	if env.m.CooldownUntil(id).IsZero() {
-		t.Fatal("成功或凭据替换不应解除冷却")
+	if !env.m.CooldownUntil(id).IsZero() {
+		t.Fatal("凭据替换应清除旧凭据冷却")
+	}
+	env.m.FinishInvocation(env.m.BeginInvocation(id, "codex", "m"), InvocationResult{Success: true, HTTPStatus: 200})
+	if got := recorder.kinds(); len(got) != 2 || got[0] != EventCooldown || got[1] != EventRecovered {
+		t.Fatalf("凭据替换后新调用成功应恢复：%v", got)
 	}
 
-	// 关闭共享冷却：清除且不记事件；关闭前发出的请求重新开启后不生效。
+	// 手动调用兼容开关不改变常开语义或抬高序号下限。
 	stale := env.m.BeginInvocation(id, "codex", "m")
 	env.m.SetSharedCooldown(false)
-	if !env.m.CooldownUntil(id).IsZero() {
-		t.Fatal("关闭共享冷却后应清除")
+	if !env.m.SharedCooldownEnabled() {
+		t.Fatal("共享冷却必须常开")
 	}
-	env.m.SetSharedCooldown(true)
-	if !env.m.CooldownUntil(id).IsZero() {
-		t.Fatal("重新开启不应恢复旧冷却")
+	if got := env.m.ReportUsageLimit(stale, env.clock.Now().Add(time.Hour)); got.IsZero() {
+		t.Fatal("兼容开关不应抬高请求序号下限")
 	}
-	if got := env.m.ReportUsageLimit(stale, env.clock.Now().Add(time.Hour)); !got.IsZero() {
-		t.Fatal("关闭前发出的请求不应在重新开启后冷却")
-	}
-	if got := recorder.kinds(); len(got) != 1 || got[0] != EventCooldown {
-		t.Fatalf("事件 = %v，关闭冷却不应记事件", got)
+	if got := recorder.kinds(); len(got) != 3 || got[0] != EventCooldown || got[1] != EventRecovered || got[2] != EventCooldown {
+		t.Fatalf("事件 = %v", got)
 	}
 }
 

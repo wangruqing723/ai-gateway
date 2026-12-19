@@ -179,7 +179,18 @@
 
                 attemptOutcomeLabel(outcome) {
                     if (outcome === 'key_switched') return '密钥切换';
+                    if (outcome === 'account_switched') return '账户切换';
                     return outcome || '--';
+                },
+
+                // 尝试明细里的本地账户 ID 优先映射为已知账户邮箱；未知或已删除账户回退为 ID。
+                attemptAccountLabel(accountId) {
+                    if (!accountId) return '';
+                    const account = this.chatgptAccounts.find(item => item.id === accountId);
+                    if (!account) return accountId;
+                    const email = account.email || '';
+                    if (!email || email === accountId) return email || accountId;
+                    return `${email} (${accountId})`;
                 },
 
                 attemptDetailExplanation(detail) {
@@ -191,16 +202,27 @@
                         '403/key_auth': '鉴权失败',
                         '402/key_quota': '配额耗尽',
                         '429/key_rate_limit': '触发限流',
+                        '429/usage_limit': '额度耗尽',
+                        '429/account_rate_limit': '触发限流',
+                        '401/account_auth': '鉴权失败',
+                        '403/account_auth': '权限拒绝',
+                        '402/account_quota': '配额/付费拒绝',
+                        account_refresh_failed: '令牌刷新失败',
+                        account_reauth_required: '需重新授权',
                         no_selectable_key: '没有可选择的密钥',
                         account_paused: '绑定账户已暂停',
                         account_cooldown: '绑定账户额度冷却中'
                     };
                     if (detail?.kind === 'key_skip') return '无可选择密钥，跳过该 Provider';
+                    if (detail?.kind === 'account_auth_skip') return '绑定账户需重新授权或不可用，跳过该 Provider';
                     if (detail?.kind === 'account_cooldown') {
                         const seconds = Math.ceil(Number(detail.retryAfterMs) / 1000);
                         return Number.isFinite(seconds) && seconds > 0
                             ? `绑定账户额度冷却中，约 ${seconds} 秒后可重试`
                             : '绑定账户额度冷却中，跳过该 Provider';
+                    }
+                    if (detail?.outcome === 'account_switched') {
+                        return `当前账户${reasonLabels[detail.reason] || '失败'}，已切换到下一账户`;
                     }
                     if (detail?.outcome === 'key_switched') {
                         return `当前密钥${reasonLabels[detail.reason] || '失败'}，已切换到下一密钥`;
@@ -438,7 +460,7 @@
                         account_paused: '账户暂停',
                         account_resumed: '取消暂停',
                         account_recovered: '账户已恢复',
-                        account_cooldown: '额度冷却',
+                        account_cooldown: '账户冷却',
                         account_cooldown_cleared: '解除冷却'
                     }[event?.kind] || '状态变化';
                 },

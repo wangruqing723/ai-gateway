@@ -1,4 +1,18 @@
 
+                // providerBoundAccountIds 读取 Provider 绑定的有序 ChatGPT OAuth 账户 ID：
+                // 多账户优先取 accountIds，兼容旧单值 accountId；非 OAuth Provider 返回空数组。
+                providerBoundAccountIds(provider) {
+                    if (!provider || provider.authType !== 'chatgptOAuth') return [];
+                    const ids = [];
+                    const push = (value) => {
+                        const id = String(value || '').trim();
+                        if (id && !ids.includes(id)) ids.push(id);
+                    };
+                    if (Array.isArray(provider.accountIds)) provider.accountIds.forEach(push);
+                    if (!ids.length) push(provider.accountId);
+                    return ids;
+                },
+
                 normalizeProviderBalance(raw) {
                     if (!raw?.type) return undefined;
                     const out = { ...raw };
@@ -58,7 +72,7 @@
 
                 providerBalanceIdentity(name) {
                     const p = this.config.providers?.[name];
-                    return JSON.stringify([this.revision, p?.baseUrl, p?.balance, p?.apiKeys, p?.authType, p?.accountId]);
+                    return JSON.stringify([this.revision, p?.baseUrl, p?.balance, p?.apiKeys, p?.authType, p?.accountId, p?.accountIds]);
                 },
 
                 async loadProviderBalances() {
@@ -286,7 +300,7 @@
                 // 诊断只能使用已落盘的绑定，不使用配置页尚未保存的改动。
                 chatGPTDiagnoseProviders() {
                     return Object.entries(this._serverConfigData?.providers || {})
-                        .filter(([, provider]) => provider?.authType === 'chatgptOAuth' && provider.accountId === this.chatGPTDiagnoseAccountId)
+                        .filter(([, provider]) => provider?.authType === 'chatgptOAuth' && this.providerBoundAccountIds(provider).includes(this.chatGPTDiagnoseAccountId))
                         .sort(([a], [b]) => a.localeCompare(b))
                         .map(([name, provider]) => ({ name, enabled: provider.enabled !== false }));
                 },
@@ -1161,13 +1175,22 @@
                     const targetAccountId = this.chatGPTAccountBindTargetId;
                     return Object.entries(this.config.providers || {})
                         // 未绑定和已绑定到其他账户的 OAuth Provider 都可选；禁用状态不参与过滤。
-                        .filter(([, provider]) => provider?.authType === 'chatgptOAuth' && provider.accountId !== targetAccountId)
+                        .filter(([, provider]) => provider?.authType === 'chatgptOAuth' && !this.providerBoundAccountIds(provider).includes(targetAccountId))
                         .sort(([a], [b]) => a.localeCompare(b))
-                        .map(([name, provider]) => ({
-                            name,
-                            provider,
-                            account: this.chatgptAccounts.find(account => account.id === provider.accountId) || null
-                        }));
+                        .map(([name, provider]) => {
+                            const accountIds = this.providerBoundAccountIds(provider);
+                            const accounts = accountIds
+                                .map(id => this.chatgptAccounts.find(account => account.id === id))
+                                .filter(Boolean);
+                            return {
+                                name,
+                                provider,
+                                accountIds,
+                                accounts,
+                                listMode: Array.isArray(provider?.accountIds) && provider.accountIds.length > 0,
+                                account: accounts[0] || null
+                            };
+                        });
                 },
 
                 chatGPTAccountBindingTarget() {
@@ -1187,28 +1210,53 @@
                 },
 
                 chatGPTAccountBindProviderLabel(item) {
-                    const account = item?.account;
+                    const boundIds = Array.isArray(item?.accountIds) ? item.accountIds : this.providerBoundAccountIds(item?.provider);
                     const provider = item?.provider;
-                    const accountName = account?.email || account?.id || provider?.accountId || '';
-                    const binding = provider?.accountId ? `当前绑定 ${accountName || provider.accountId}` : '当前未绑定账户';
+                    const appendMode = item?.listMode || boundIds.length >= 2;
+                    let binding = '当前未绑定账户';
+                    if (appendMode) {
+                        binding = `当前已绑定 ${boundIds.length} 个账户（将追加到列表末尾）`;
+                    } else if (boundIds.length === 1) {
+                        const first = item?.account || this.chatgptAccounts.find(account => account.id === boundIds[0]);
+                        binding = `当前绑定 ${first?.email || first?.id || boundIds[0]}`;
+                    }
                     return `${item?.name || ''} · ${binding}${provider?.enabled === false ? '（已禁用，绑定后启用）' : ''}`;
                 },
 
                 chatGPTAccountBindProviderTip(item) {
-                    return item?.provider?.enabled === false
-                        ? '该 Provider 已禁用；绑定成功后会自动启用并参与请求转发。'
-                        : '';
+                    const boundIds = Array.isArray(item?.accountIds) ? item.accountIds : this.providerBoundAccountIds(item?.provider);
+                    const parts = [];
+                    if (item?.listMode || boundIds.length >= 2) parts.push('该 Provider 使用有序多账户列表，确认后会将所选账户追加到列表末尾。');
+                    if (item?.provider?.enabled === false) parts.push('该 Provider 已禁用；绑定成功后会自动启用并参与请求转发。');
+                    return parts.join('');
                 },
 
                 chatGPTAccountBindImpactText() {
                     const item = this.selectedChatGPTAccountBindingProvider();
                     if (!item) return '';
-                    const previousAccount = item.account?.email || item.provider.accountId;
-                    const binding = previousAccount
-                        ? `该 Provider 当前绑定账户 ${previousAccount}。确认后会解除原账户关联并绑定到所选账户。`
-                        : '该 Provider 当前未绑定账户。确认后会绑定到所选账户。';
+                    const boundIds = Array.isArray(item.accountIds) ? item.accountIds : this.providerBoundAccountIds(item.provider);
+                    const appendMode = item.listMode || boundIds.length >= 2;
+                    let binding;
+                    if (appendMode) {
+                        const names = boundIds.map(id => this.chatgptAccounts.find(account => account.id === id)?.email || id);
+                        binding = boundIds.length >= 2
+                            ? `该 Provider 当前已绑定 ${boundIds.length} 个账户（将追加到列表末尾）：${names.join('、')}。确认后所选账户会追加到末尾，现有账户和顺序保持不变。`
+                            : `该 Provider 使用有序账户列表（当前已绑定 ${boundIds.length} 个账户，将追加到列表末尾）：${names.join('、')}。确认后所选账户会追加到末尾，现有账户和顺序保持不变。`;
+                    } else if (boundIds.length === 1) {
+                        const previousAccount = item.account?.email || item.account?.id || boundIds[0];
+                        binding = `该 Provider 当前绑定账户 ${previousAccount}。确认后会解除原账户关联并绑定到所选账户。`;
+                    } else {
+                        binding = '该 Provider 当前未绑定账户。确认后会绑定到所选账户。';
+                    }
                     const disabledTip = item.provider.enabled === false ? ' Provider 已禁用，绑定后会自动启用。' : '';
                     return `${binding}${disabledTip} Provider 的路由和其他设置保留。`;
+                },
+
+                chatGPTAccountBindSubmitText() {
+                    if (this.bindingChatGPTAccountId) return '正在绑定…';
+                    const item = this.selectedChatGPTAccountBindingProvider();
+                    const boundIds = item ? (Array.isArray(item.accountIds) ? item.accountIds : this.providerBoundAccountIds(item.provider)) : [];
+                    return (item?.listMode || boundIds.length >= 2) ? '确认追加绑定' : '确认换绑';
                 },
 
                 openChatGPTAccountBindDialog(account) {
@@ -1236,7 +1284,7 @@
                     }
                     const account = this.chatgptAccounts.find(item => item.id === accountId);
                     const provider = this.config.providers?.[providerName];
-                    if (!account || account.status !== 'ready' || !provider || provider.authType !== 'chatgptOAuth' || provider.accountId === accountId) {
+                    if (!account || account.status !== 'ready' || !provider || provider.authType !== 'chatgptOAuth' || this.providerBoundAccountIds(provider).includes(accountId)) {
                         this.showStatus('账户或 Provider 绑定信息已变化，正在刷新页面数据', 'error');
                         await Promise.all([this.loadConfig(), this.loadChatGPTAccounts(false, false)]);
                         this.closeChatGPTAccountBindDialog();
@@ -1247,22 +1295,32 @@
                     try {
                         const url = `/api/chatgpt/accounts/${encodeURIComponent(accountId)}/bindings/${encodeURIComponent(providerName)}`;
                         const res = await fetch(url, { method: 'PUT' });
-                        if (!res.ok) throw new Error(await this.errorText(res, '更换 Provider 绑定账户失败'));
+                        if (!res.ok) throw new Error(await this.errorText(res, '绑定 Provider 账户失败'));
+                        const data = await res.json().catch(() => ({}));
+                        const mode = data?.mode || 'replaced';
                         const [configLoaded, accountsLoaded] = await Promise.all([
                             this.loadConfig(),
                             this.loadChatGPTAccounts(false, false)
                         ]);
                         if (!configLoaded || !accountsLoaded) {
                             this.showChatGPTAccountBindDialog = false;
-                            this.showStatus('Provider 已改绑，但页面数据刷新失败，请刷新页面', 'error');
+                            this.showStatus('Provider 绑定已更新，但页面数据刷新失败，请刷新页面', 'error');
                             return;
                         }
                         this.showChatGPTAccountBindDialog = false;
                         this.chatGPTAccountBindTargetId = '';
                         this.chatGPTAccountBindProvider = '';
-                        this.showStatus(`Provider「${providerName}」已绑定到 ${account.email || account.id}，原账户绑定已解除`, 'success');
+                        const label = account.email || account.id;
+                        if (mode === 'appended') {
+                            const count = Array.isArray(data?.accountIds) ? data.accountIds.length : 0;
+                            this.showStatus(`Provider「${providerName}」已将 ${label} 追加到绑定列表末尾${count ? '（共 ' + count + ' 个账户）' : ''}`, 'success');
+                        } else if (mode === 'unchanged') {
+                            this.showStatus(`Provider「${providerName}」已绑定 ${label}`, 'success');
+                        } else {
+                            this.showStatus(`Provider「${providerName}」已绑定到 ${label}，原账户绑定已解除`, 'success');
+                        }
                     } catch (err) {
-                        this.showStatus('更换 Provider 绑定账户失败: ' + err.message, 'error');
+                        this.showStatus('绑定 Provider 账户失败: ' + err.message, 'error');
                     } finally {
                         this.bindingChatGPTAccountId = '';
                     }
@@ -1274,25 +1332,42 @@
                         this.showStatus('请先保存或撤销未保存的配置修改，再解除绑定', 'error');
                         return;
                     }
-                    if (!(await this.askConfirm(
-                        `解除「${providerName}」与 ${account.email || account.id} 的绑定后，该 Provider 保留 ChatGPT OAuth 认证方式、清除账户关联并停用。之后可绑定其他账户，重新绑定成功后会自动启用 Provider。`,
-                        { title: '解除 ChatGPT 账户绑定', confirmText: '解绑并停用' }
-                    ))) return;
+                    const provider = this._serverConfigData?.providers?.[providerName] || this.config.providers?.[providerName];
+                    const remaining = this.providerBoundAccountIds(provider).filter(id => id !== account.id).length;
+                    const name = account.email || account.id;
+                    const confirm = remaining > 0
+                        ? {
+                            text: `解除「${providerName}」与 ${name} 的绑定后，该 Provider 仅移除该账户，Provider 保持原启停状态，剩余 ${remaining} 个账户继续按顺序使用。`,
+                            confirmText: '确认移除'
+                        }
+                        : {
+                            text: `解除「${providerName}」与 ${name} 的绑定后，该 Provider 保留 ChatGPT OAuth 认证方式、清除账户关联，Provider 将自动禁用。之后可绑定其他账户，重新绑定成功后会自动启用 Provider。`,
+                            confirmText: '解绑并停用'
+                        };
+                    if (!(await this.askConfirm(confirm.text, { title: '解除 ChatGPT 账户绑定', confirmText: confirm.confirmText }))) return;
 
                     this.unbindingChatGPTProvider = providerName;
                     try {
                         const url = `/api/chatgpt/accounts/${encodeURIComponent(account.id)}/bindings/${encodeURIComponent(providerName)}`;
                         const res = await fetch(url, { method: 'DELETE' });
                         if (!res.ok) throw new Error(await this.errorText(res, '解除绑定失败'));
+                        const data = await res.json().catch(() => ({}));
+                        const remainingAccounts = Number(data?.remainingAccounts) || remaining;
                         const [configLoaded, accountsLoaded] = await Promise.all([
                             this.loadConfig(),
                             this.loadChatGPTAccounts(false, false)
                         ]);
                         if (!configLoaded || !accountsLoaded) {
-                            this.showStatus('绑定已解除且 Provider 已停用，但页面数据刷新失败，请刷新页面', 'error');
+                            this.showStatus(remainingAccounts > 0
+                                ? 'Provider 绑定已更新，但页面数据刷新失败，请刷新页面'
+                                : '绑定已解除且 Provider 已停用，但页面数据刷新失败，请刷新页面', 'error');
                             return;
                         }
-                        this.showStatus(`Provider「${providerName}」已解除绑定并停用，现在可以删除该账户`, 'success');
+                        if (remainingAccounts > 0) {
+                            this.showStatus(`Provider「${providerName}」已移除 ${name}，剩余 ${remainingAccounts} 个账户，Provider 保持原启停状态`, 'success');
+                        } else {
+                            this.showStatus(`Provider「${providerName}」已解除绑定并停用，现在可以删除该账户`, 'success');
+                        }
                     } catch (err) {
                         this.showStatus('解除 ChatGPT 账户绑定失败: ' + err.message, 'error');
                     } finally {
@@ -1378,8 +1453,15 @@
                         if (this.providerModalTab === 'keys' || this.providerModalTab === 'balance') {
                             this.providerModalTab = 'basic';
                         }
-                    } else if (this.providerForm.baseUrl === 'https://chatgpt.com/backend-api/codex') {
-                        this.providerForm.baseUrl = '';
+                        // 兼容旧表单里的单值 accountId：切换为 OAuth 时并入有序列表。
+                        const existing = this.providerFormAccountIds();
+                        this.setProviderFormAccountIds(existing);
+                    } else {
+                        if (this.providerForm.baseUrl === 'https://chatgpt.com/backend-api/codex') {
+                            this.providerForm.baseUrl = '';
+                        }
+                        // 非 OAuth Provider 不保留隐藏的账户绑定。
+                        this.setProviderFormAccountIds([]);
                     }
                     if (this.providerForm.authType !== 'chatgptOAuth' && !this.providerForm.apiKeys.length) {
                         const created = this.newProviderKey();
@@ -1642,6 +1724,7 @@
                         format: selectedChatGPTAccount ? 'openai-responses' : 'anthropic',
                         authType: selectedChatGPTAccount ? 'chatgptOAuth' : '',
                         accountId: selectedChatGPTAccount?.id || '',
+                        accountIds: selectedChatGPTAccount?.id ? [selectedChatGPTAccount.id] : [],
                         maxConcurrent: 5,
                         maxPerSecond: 0,
                         maxQueueWait: 30000,
@@ -1698,7 +1781,8 @@
                         keyListOriginallyConfigured: rawApiKeys !== null,
                         format: p.format,
                         authType: p.authType || '',
-                        accountId: p.accountId || '',
+                        accountId: this.providerBoundAccountIds(p).length === 1 ? this.providerBoundAccountIds(p)[0] : '',
+                        accountIds: this.providerBoundAccountIds(p),
                         maxConcurrent: p.maxConcurrent,
                         maxPerSecond: p.maxPerSecond,
                         maxQueueWait: p.maxQueueWait,
@@ -1744,7 +1828,8 @@
                         keyListOriginallyConfigured: false,
                         format: p.format,
                         authType: p.authType || '',
-                        accountId: p.accountId || '',
+                        accountId: this.providerBoundAccountIds(p).length === 1 ? this.providerBoundAccountIds(p)[0] : '',
+                        accountIds: this.providerBoundAccountIds(p),
                         maxConcurrent: p.maxConcurrent,
                         maxPerSecond: p.maxPerSecond,
                         maxQueueWait: p.maxQueueWait,
@@ -1805,8 +1890,13 @@
                     }
 
                     const oauth = this.providerForm.authType === 'chatgptOAuth';
-                    if (oauth && !this.providerForm.accountId) {
-                        this.showStatus('请选择已连接的 ChatGPT 账户，或先在 Provider 页连接账户', 'error');
+                    const boundAccountIds = oauth ? this.providerFormAccountIds() : [];
+                    if (oauth && this.providerForm.enabled !== false && boundAccountIds.length < 1) {
+                        this.showStatus('请至少绑定 1 个已连接的 ChatGPT 账户', 'error');
+                        return;
+                    }
+                    if (oauth && boundAccountIds.length > 100) {
+                        this.showStatus('每个 Provider 最多绑定 100 个 ChatGPT 账户', 'error');
                         return;
                     }
 
@@ -1836,6 +1926,8 @@
                         apiKey = legacyKey?.value || (legacyKey?.valueConfigured ? '__AI_GATEWAY_KEEP_API_KEY__' : '');
                     }
                     const snapshot = this.snapshotConfig();
+                    const singleAccountId = boundAccountIds.length === 1 ? boundAccountIds[0] : undefined;
+                    const accountIds = boundAccountIds.length >= 2 ? boundAccountIds : undefined;
                     this.config.providers[this.providerForm.name] = {
                         baseUrl: oauth ? 'https://chatgpt.com/backend-api/codex' : this.providerForm.baseUrl,
                         apiKey,
@@ -1844,7 +1936,9 @@
                         keyCooldown,
                         format: oauth ? 'openai-responses' : this.providerForm.format,
                         authType: oauth ? 'chatgptOAuth' : undefined,
-                        accountId: oauth ? this.providerForm.accountId : undefined,
+                        // 单账户写 accountId，多账户写 accountIds；两者互斥，空列表在停用态合法。
+                        accountId: oauth ? singleAccountId : undefined,
+                        accountIds: oauth ? accountIds : undefined,
                         balance: oauth ? undefined : this.providerBalancePayload(this.providerForm.balance),
                         modelCatalog: oauth && catalogVersion ? { clientVersion: catalogVersion } : undefined,
                         maxConcurrent: this.providerForm.maxConcurrent || 5,
@@ -1931,26 +2025,139 @@
                     return this.chatgptAccounts.filter(account => this.providerChatGPTAccountMatchesFilter(account));
                 },
 
-                selectedProviderChatGPTAccount() {
-                    return this.chatgptAccounts.find(account => account.id === this.providerForm.accountId) || null;
+                // 表单里的账户列表始终是去重、去空白的字符串数组，accountId 只作为单账户兼容镜像。
+                providerFormAccountIds() {
+                    const raw = Array.isArray(this.providerForm?.accountIds) ? this.providerForm.accountIds : [];
+                    const ids = [];
+                    for (const value of raw) {
+                        const id = String(value || '').trim();
+                        if (id && !ids.includes(id)) ids.push(id);
+                    }
+                    if (!ids.length && this.providerForm?.accountId) {
+                        const single = String(this.providerForm.accountId).trim();
+                        if (single) ids.push(single);
+                    }
+                    return ids;
+                },
+
+                setProviderFormAccountIds(ids) {
+                    const next = [];
+                    for (const value of (Array.isArray(ids) ? ids : [])) {
+                        const id = String(value || '').trim();
+                        if (id && !next.includes(id)) next.push(id);
+                    }
+                    this.providerForm.accountIds = next;
+                    this.providerForm.accountId = next.length === 1 ? next[0] : '';
+                },
+
+                // 抽屉有序列表每一行的展示数据：账户、套餐、暂停/重授权/冷却/新鲜主窗口剩余用量。
+                providerFormChatGPTAccountRows() {
+                    return this.providerFormAccountIds().map((id) => this.providerChatGPTAccountRow(id));
+                },
+
+                providerChatGPTAccountRow(accountId) {
+                    const account = this.chatgptAccounts.find(item => item.id === accountId) || null;
+                    const plan = account ? (account.usage?.planType || account.plan || '') : '';
+                    const reauth = !account || account.status !== 'ready' || this.chatGPTAuthorizationCategory(account) === 'reauthorization_required';
+                    const paused = !!account && account.enabled === false;
+                    const cooling = !!account && this.chatGPTCooldownActive(account);
+                    const coolingReason = cooling ? this.chatGPTCooldownReasonLabel(account.cooldownReason) : '';
+                    const coolingUntil = cooling ? this.formatChatGPTDate(account.cooldownUntil) : '';
+                    const coolingRemaining = cooling ? this.chatGPTCooldownRemainingText(account) : '';
+                    let primaryRemaining = null;
+                    if (account && account.usageState?.freshness === 'fresh'
+                        && !(account.usageState?.resetPendingWindows || []).includes('primary')) {
+                        const window = (account.usage?.windows || []).find(item => item?.name === 'primary');
+                        const value = Number(window?.remainingPercent);
+                        if (window?.remainingPercent !== null && window?.remainingPercent !== undefined && Number.isFinite(value)) {
+                            primaryRemaining = Math.round(value);
+                        }
+                    }
+                    return {
+                        id: accountId,
+                        account,
+                        label: account?.email || accountId,
+                        plan,
+                        reauth,
+                        paused,
+                        cooling,
+                        coolingReason,
+                        coolingUntil,
+                        coolingRemaining,
+                        primaryRemaining
+                    };
+                },
+
+                // Provider 表格单元格摘要：0 个未绑定、1 个维持单账户展示、多账户给出首账户与可选计数。
+                providerChatGPTAccountSummary(provider) {
+                    const ids = this.providerBoundAccountIds(provider);
+                    const accounts = ids.map(id => this.chatgptAccounts.find(account => account.id === id) || null);
+                    const known = accounts.filter(Boolean);
+                    const selectable = known.filter(account => account.status === 'ready'
+                        && account.enabled !== false
+                        && !this.chatGPTCooldownActive(account)).length;
+                    const cooling = known.filter(account => this.chatGPTCooldownActive(account)).length;
+                    const paused = known.filter(account => account.enabled === false).length;
+                    const reauth = accounts.filter(account => !account || account.status !== 'ready').length;
+                    const first = accounts[0];
+                    const firstName = first?.email || ids[0] || '';
+                    const order = ids.map((id, index) => {
+                        const account = accounts[index];
+                        const label = account?.email || id;
+                        const flags = [];
+                        if (!account) flags.push('账户不存在');
+                        else {
+                            if (account.status !== 'ready') flags.push('需重新授权');
+                            if (account.enabled === false) flags.push('已暂停');
+                            if (this.chatGPTCooldownActive(account)) flags.push('冷却中（' + this.chatGPTCooldownReasonLabel(account.cooldownReason) + '）');
+                        }
+                        return `${index + 1}. ${label}${flags.length ? '（' + flags.join('、') + '）' : ''}`;
+                    });
+                    const title = ids.length
+                        ? '绑定账户（按顺序优先使用）：\n' + order.join('\n')
+                        : '未绑定 ChatGPT OAuth 账户';
+                    return {
+                        ids,
+                        accounts,
+                        known,
+                        count: ids.length,
+                        first,
+                        firstName,
+                        selectable,
+                        cooling,
+                        paused,
+                        reauth,
+                        allPaused: ids.length > 0 && known.length === ids.length && known.every(account => account.enabled === false),
+                        title,
+                        hint: ids.length >= 2
+                            ? `${selectable}/${ids.length} 可选`
+                                + (cooling > 0 ? ` · 冷却 ${cooling}` : '')
+                                + (paused > 0 ? ` · 暂停 ${paused}` : '')
+                                + (reauth > 0 ? ` · 需重授权 ${reauth}` : '')
+                            : '',
+                        summaryText: ids.length === 0 ? '未绑定账户'
+                            : ids.length === 1 ? (first?.email || ids[0])
+                                : `${firstName} 等 ${ids.length} 个账户`
+                    };
                 },
 
                 providerChatGPTAccountPickerOptions() {
-                    return [
-                        { id: '', account: null, disabled: false },
-                        ...this.filteredProviderChatGPTAccounts().map(account => ({
-                            id: account.id,
-                            account,
-                            disabled: account.status !== 'ready'
-                        }))
-                    ];
+                    const bound = new Set(this.providerFormAccountIds());
+                    return this.filteredProviderChatGPTAccounts().map((account) => {
+                        const added = bound.has(account.id);
+                        const reauth = account.status !== 'ready';
+                        return { id: account.id, account, added, reauth, disabled: added || reauth };
+                    });
                 },
 
                 providerChatGPTAccountOptionLabel(option) {
                     const account = option?.account;
-                    if (!account) return '选择已连接账户';
+                    if (!account) return '';
                     const plan = account.usage?.planType || account.plan;
-                    return (account.email || account.id) + (plan ? ' · ' + plan : '') + (account.status === 'ready' ? '' : '（需重新授权）') + (account.enabled === false ? '（已暂停）' : '');
+                    return (account.email || account.id) + (plan ? ' · ' + plan : '')
+                        + (option.added ? '（已添加）' : '')
+                        + (option.reauth ? '（需重新授权）' : '')
+                        + (account.enabled === false ? '（已暂停）' : '');
                 },
 
                 openProviderChatGPTAccountPicker() {
@@ -1978,12 +2185,32 @@
                 },
 
                 chooseProviderChatGPTAccount(accountId) {
-                    if (accountId) {
-                        const account = this.chatgptAccounts.find(item => item.id === accountId);
-                        if (!account || account.status !== 'ready') return;
+                    const account = this.chatgptAccounts.find(item => item.id === accountId);
+                    if (!account || account.status !== 'ready') return;
+                    const ids = this.providerFormAccountIds();
+                    if (ids.includes(accountId)) return;
+                    if (ids.length >= 100) {
+                        this.showStatus('每个 Provider 最多绑定 100 个 ChatGPT 账户', 'error');
+                        return;
                     }
-                    this.providerForm.accountId = accountId;
+                    this.setProviderFormAccountIds([...ids, accountId]);
                     this.closeProviderChatGPTAccountPicker(true);
+                },
+
+                removeProviderChatGPTAccount(accountId) {
+                    const ids = this.providerFormAccountIds();
+                    if (!ids.includes(accountId)) return;
+                    this.setProviderFormAccountIds(ids.filter(id => id !== accountId));
+                },
+
+                moveProviderChatGPTAccount(accountId, direction) {
+                    const ids = this.providerFormAccountIds();
+                    const index = ids.indexOf(accountId);
+                    if (index < 0) return;
+                    const target = index + direction;
+                    if (target < 0 || target >= ids.length) return;
+                    [ids[index], ids[target]] = [ids[target], ids[index]];
+                    this.setProviderFormAccountIds(ids);
                 },
 
                 moveProviderChatGPTAccountActive(direction) {

@@ -423,6 +423,7 @@
                     format: 'anthropic',
                     authType: '',
                     accountId: '',
+                    accountIds: [],
                     maxConcurrent: 5,
                     maxPerSecond: 0,
                     maxQueueWait: 30000,

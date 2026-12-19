@@ -182,7 +182,7 @@ const backgroundOf = config => ({
         await page.evaluate(() => window.Alpine.$data(document.body).saveConfig());
         await page.waitForFunction(() => window.Alpine.$data(document.body).revision === 'fake-2');
         assert.deepEqual(state.puts.at(-1).chatgptBackground, { usageRefresh: true, activeWindowMinutes: 120 });
-        assert.deepEqual(state.puts.at(-1).chatgptAccountLimits, { sharedCooldown: true }, '其他块照常回传');
+        assert.deepEqual(state.puts.at(-1).chatgptAccountLimits, {}, '共享冷却常开后不下发 sharedCooldown');
         await page.waitForFunction(() => document.querySelector('[data-testid="chatgpt-background-status"]')?.dataset.status === 'unsupported');
         assert.match(await status.textContent(), /平台不支持跨进程文件锁/);
         assert.deepEqual(plain(await data(() => window.Alpine.$data(document.body).config.chatgptBackground)),

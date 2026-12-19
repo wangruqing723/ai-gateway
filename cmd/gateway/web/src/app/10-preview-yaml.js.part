@@ -166,6 +166,7 @@
 
                 providersYaml() {
                     return Object.entries(this.config.providers || {}).map(([name, p]) => {
+                        const boundAccountIds = this.providerBoundAccountIds(p);
                         const apiKeys = Array.isArray(p.apiKeys) ? p.apiKeys : [];
                         const listMode = apiKeys.length > 0;
                         const apiKeyValue = p.apiKeyConfigured || p.apiKey
@@ -194,7 +195,11 @@
                             if (keyCooldown.rateLimitMs !== null) lines.push(`      rateLimitMs: ${keyCooldown.rateLimitMs}`);
                         }
                         if (p.authType) lines.push(`    authType: ${p.authType}`);
-                        if (p.accountId) lines.push(`    accountId: ${p.accountId}`);
+                        if (boundAccountIds.length === 1) lines.push(`    accountId: ${boundAccountIds[0]}`);
+                        if (boundAccountIds.length >= 2) {
+                            lines.push('    accountIds:');
+                            boundAccountIds.forEach((id) => lines.push(`      - ${JSON.stringify(id)}`));
+                        }
                         const balance = this.providerBalancePayload(p.balance);
                         if (balance) {
                             lines.push('    balance:');

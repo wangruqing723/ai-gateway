@@ -142,6 +142,110 @@ func (m *Manager) IsPaused(id string) bool {
 	return item != nil && item.Paused
 }
 
+// AccountSelection 是按绑定顺序检查账户后的选择结果与不可选账户摘要。
+type AccountSelection struct {
+	AccountID       string
+	HasMore         bool
+	SoonestCooldown time.Time
+	PausedCount     int
+	CooldownCount   int
+	ReauthCount     int
+	MissingCount    int
+}
+
+// AccountsSummary 是一组绑定账户的完整分类快照。
+type AccountsSummary struct {
+	Total           int
+	SelectableIDs   []string
+	PausedIDs       []string
+	CooldownIDs     []string
+	ReauthIDs       []string
+	MissingIDs      []string
+	SoonestCooldown time.Time
+}
+
+func accountNeedsReauth(item *account, now time.Time) bool {
+	return item.NeedsReauth || (item.RefreshToken == "" && (item.ExpiresAt.IsZero() || !item.ExpiresAt.After(now)))
+}
+
+func accountSelectableLocked(m *Manager, item *account, now time.Time) bool {
+	return item != nil && !item.Paused && !accountNeedsReauth(item, now) && m.cooldownUntilLocked(item).IsZero()
+}
+
+// SelectAccount 按绑定顺序选择首个可用账户。若未命中可选账户则返回所有不可选类别的精确计数。
+func (m *Manager) SelectAccount(accountIDs []string, excluded map[string]struct{}) AccountSelection {
+	m.syncShared()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	now := m.now()
+	var result AccountSelection
+	for _, id := range accountIDs {
+		if _, skip := excluded[id]; skip {
+			continue
+		}
+		item := m.accounts[id]
+		if item == nil {
+			result.MissingCount++
+			continue
+		}
+		if item.Paused {
+			result.PausedCount++
+			continue
+		}
+		if accountNeedsReauth(item, now) {
+			result.ReauthCount++
+			continue
+		}
+		if until := m.cooldownUntilLocked(item); !until.IsZero() {
+			result.CooldownCount++
+			if result.SoonestCooldown.IsZero() || until.Before(result.SoonestCooldown) {
+				result.SoonestCooldown = until
+			}
+			continue
+		}
+		if result.AccountID == "" {
+			result.AccountID = id
+			continue
+		}
+		result.HasMore = true
+		break
+	}
+	return result
+}
+
+// InspectAccounts 对绑定账户完整扫描并按选择优先级分类。
+func (m *Manager) InspectAccounts(accountIDs []string) AccountsSummary {
+	m.syncShared()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	now := m.now()
+	result := AccountsSummary{Total: len(accountIDs)}
+	for _, id := range accountIDs {
+		item := m.accounts[id]
+		if item == nil {
+			result.MissingIDs = append(result.MissingIDs, id)
+			continue
+		}
+		if item.Paused {
+			result.PausedIDs = append(result.PausedIDs, id)
+			continue
+		}
+		if accountNeedsReauth(item, now) {
+			result.ReauthIDs = append(result.ReauthIDs, id)
+			continue
+		}
+		if until := m.cooldownUntilLocked(item); !until.IsZero() {
+			result.CooldownIDs = append(result.CooldownIDs, id)
+			if result.SoonestCooldown.IsZero() || until.Before(result.SoonestCooldown) {
+				result.SoonestCooldown = until
+			}
+			continue
+		}
+		result.SelectableIDs = append(result.SelectableIDs, id)
+	}
+	return result
+}
+
 // wakeAdmissionWatchersLocked 以 cause 唤醒该账户全部未准入的等待者。调用方持有 m.mu 写锁。
 func wakeAdmissionWatchersLocked(item *account, cause error) {
 	item.watchers.mu.Lock()

@@ -23,7 +23,9 @@ import (
 const (
 	maxProviderQueryRequestBytes = 64 << 10
 	providerCatalogBudget        = 30 * time.Second
-	providerBalanceBatchBudget   = 60 * time.Second
+	// 多账户 OAuth 目录查询按配置顺序尝试可选择账户，所有账户共享 10s 预算。
+	providerCatalogMultiAccountBudget = 10 * time.Second
+	providerBalanceBatchBudget        = 60 * time.Second
 )
 
 // Provider 查询与模型调用分离：余额不更新健康、密钥冷却或调用统计。
@@ -181,6 +183,7 @@ func cloneQueryProvider(p *config.Provider) *config.Provider {
 	}
 	out := *p
 	out.APIKeys = append([]config.ProviderKey{}, p.APIKeys...)
+	out.AccountIDs = append([]string(nil), p.AccountIDs...)
 	if p.Balance != nil {
 		b := *p.Balance
 		out.Balance = &b
@@ -207,9 +210,19 @@ func queryDigest(value any) string {
 
 func providerCatalogConnection(p *config.Provider) string {
 	return queryDigest(struct {
-		BaseURL, Format, AuthType, AccountID, UserAgent, Proxy, ClientVersion string
-		Headers                                                               map[string]string
-	}{p.BaseURL, p.Format, p.AuthType, p.AccountID, p.UserAgent, p.Proxy, p.ModelCatalogVersion(), p.ExtraHeaders})
+		BaseURL, Format, AuthType, UserAgent, Proxy, ClientVersion string
+		AccountIDs                                                 []string
+		Headers                                                    map[string]string
+	}{
+		BaseURL:       p.BaseURL,
+		Format:        p.Format,
+		AuthType:      p.AuthType,
+		UserAgent:     p.UserAgent,
+		Proxy:         p.Proxy,
+		ClientVersion: p.ModelCatalogVersion(),
+		AccountIDs:    p.BoundAccountIDs(),
+		Headers:       p.ExtraHeaders,
+	})
 }
 
 func (s *server) providerQuerySnapshot(name string) (*config.Provider, string) {
@@ -445,6 +458,20 @@ func (s *server) writeChatGPTProviderModels(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusServiceUnavailable, "oauth_unavailable", "OAuth 账户管理器不可用")
 		return
 	}
+	accountIDs := p.BoundAccountIDs()
+	if len(accountIDs) == 0 {
+		s.writeCatalogCredentialError(w, chatgptauth.ErrAccountNotFound)
+		return
+	}
+	if len(accountIDs) == 1 {
+		// 单账户（含单元素 accountIds）保持既有兼容路径：暂停账户不阻断管理查询，直接校验凭据身份。
+		s.writeSingleChatGPTProviderModels(w, r, name, p, accountIDs[0], force)
+		return
+	}
+	s.writeMultiChatGPTProviderModels(w, r, name, p, accountIDs, force)
+}
+
+func (s *server) writeSingleChatGPTProviderModels(w http.ResponseWriter, r *http.Request, name string, p *config.Provider, accountID string, force bool) {
 	connection := providerCatalogConnection(p)
 	ctx, cancel := s.providerQueryContextWithTimeout(r.Context(), providerCatalogBudget)
 	defer cancel()
@@ -458,7 +485,7 @@ func (s *server) writeChatGPTProviderModels(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusConflict, "configuration_changed", "提供商配置已变化，请重新查询")
 		return
 	}
-	identity, err := s.chatgptAuth.CatalogIdentity(p.AccountID)
+	identity, err := s.chatgptAuth.CatalogIdentity(accountID)
 	if err != nil {
 		s.writeCatalogCredentialError(w, err)
 		return
@@ -474,7 +501,7 @@ func (s *server) writeChatGPTProviderModels(w http.ResponseWriter, r *http.Reque
 		}
 		return
 	}
-	if old != nil && fresh && !force && s.providerCatalogCurrent(name, connection) && s.chatgptAuth.CatalogIdentityCurrent(p.AccountID, identity) {
+	if old != nil && fresh && !force && s.providerCatalogCurrent(name, connection) && s.chatgptAuth.CatalogIdentityCurrent(accountID, identity) {
 		writeCatalogResult(w, name, old, true, false, "")
 		return
 	}
@@ -483,7 +510,7 @@ func (s *server) writeChatGPTProviderModels(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadGateway, "upstream_error", "模型目录查询代理不可用")
 		return
 	}
-	token, remoteID, captured, err := s.chatgptAuth.CatalogCredentials(ctx, p.AccountID, client)
+	token, remoteID, captured, err := s.chatgptAuth.CatalogCredentials(ctx, accountID, client)
 	if err != nil {
 		s.writeCatalogCredentialError(w, err)
 		return
@@ -491,7 +518,7 @@ func (s *server) writeChatGPTProviderModels(w http.ResponseWriter, r *http.Reque
 	identity = captured
 	old, _ = s.modelCatalogCache.Lookup(name, connection, identity)
 	result, failure := providermodels.Fetch(ctx, client, providermodels.Query{BaseURL: p.BaseURL, ClientVersion: p.ModelCatalogVersion(), Token: token, AccountID: remoteID, UserAgent: p.UserAgent, ExtraHeaders: p.ExtraHeaders})
-	if !s.providerCatalogCurrent(name, connection) || !s.chatgptAuth.CatalogIdentityCurrent(p.AccountID, identity) {
+	if !s.providerCatalogCurrent(name, connection) || !s.chatgptAuth.CatalogIdentityCurrent(accountID, identity) {
 		writeJSONError(w, http.StatusConflict, "configuration_changed", "提供商配置或账户凭据已变化，请重新查询")
 		return
 	}
@@ -515,6 +542,202 @@ func (s *server) writeChatGPTProviderModels(w http.ResponseWriter, r *http.Reque
 	}
 	finish(identity, result)
 	writeCatalogResult(w, name, result, false, false, "")
+}
+
+// writeMultiChatGPTProviderModels 按配置顺序尝试可选择账户；账户级失败切换下一账户，
+// 不写入账户冷却，所有账户共享一次 10s 预算。
+func (s *server) writeMultiChatGPTProviderModels(w http.ResponseWriter, r *http.Request, name string, p *config.Provider, accountIDs []string, force bool) {
+	connection := providerCatalogConnection(p)
+	ctx, cancel := s.providerQueryContextWithTimeout(r.Context(), providerCatalogMultiAccountBudget)
+	defer cancel()
+	finish, err := s.modelCatalogCache.Lease(ctx, name, connection)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "query_cancelled", "模型目录查询等待已结束")
+		return
+	}
+	defer finish(nil, nil)
+	if !s.providerCatalogCurrent(name, connection) {
+		writeJSONError(w, http.StatusConflict, "configuration_changed", "提供商配置已变化，请重新查询")
+		return
+	}
+	summary := s.chatgptAuth.InspectAccounts(accountIDs)
+	if len(summary.SelectableIDs) == 0 {
+		if s.writeCatalogCachedIfFresh(w, name, connection, accountIDs, force) {
+			return
+		}
+		if !summary.SoonestCooldown.IsZero() {
+			setCatalogRetryAfter(w, time.Until(summary.SoonestCooldown))
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "no_selectable_provider_account", "没有可选择的 ChatGPT OAuth 账户")
+		return
+	}
+	selectable := summary.SelectableIDs
+	for _, id := range selectable {
+		identity, err := s.chatgptAuth.CatalogIdentity(id)
+		if err != nil {
+			continue
+		}
+		old, fresh := s.modelCatalogCache.Lookup(name, connection, identity)
+		if old != nil && fresh && !force && s.providerCatalogCurrent(name, connection) && s.chatgptAuth.CatalogIdentityCurrent(id, identity) {
+			writeCatalogResult(w, name, old, true, false, "")
+			return
+		}
+	}
+	client, err := s.resolveClient(p.Proxy)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "upstream_error", "模型目录查询代理不可用")
+		return
+	}
+	var (
+		lastFailure    *providermodels.QueryError
+		lastCredErr    error
+		staleResult    *providermodels.Result
+		backoffFailure *providermodels.QueryError
+		backoffWait    time.Duration
+	)
+	for index, id := range selectable {
+		if ctx.Err() != nil {
+			break
+		}
+		if !s.providerCatalogCurrent(name, connection) {
+			writeJSONError(w, http.StatusConflict, "configuration_changed", "提供商配置已变化，请重新查询")
+			return
+		}
+		identity, err := s.chatgptAuth.CatalogIdentity(id)
+		if err != nil {
+			lastCredErr, lastFailure = err, nil
+			continue
+		}
+		old, _ := s.modelCatalogCache.Lookup(name, connection, identity)
+		if old != nil {
+			staleResult = old
+		}
+		if failure, wait := s.modelCatalogCache.Failure(name, connection, identity); failure != nil && wait > 0 {
+			backoffFailure, backoffWait = failure, wait
+			continue
+		}
+		token, remoteID, captured, err := s.chatgptAuth.CatalogCredentials(ctx, id, client)
+		if err != nil {
+			lastCredErr, lastFailure = err, nil
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		identity = captured
+		old, _ = s.modelCatalogCache.Lookup(name, connection, identity)
+		if old != nil {
+			staleResult = old
+		}
+		result, failure := providermodels.Fetch(ctx, client, providermodels.Query{BaseURL: p.BaseURL, ClientVersion: p.ModelCatalogVersion(), Token: token, AccountID: remoteID, UserAgent: p.UserAgent, ExtraHeaders: p.ExtraHeaders})
+		if !s.providerCatalogCurrent(name, connection) || !s.chatgptAuth.CatalogIdentityCurrent(id, identity) {
+			writeJSONError(w, http.StatusConflict, "configuration_changed", "提供商配置或账户凭据已变化，请重新查询")
+			return
+		}
+		if failure == nil {
+			finish(identity, result)
+			writeCatalogResult(w, name, result, false, false, "")
+			return
+		}
+		lastFailure, lastCredErr = failure, nil
+		if catalogAccountSwitchableFailure(failure) && index+1 < len(selectable) && ctx.Err() == nil {
+			// 账户级失败直接切换下一账户，不写冷却，也不覆盖缓存中的旧成功目录。
+			continue
+		}
+		if ctx.Err() == nil {
+			s.modelCatalogCache.RecordFailure(name, connection, identity, failure)
+		}
+		break
+	}
+	if staleResult != nil && ctx.Err() == nil {
+		message := ""
+		switch {
+		case lastFailure != nil:
+			message = lastFailure.Message
+		case lastCredErr != nil:
+			message = chatgptauth.DescribeCredentialError(lastCredErr).Message
+		case backoffFailure != nil:
+			message = backoffFailure.Message
+		}
+		writeCatalogResult(w, name, staleResult, true, true, message)
+		return
+	}
+	if backoffFailure != nil && lastFailure == nil && lastCredErr == nil {
+		setCatalogRetryAfter(w, backoffWait)
+		writeJSONError(w, http.StatusTooManyRequests, backoffFailure.Code, backoffFailure.Message)
+		return
+	}
+	if lastFailure != nil {
+		status := http.StatusBadGateway
+		if lastFailure.Code == "rate_limited" {
+			status = http.StatusTooManyRequests
+			if lastFailure.RetryAfter > 0 {
+				setCatalogRetryAfter(w, lastFailure.RetryAfter)
+			}
+		}
+		writeJSONError(w, status, lastFailure.Code, lastFailure.Message)
+		return
+	}
+	if lastCredErr != nil {
+		s.writeCatalogCredentialError(w, lastCredErr)
+		return
+	}
+	writeJSONError(w, http.StatusBadGateway, "upstream_error", "模型目录服务拒绝了查询")
+}
+
+func (s *server) writeCatalogCachedIfFresh(w http.ResponseWriter, name, connection string, accountIDs []string, force bool) bool {
+	if force {
+		return false
+	}
+	var stale *providermodels.Result
+	for _, id := range accountIDs {
+		identity, err := s.chatgptAuth.CatalogIdentity(id)
+		if err != nil {
+			continue
+		}
+		old, fresh := s.modelCatalogCache.Lookup(name, connection, identity)
+		if old == nil || !s.providerCatalogCurrent(name, connection) || !s.chatgptAuth.CatalogIdentityCurrent(id, identity) {
+			continue
+		}
+		if fresh {
+			writeCatalogResult(w, name, old, true, false, "")
+			return true
+		}
+		if stale == nil {
+			stale = old
+		}
+	}
+	if stale != nil {
+		writeCatalogResult(w, name, stale, true, true, "账户当前不可选，目录来自此前的缓存")
+		return true
+	}
+	return false
+}
+
+func catalogAccountSwitchableFailure(failure *providermodels.QueryError) bool {
+	if failure == nil {
+		return false
+	}
+	switch failure.Code {
+	case "rate_limited", "credential_rejected", "credentials_required":
+		return true
+	}
+	switch failure.HTTPStatus {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
+func setCatalogRetryAfter(w http.ResponseWriter, wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	seconds := int64((wait + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 }
 
 func writeCatalogResult(w http.ResponseWriter, name string, result *providermodels.Result, cached, stale bool, message string) {

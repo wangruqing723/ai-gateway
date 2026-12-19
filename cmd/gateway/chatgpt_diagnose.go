@@ -214,8 +214,9 @@ func (s *server) handleChatGPTAccountDiagnose(w http.ResponseWriter, r *http.Req
 		s.cfgMu.RLock()
 		provider := s.cfg.Providers[plan.provider]
 		s.cfgMu.RUnlock()
-		// 只接受已保存且绑定此账户的 OAuth Provider，不接受任意 baseUrl、代理或客户端令牌。
-		if provider == nil || provider.AuthType != "chatgptOAuth" || provider.AccountID != id {
+		// 只接受已保存且绑定此账户的 OAuth Provider（含多账户列表中的任意绑定），
+		// 不接受任意 baseUrl、代理或客户端令牌。
+		if provider == nil || provider.AuthType != "chatgptOAuth" || !provider.HasBoundAccount(id) {
 			writeJSONError(w, http.StatusBadRequest, "invalid_diagnose_target", "实际调用只能使用已绑定此账户的 ChatGPT OAuth Provider")
 			return
 		}
@@ -455,7 +456,7 @@ func (s *server) diagnoseChatGPTInferencePlan(ctx context.Context, id string, pl
 		// 仅作为复用协议适配的连接描述，不登记到配置、Provider 队列或熔断器。
 		provider = &config.Provider{BaseURL: chatGPTPreflightBaseURL, Format: "openai-responses", AuthType: "chatgptOAuth", AccountID: id}
 	}
-	if provider == nil || provider.AuthType != "chatgptOAuth" || provider.AccountID != id {
+	if provider == nil || provider.AuthType != "chatgptOAuth" || !provider.HasBoundAccount(id) {
 		step.Status, step.Message = "skipped", "Provider 绑定在诊断期间已变化，未发起实际调用"
 		return step
 	}
@@ -492,6 +493,7 @@ func (s *server) diagnoseChatGPTInferencePlan(ctx context.Context, id string, pl
 		return step
 	}
 	providerCopy := *provider
+	providerCopy.AccountIDs = append([]string(nil), provider.AccountIDs...)
 	writer := &chatGPTDiagnoseWriter{header: make(http.Header)}
 	detail := &metrics.AttemptDetail{}
 	outcome := s.forwardAttempt(writer, request, forwardAttemptInput{
@@ -499,6 +501,8 @@ func (s *server) diagnoseChatGPTInferencePlan(ctx context.Context, id string, pl
 		clientFormat: "openai-responses", originalModel: model,
 		internal: converter.FromOpenAIResponses(raw), rawBody: raw,
 		candidate: router.Candidate{Provider: &providerCopy, TargetModel: model, MaxTokens: provider.MaxTokens, ExtraBody: provider.ExtraBody},
+		// 诊断严格锁定被诊断的单个账户，绝不切换到同 Provider 绑定的其他账户。
+		oauthAccountID: id, allowAccountSwitch: false,
 		attemptNo: 1, httpAttemptNo: 1, diagnostic: true, accountPreflight: plan.mode == "account",
 		// Provider 的 maxTokens 可硬覆盖请求值；再用 contextBudget 向下压，避免诊断上限被抬高。
 		contextBudget: chatGPTDiagnoseMaxOutputTokens,

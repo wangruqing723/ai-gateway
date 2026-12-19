@@ -172,11 +172,12 @@ func (m *Manager) FinishInvocation(ticket *InvocationTicket, result InvocationRe
 		m.statsMu.Unlock()
 	}
 	recovered := false
+	recoveryDetail := "凭据替换后的新调用已成功"
 	defer func() {
 		// 在释放 invocationMu 之后再产生事件，事件接收者不会与调用记录锁嵌套。
 		if recovered {
 			m.emit(Event{Kind: EventRecovered, AccountIDs: []string{item.ID}, Account: ticket.label, Provider: ticket.provider,
-				Detail: "凭据替换后的新调用已成功"})
+				Detail: recoveryDetail})
 		}
 	}()
 	m.invocationMu.Lock()
@@ -184,9 +185,13 @@ func (m *Manager) FinishInvocation(ticket *InvocationTicket, result InvocationRe
 	if ticket.seq <= item.invocationFloor {
 		return
 	}
-	if result.Success && item.awaitingRecovery {
-		// 只有凭据替换之后发出的尝试（序号大于 floor）才能作为恢复证据。
+	if result.Success && (item.awaitingRecovery || (item.cooldownAbnormalSeq > 0 && ticket.seq > item.cooldownAbnormalSeq)) {
+		// 凭据替换或非普通限流冷却之后的新成功调用是恢复证据；成功不清理仍未到期的冷却。
+		if !item.awaitingRecovery {
+			recoveryDetail = "冷却后的新调用已成功"
+		}
 		item.awaitingRecovery = false
+		item.cooldownAbnormalSeq = 0
 		recovered = true
 	}
 	if item.invocation == nil || item.invocation.seq < ticket.seq {
@@ -221,12 +226,17 @@ func (m *Manager) ProviderInvocation(accountID, provider string) (InvocationView
 func (m *Manager) resetInvocationsLocked(item *account) {
 	alerted := item.alertKind != alertNone
 	item.alertKind = alertNone
+	item.cooldownUntil = time.Time{}
+	item.cooldownReason = ""
+	item.cooldownStatus = 0
+	item.cooldownFloor = m.invocationSeq.Load()
 	m.invocationMu.Lock()
 	defer m.invocationMu.Unlock()
-	item.invocationFloor = m.invocationSeq.Load()
+	item.invocationFloor = item.cooldownFloor
 	item.invocation = nil
 	item.providerInvocations = nil
-	item.awaitingRecovery = item.awaitingRecovery || alerted
+	item.awaitingRecovery = item.awaitingRecovery || alerted || item.cooldownAbnormalSeq > 0
+	item.cooldownAbnormalSeq = 0
 }
 
 func (m *Manager) invocationViewLocked(item *account) InvocationView {

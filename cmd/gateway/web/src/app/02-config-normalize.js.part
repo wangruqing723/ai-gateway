@@ -5,6 +5,7 @@
                     Object.entries(rawProviders).forEach(([name, p]) => {
                         const rawKeys = pick(p, 'apiKeys', 'APIKeys');
                         const rawKeyCooldown = pick(p, 'keyCooldown', 'KeyCooldown');
+                        const rawAccountIds = pick(p, 'accountIds', 'AccountIDs');
                         providers[name] = {
                             name: pick(p, 'name', 'Name') || name,
                             baseUrl: pick(p, 'baseUrl', 'BaseURL') || '',
@@ -26,6 +27,8 @@
                             format: pick(p, 'format', 'Format') || 'anthropic',
                             authType: pick(p, 'authType', 'AuthType') || '',
                             accountId: pick(p, 'accountId', 'AccountID') || '',
+                            // accountIds 是 ChatGPT OAuth 的有序多账户列表；兼容旧单值 accountId。
+                            accountIds: Array.isArray(rawAccountIds) ? rawAccountIds.map((id) => String(id || '').trim()).filter(Boolean) : [],
                             balance: this.normalizeProviderBalance(pick(p, 'balance', 'Balance')),
                             modelCatalog: pick(p, 'modelCatalog', 'ModelCatalog') ? { clientVersion: pick(p, 'modelCatalog', 'ModelCatalog').clientVersion || '0.167.0' } : undefined,
                             maxConcurrent: pick(p, 'maxConcurrent', 'MaxConcurrent') || 5,

@@ -425,21 +425,37 @@ func (s *server) onChatGPTAccountEvent(event chatgptauth.Event) {
 type chatGPTBindingChange struct {
 	provider string
 	from, to string
+	// fromIDs / toIDs 是完整的有序绑定账户列表；单账户场景 from / to 仍与首元素一致。
+	fromIDs []string
+	toIDs   []string
+}
+
+func chatGPTProviderBoundAccounts(cfg *config.Config, name string) []string {
+	if cfg == nil {
+		return nil
+	}
+	provider := cfg.Providers[name]
+	if provider == nil || provider.AuthType != "chatgptOAuth" {
+		return nil
+	}
+	return provider.BoundAccountIDs()
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // chatGPTBindingChanges 比较新旧配置中 OAuth Provider 绑定的本地账户，按 Provider 名排序返回。
 // 删除仍绑定账户的 Provider 视为解绑；新建的 OAuth Provider 带绑定视为绑定。调用方持有 cfgMu。
 func chatGPTBindingChanges(oldCfg, newCfg *config.Config) []chatGPTBindingChange {
-	boundAccount := func(cfg *config.Config, name string) string {
-		if cfg == nil {
-			return ""
-		}
-		provider := cfg.Providers[name]
-		if provider == nil || provider.AuthType != "chatgptOAuth" {
-			return ""
-		}
-		return provider.AccountID
-	}
 	names := make(map[string]struct{})
 	for _, cfg := range []*config.Config{oldCfg, newCfg} {
 		if cfg == nil {
@@ -456,10 +472,18 @@ func chatGPTBindingChanges(oldCfg, newCfg *config.Config) []chatGPTBindingChange
 	sort.Strings(sorted)
 	var changes []chatGPTBindingChange
 	for _, name := range sorted {
-		from, to := boundAccount(oldCfg, name), boundAccount(newCfg, name)
-		if from != to {
-			changes = append(changes, chatGPTBindingChange{provider: name, from: from, to: to})
+		fromIDs, toIDs := chatGPTProviderBoundAccounts(oldCfg, name), chatGPTProviderBoundAccounts(newCfg, name)
+		if sameStringSlice(fromIDs, toIDs) {
+			continue
 		}
+		change := chatGPTBindingChange{provider: name, fromIDs: fromIDs, toIDs: toIDs}
+		if len(fromIDs) == 1 {
+			change.from = fromIDs[0]
+		}
+		if len(toIDs) == 1 {
+			change.to = toIDs[0]
+		}
+		changes = append(changes, change)
 	}
 	return changes
 }
@@ -480,22 +504,70 @@ func (s *server) emitChatGPTBindingEvents(changes []chatGPTBindingChange) {
 	}
 	for _, change := range changes {
 		event := metrics.Event{Kind: "account_binding_changed", Provider: change.provider}
+		fromSet := make(map[string]struct{}, len(change.fromIDs))
+		toSet := make(map[string]struct{}, len(change.toIDs))
+		for _, id := range change.fromIDs {
+			fromSet[id] = struct{}{}
+		}
+		for _, id := range change.toIDs {
+			toSet[id] = struct{}{}
+		}
+		var added, removed []string
+		for _, id := range change.toIDs {
+			if _, ok := fromSet[id]; !ok {
+				added = append(added, id)
+			}
+		}
+		for _, id := range change.fromIDs {
+			if _, ok := toSet[id]; !ok {
+				removed = append(removed, id)
+			}
+		}
 		switch {
-		case change.from == "":
-			event.AccountIDs = []string{change.to}
-			event.Account = label(change.to)
-			event.Detail = "Provider 已绑定该账户"
-		case change.to == "":
-			event.AccountIDs = []string{change.from}
-			event.Account = label(change.from)
-			event.Detail = "Provider 已解除绑定"
+		case len(change.fromIDs) == 0:
+			event.AccountIDs = append([]string(nil), change.toIDs...)
+			event.Account = label(change.toIDs[0])
+			if len(change.toIDs) == 1 {
+				event.Detail = "Provider 已绑定该账户"
+			} else {
+				event.Detail = "Provider 已绑定 " + strings.Join(labelsOf(change.toIDs, label), "、")
+			}
+		case len(change.toIDs) == 0:
+			event.AccountIDs = append([]string(nil), change.fromIDs...)
+			event.Account = label(change.fromIDs[0])
+			if len(change.fromIDs) == 1 {
+				event.Detail = "Provider 已解除绑定"
+			} else {
+				event.Detail = "Provider 已解除全部账户绑定"
+			}
+		case len(change.fromIDs) == 1 && len(change.toIDs) == 1:
+			event.AccountIDs = []string{change.fromIDs[0], change.toIDs[0]}
+			event.Account = label(change.toIDs[0])
+			event.Detail = "Provider 已从 " + label(change.fromIDs[0]) + " 改绑到该账户"
 		default:
-			event.AccountIDs = []string{change.from, change.to}
-			event.Account = label(change.to)
-			event.Detail = "Provider 已从 " + label(change.from) + " 改绑到该账户"
+			event.AccountIDs = append(append([]string(nil), change.fromIDs...), change.toIDs...)
+			event.Account = label(change.toIDs[0])
+			switch {
+			case len(added) > 0 && len(removed) > 0:
+				event.Detail = "Provider 绑定账户已调整：新增 " + strings.Join(labelsOf(added, label), "、") + "，移除 " + strings.Join(labelsOf(removed, label), "、")
+			case len(added) > 0:
+				event.Detail = "Provider 已追加绑定账户 " + strings.Join(labelsOf(added, label), "、")
+			case len(removed) > 0:
+				event.Detail = "Provider 已移除绑定账户 " + strings.Join(labelsOf(removed, label), "、")
+			default:
+				event.Detail = "Provider 绑定账户顺序已调整"
+			}
 		}
 		s.eventLog.AddEvent(event)
 	}
+}
+
+func labelsOf(ids []string, label func(string) string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, label(id))
+	}
+	return out
 }
 
 func (s *server) resolveClient(proxyURL string) (*http.Client, error) {
@@ -1028,12 +1100,16 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		// pausedSkips 因绑定的 ChatGPT OAuth 账户被暂停而跳过的次数，与停用同档：
 		// 不消耗额度、不借熔断探针（D01）。
 		pausedSkips int
-		// cooldownSkips 因绑定账户处于共享额度冷却而跳过的次数；soonestCooldown 是其中最早的到期时间。
+		// cooldownSkips 因绑定账户处于共享冷却而跳过的次数；soonestCooldown 是其中最早的到期时间。
 		// cooldownTriggered 表示本请求的某次真实尝试触发了冷却，lastCooldown 表示最后一个候选的放弃由它导致。
 		cooldownSkips     int
 		soonestCooldown   time.Time
 		cooldownTriggered bool
 		lastCooldown      bool
+		// lastCooldownClass 记录最后一次放弃触发的账户冷却分类，用于终态区分额度耗尽与其他冷却。
+		lastCooldownClass chatgptauth.CooldownClass
+		// accountAuthSkips 因绑定账户需重新授权或缺失而跳过的次数（无冷却时优先于暂停终态）。
+		accountAuthSkips int
 		// freeSkips 因上游自报限流而放弃、且未消耗额度的次数
 		freeSkips int
 		// contextSkips 因输入装不进候选窗口而跳过的次数；与熔断跳过一样不消耗额度。
@@ -1085,62 +1161,124 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			continue
 		}
 
-		// 账户暂停过滤：与 Provider 停用同为人工状态，放在熔断之前，不调用 breaker.Allow。
-		if s.candidateAccountPaused(candidate.Provider) {
-			pausedSkips++
-			trail.Add(name + ":account_paused")
-			s.recordChatGPTAdmissionSkip(r.Context(), candidate.Provider, false, chatgptauth.SkipAccountPaused)
-			skipStarted := time.Now()
-			nextDetailSequence++
-			appendAttemptDetail(&reqLog, metrics.AttemptDetail{
-				Sequence:       nextDetailSequence,
-				Kind:           "account_paused",
-				Provider:       name,
-				AccountID:      candidate.Provider.AccountID,
-				TargetModel:    candidate.TargetModel,
-				ProviderFormat: candidate.Provider.Format,
-				StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
-				DurationMs:     time.Since(skipStarted).Milliseconds(),
-				Outcome:        "skipped",
-				Reason:         "account_paused",
-			})
-			logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户已暂停，跳过", name)
-			continue
-		}
-
-		// 账户共享冷却：上游明确报告额度耗尽，同账户全部 Provider 暂停准入。放在熔断之前，
-		// 不消耗额度、不调用 breaker（DESIGN 6.4）。
-		if until := s.candidateAccountCooldown(candidate.Provider); !until.IsZero() {
-			if continuousRetry {
-				if waitUntilContext(r.Context(), until) {
-					pos--
-					continue
+		// ChatGPT OAuth 账户前置过滤：一次性快照检查全部绑定账户是否存在可选择项。
+		// 无可选账户时不消耗额度、不调用 breaker.Allow（与 Provider 停用、熔断跳过同档）。
+		if candidate.Provider.AuthType == "chatgptOAuth" && s.chatgptAuth != nil {
+			accountIDs := candidate.Provider.BoundAccountIDs()
+			if len(accountIDs) == 0 {
+				// 停用 Provider 已在上面跳过；异常出现空绑定按构建错误处理。
+				buildErr = "ChatGPT OAuth Provider 未绑定任何账户"
+				trail.Add(name + ":build_error")
+				nextDetailSequence++
+				skipStarted := time.Now()
+				appendAttemptDetail(&reqLog, metrics.AttemptDetail{
+					Sequence:       nextDetailSequence,
+					Kind:           "build_skip",
+					Provider:       name,
+					TargetModel:    candidate.TargetModel,
+					ProviderFormat: candidate.Provider.Format,
+					StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
+					DurationMs:     time.Since(skipStarted).Milliseconds(),
+					Outcome:        "build_error",
+					Reason:         "oauth_no_account",
+					Error:          buildErr,
+				})
+				logf(reqID, "  候选 %s 的 ChatGPT OAuth Provider 未绑定任何账户，跳过", name)
+				continue
+			}
+			summary := s.chatgptAuth.InspectAccounts(accountIDs)
+			if len(summary.SelectableIDs) == 0 {
+				if continuousRetry {
+					if !summary.SoonestCooldown.IsZero() {
+						if waitUntilContext(r.Context(), summary.SoonestCooldown) {
+							pos--
+							continue
+						}
+						localRetryCanceled = true
+						break
+					}
+					// 全暂停 / 全需重授权 / 缺失：没有自动恢复时间，不死等，直接按下方终态中止。
 				}
-				localRetryCanceled = true
-				break
+				for _, id := range summary.PausedIDs {
+					s.recordChatGPTAccountAdmissionSkip(r.Context(), id, false, chatgptauth.SkipAccountPaused)
+				}
+				for _, id := range summary.CooldownIDs {
+					s.recordChatGPTAccountAdmissionSkip(r.Context(), id, false, chatgptauth.SkipCooldown)
+				}
+				for _, id := range summary.ReauthIDs {
+					s.recordChatGPTAccountAdmissionSkip(r.Context(), id, false, chatgptauth.SkipAuthorization)
+				}
+				for _, id := range summary.MissingIDs {
+					s.recordChatGPTAccountAdmissionSkip(r.Context(), id, false, chatgptauth.SkipAuthorization)
+				}
+				nextDetailSequence++
+				skipStarted := time.Now()
+				switch {
+				case len(summary.CooldownIDs) > 0:
+					cooldownSkips++
+					if !summary.SoonestCooldown.IsZero() && (soonestCooldown.IsZero() || summary.SoonestCooldown.Before(soonestCooldown)) {
+						soonestCooldown = summary.SoonestCooldown
+					}
+					trail.Add(name + ":account_cooldown")
+					appendAttemptDetail(&reqLog, metrics.AttemptDetail{
+						Sequence:       nextDetailSequence,
+						Kind:           "account_cooldown",
+						Provider:       name,
+						AccountID:      summary.CooldownIDs[0],
+						TargetModel:    candidate.TargetModel,
+						ProviderFormat: candidate.Provider.Format,
+						StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
+						DurationMs:     time.Since(skipStarted).Milliseconds(),
+						Outcome:        "skipped",
+						Reason:         "account_cooldown",
+						RetryAfterMs:   time.Until(summary.SoonestCooldown).Milliseconds(),
+					})
+					logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户处于共享冷却中，跳过", name)
+				case len(summary.ReauthIDs) > 0 || len(summary.MissingIDs) > 0:
+					accountAuthSkips++
+					blockedID := candidate.Provider.PrimaryAccountID()
+					if len(summary.ReauthIDs) > 0 {
+						blockedID = summary.ReauthIDs[0]
+					} else if len(summary.MissingIDs) > 0 {
+						blockedID = summary.MissingIDs[0]
+					}
+					trail.Add(name + ":account_reauth_required")
+					appendAttemptDetail(&reqLog, metrics.AttemptDetail{
+						Sequence:       nextDetailSequence,
+						Kind:           "account_auth_skip",
+						Provider:       name,
+						AccountID:      blockedID,
+						TargetModel:    candidate.TargetModel,
+						ProviderFormat: candidate.Provider.Format,
+						StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
+						DurationMs:     time.Since(skipStarted).Milliseconds(),
+						Outcome:        "skipped",
+						Reason:         "account_reauth_required",
+					})
+					logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户需要重新授权，跳过", name)
+				default:
+					pausedSkips++
+					pausedID := candidate.Provider.PrimaryAccountID()
+					if len(summary.PausedIDs) > 0 {
+						pausedID = summary.PausedIDs[0]
+					}
+					trail.Add(name + ":account_paused")
+					appendAttemptDetail(&reqLog, metrics.AttemptDetail{
+						Sequence:       nextDetailSequence,
+						Kind:           "account_paused",
+						Provider:       name,
+						AccountID:      pausedID,
+						TargetModel:    candidate.TargetModel,
+						ProviderFormat: candidate.Provider.Format,
+						StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
+						DurationMs:     time.Since(skipStarted).Milliseconds(),
+						Outcome:        "skipped",
+						Reason:         "account_paused",
+					})
+					logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户已暂停，跳过", name)
+				}
+				continue
 			}
-			cooldownSkips++
-			if soonestCooldown.IsZero() || until.Before(soonestCooldown) {
-				soonestCooldown = until
-			}
-			trail.Add(name + ":account_cooldown")
-			s.recordChatGPTAdmissionSkip(r.Context(), candidate.Provider, false, chatgptauth.SkipCooldown)
-			skipStarted := time.Now()
-			nextDetailSequence++
-			appendAttemptDetail(&reqLog, metrics.AttemptDetail{
-				Sequence:       nextDetailSequence,
-				Kind:           "account_cooldown",
-				Provider:       name,
-				AccountID:      candidate.Provider.AccountID,
-				TargetModel:    candidate.TargetModel,
-				ProviderFormat: candidate.Provider.Format,
-				StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
-				Outcome:        "skipped",
-				Reason:         "account_cooldown",
-				RetryAfterMs:   time.Until(until).Milliseconds(),
-			})
-			logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户额度冷却中，跳过", name)
-			continue
 		}
 
 		// 目标协议不兼容是本地跳过：不占真实尝试额度，也不借用熔断探针。
@@ -1257,7 +1395,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		hasCompatibleNext := false
 		for nextPos := pos + 1; nextPos < len(order); nextPos++ {
 			next := matched.Candidates[order[nextPos]]
-			// 账户已暂停的候选一定会被跳过，不能算作「还有后续可试」，
+			// 账户已暂停/冷却/需重授权的候选一定会被跳过，不能算作「还有后续可试」，
 			// 否则最后一个真实候选的失败会被放弃，客户端只拿到合成的 502。
 			if conversionErrors[next.Provider.Format] == nil && !s.candidateAccountBlocked(next.Provider) {
 				hasCompatibleNext = true
@@ -1268,10 +1406,13 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		localRetriesRemaining := candidate.LocalRetryMax
 		localRetryAttempt := false
 		excludedKeys := make(map[string]struct{})
+		excludedAccounts := make(map[string]struct{})
 		candidateActualAttempts := 0
 		candidateAllFreeAttempts := true
 		candidateNoKey := false
 		candidateKeySelectionExhausted := false
+		candidateAccountExhausted := false
+		candidateAccountUnavailable := false
 		// candidatePaused 表示本候选在准入阶段因账户暂停放弃；有过真实尝试时保留最后一次真实结论。
 		candidatePaused := false
 		// candidateCooledDown 表示准入阶段的放弃来自账户共享冷却而不是暂停。
@@ -1288,17 +1429,17 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					break
 				}
 				candidate.Provider = currentProvider
-				if s.candidateAccountPaused(candidate.Provider) {
-					candidatePaused = true
-					trail.Add(name + ":account_paused")
-					break
-				}
 			}
 			disableGenerationTimeout := candidate.TimeoutMode == config.TimeoutModeClient
 			chainRemaining := time.Duration(requestChainBudgetMsForMode(cfg, internal.Stream && !candidate.DisableStream, disableGenerationTimeout)) * time.Millisecond
+			isOAuth := candidate.Provider.AuthType == "chatgptOAuth" && s.chatgptAuth != nil
+			accountIDs := candidate.Provider.BoundAccountIDs()
+			multiAccount := isOAuth && (candidate.Provider.UsesAccountList() || len(accountIDs) > 1)
 			for {
 				var ticket *keypool.Ticket
 				allowKeySwitch := false
+				selAccountID := ""
+				allowAccountSwitch := false
 				if candidate.Provider.UsesKeyList() {
 					var retryAt time.Time
 					ticket, retryAt = s.keyPool.Select(name, candidate.Provider, excludedKeys)
@@ -1352,6 +1493,108 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					}
 					excludedForSwitch[ticket.Key.ID] = struct{}{}
 					allowKeySwitch = s.keyPool.HasSelectable(name, candidate.Provider, excludedForSwitch)
+				} else if isOAuth {
+					sel := s.chatgptAuth.SelectAccount(accountIDs, excludedAccounts)
+					if sel.AccountID == "" {
+						if persistentCandidateEntered {
+							summary := s.chatgptAuth.InspectAccounts(accountIDs)
+							if !summary.SoonestCooldown.IsZero() {
+								waitAt := summary.SoonestCooldown
+								if candidate.LocalRetryIntervalMs > 0 {
+									if next := time.Now().Add(time.Duration(candidate.LocalRetryIntervalMs) * time.Millisecond); next.After(waitAt) {
+										waitAt = next
+									}
+								}
+								if waitUntilContext(r.Context(), waitAt) {
+									excludedAccounts = make(map[string]struct{})
+									localRetryAttempt = true
+									retryAfterAdmission = true
+									break
+								}
+								localRetryCanceled = true
+							}
+						}
+						if candidateActualAttempts == 0 {
+							summary := s.chatgptAuth.InspectAccounts(accountIDs)
+							nextDetailSequence++
+							skipStarted := time.Now()
+							switch {
+							case len(summary.CooldownIDs) > 0:
+								candidateCooledDown = true
+								cooldownSkips++
+								if !summary.SoonestCooldown.IsZero() && (soonestCooldown.IsZero() || summary.SoonestCooldown.Before(soonestCooldown)) {
+									soonestCooldown = summary.SoonestCooldown
+								}
+								trail.Add(name + ":account_cooldown")
+								appendAttemptDetail(&reqLog, metrics.AttemptDetail{
+									Sequence:       nextDetailSequence,
+									Kind:           "account_cooldown",
+									Provider:       name,
+									AccountID:      summary.CooldownIDs[0],
+									TargetModel:    candidate.TargetModel,
+									ProviderFormat: candidate.Provider.Format,
+									StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
+									DurationMs:     time.Since(skipStarted).Milliseconds(),
+									Outcome:        "skipped",
+									Reason:         "account_cooldown",
+									RetryAfterMs:   time.Until(summary.SoonestCooldown).Milliseconds(),
+								})
+								logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户处于共享冷却中，跳过", name)
+							case len(summary.ReauthIDs) > 0 || len(summary.MissingIDs) > 0:
+								candidateAccountUnavailable = true
+								accountAuthSkips++
+								blockedID := candidate.Provider.PrimaryAccountID()
+								if len(summary.ReauthIDs) > 0 {
+									blockedID = summary.ReauthIDs[0]
+								} else if len(summary.MissingIDs) > 0 {
+									blockedID = summary.MissingIDs[0]
+								}
+								trail.Add(name + ":account_reauth_required")
+								appendAttemptDetail(&reqLog, metrics.AttemptDetail{
+									Sequence:       nextDetailSequence,
+									Kind:           "account_auth_skip",
+									Provider:       name,
+									AccountID:      blockedID,
+									TargetModel:    candidate.TargetModel,
+									ProviderFormat: candidate.Provider.Format,
+									StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
+									DurationMs:     time.Since(skipStarted).Milliseconds(),
+									Outcome:        "skipped",
+									Reason:         "account_reauth_required",
+								})
+								logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户需要重新授权，跳过", name)
+							default:
+								candidatePaused = true
+								pausedSkips++
+								pausedID := candidate.Provider.PrimaryAccountID()
+								if len(summary.PausedIDs) > 0 {
+									pausedID = summary.PausedIDs[0]
+								}
+								trail.Add(name + ":account_paused")
+								appendAttemptDetail(&reqLog, metrics.AttemptDetail{
+									Sequence:       nextDetailSequence,
+									Kind:           "account_paused",
+									Provider:       name,
+									AccountID:      pausedID,
+									TargetModel:    candidate.TargetModel,
+									ProviderFormat: candidate.Provider.Format,
+									StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
+									DurationMs:     time.Since(skipStarted).Milliseconds(),
+									Outcome:        "skipped",
+									Reason:         "account_paused",
+								})
+								logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户已暂停，跳过", name)
+							}
+							if s.breaker != nil {
+								s.breaker.Report(name, breaker.OutcomeIgnored)
+							}
+						} else {
+							candidateAccountExhausted = true
+						}
+						break
+					}
+					selAccountID = sel.AccountID
+					allowAccountSwitch = sel.HasMore && (disableGenerationTimeout || chainRemaining >= time.Second)
 				}
 
 				nextDetailSequence++
@@ -1390,6 +1633,8 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					candidate:                       candidate,
 					keyTicket:                       ticket,
 					allowKeySwitch:                  allowKeySwitch,
+					oauthAccountID:                  selAccountID,
+					allowAccountSwitch:              allowAccountSwitch,
 					chainBudgetMs:                   int(chainRemaining / time.Millisecond),
 					disableGenerationTimeout:        disableGenerationTimeout,
 					contextBudget:                   contextBudget,
@@ -1405,13 +1650,16 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				outcomeTrailRecorded = false
 				detail.DurationMs = time.Since(attemptStarted).Milliseconds()
 				appendAttemptDetail(&reqLog, detail)
-				if !outcome.cooldownUntil.IsZero() {
-					cooldownTriggered = true
-					if soonestCooldown.IsZero() || outcome.cooldownUntil.Before(soonestCooldown) {
-						soonestCooldown = outcome.cooldownUntil
-					}
-				}
+				// 准入前竞态暂停/冷却：未发出请求，多账户候选直接无缝切下一个可选择账户。
 				if outcome.accountPaused || outcome.accountCooldown {
+					if isOAuth && selAccountID != "" {
+						excludedAccounts[selAccountID] = struct{}{}
+						if nextSel := s.chatgptAuth.SelectAccount(accountIDs, excludedAccounts); nextSel.AccountID != "" {
+							trail.Add(accountAttemptTrail(name, selAccountID, multiAccount, nil, 0, strings.TrimPrefix(outcome.trail, name+":")))
+							outcomeTrailRecorded = true
+							continue
+						}
+					}
 					if persistentCandidateEntered && outcome.accountCooldown {
 						if until := s.candidateAccountCooldown(candidate.Provider); !until.IsZero() {
 							if waitRetryUntil(r.Context(), candidate.LocalRetryIntervalMs, time.Time{}, until) {
@@ -1440,6 +1688,50 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					}
 					break
 				}
+				// 本地取令牌或刷新失败：多账户候选尝试切到下一个账户。
+				if isOAuth && outcome.oauthErr != nil && !outcome.requestStarted {
+					reauth := chatGPTReauthFailure(outcome.oauthErr)
+					if r.Context().Err() == nil && !reauth && !errors.Is(outcome.oauthErr, chatgptauth.ErrAccountNotFound) {
+						s.chatgptAuth.ReportRefreshCooldown(selAccountID, name)
+					}
+					reason := "account_refresh_failed"
+					if reauth {
+						reason = "account_reauth_required"
+					}
+					excludedAccounts[selAccountID] = struct{}{}
+					if nextSel := s.chatgptAuth.SelectAccount(accountIDs, excludedAccounts); nextSel.AccountID != "" && (disableGenerationTimeout || chainRemaining >= time.Second) {
+						if detail.Outcome != "" {
+							detail.Outcome = "account_switched"
+						}
+						detail.Reason = reason
+						updateLastAttemptDetail(&reqLog, detail)
+						trail.Add(accountAttemptTrail(name, selAccountID, multiAccount, nil, 0, reason))
+						outcomeTrailRecorded = true
+						continue
+					}
+					if candidateActualAttempts > 0 {
+						// 已有真实尝试且无更多可切换账户：保留上一次真实结论，本次刷新失败只记轨迹。
+						outcome = previousOutcome
+						trail.Add(accountAttemptTrail(name, selAccountID, multiAccount, nil, 0, reason))
+						outcomeTrailRecorded = true
+						candidateAccountExhausted = true
+						break
+					}
+					if reauth {
+						candidateAccountUnavailable = true
+						accountAuthSkips++
+						detail.Kind = "account_auth_skip"
+						detail.Outcome = "skipped"
+						detail.Reason = "account_reauth_required"
+						updateLastAttemptDetail(&reqLog, detail)
+						trail.Add(name + ":account_reauth_required")
+						outcomeTrailRecorded = true
+						if s.breaker != nil {
+							s.breaker.Report(name, breaker.OutcomeIgnored)
+						}
+						break
+					}
+				}
 				if outcome.requestStarted {
 					nextHTTPAttemptNo++
 					candidateActualAttempts++
@@ -1451,12 +1743,26 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					}
 				}
 
-				willLocalRetry := outcome.abandoned && outcome.allowLocalRetry && !outcome.keySwitch && !outcome.freeAttempt && localRetriesRemaining > 0
+				willLocalRetry := outcome.abandoned && outcome.allowLocalRetry && !outcome.keySwitch && !outcome.accountSwitch && !outcome.freeAttempt && localRetriesRemaining > 0
 				if persistentCandidateEntered {
-					willLocalRetry = outcome.abandoned && !outcome.keySwitch
+					willLocalRetry = outcome.abandoned && !outcome.keySwitch && !outcome.accountSwitch
 				}
-				deferShortRateLimitCooldown := ticket != nil && outcome.upstreamStatus == http.StatusTooManyRequests &&
-					willLocalRetry && !persistentCandidateEntered && !isLongRetryAfter(&cfg.Failover, outcome.retryAfter)
+				// 最后一个可选账户的短暂普通 429：先交外层按 LocalRetryIntervalMs 本地重试同一账户，
+				// 暂缓写入冷却；重试耗尽或不再本地重试时才落冷却。
+				deferShortRateLimitCooldown := outcome.upstreamStatus == http.StatusTooManyRequests &&
+					willLocalRetry && !persistentCandidateEntered && !isLongRetryAfter(&cfg.Failover, outcome.retryAfter) &&
+					(ticket != nil || (isOAuth && outcome.cooldownClass == chatgptauth.CooldownRateLimit && !outcome.accountSwitch))
+				if isOAuth && outcome.cooldownClass == chatgptauth.CooldownRateLimit && outcome.accountCooldownTicket != nil && !deferShortRateLimitCooldown {
+					if reported := s.chatgptAuth.ReportAccountCooldown(outcome.accountCooldownTicket, chatgptauth.CooldownRateLimit, outcome.accountCooldownStatus, outcome.accountCooldownUntil); !reported.IsZero() {
+						outcome.cooldownUntil = reported
+					}
+				}
+				if !outcome.cooldownUntil.IsZero() {
+					cooldownTriggered = true
+					if soonestCooldown.IsZero() || outcome.cooldownUntil.Before(soonestCooldown) {
+						soonestCooldown = outcome.cooldownUntil
+					}
+				}
 				if ticket != nil && outcome.requestStarted && !deferShortRateLimitCooldown {
 					s.keyPool.Report(ticket, outcome.upstreamStatus, outcome.retryAfter)
 				}
@@ -1471,10 +1777,20 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					}
 					continue
 				}
+				if outcome.accountSwitch {
+					excludedAccounts[selAccountID] = struct{}{}
+					trail.Add(outcome.trail)
+					outcomeTrailRecorded = true
+					if !disableGenerationTimeout && chainRemaining <= 0 {
+						candidateAccountExhausted = true
+						break
+					}
+					continue
+				}
 				break
 			}
 
-			if candidateNoKey || candidateKeySelectionExhausted || candidatePaused {
+			if candidateNoKey || candidateKeySelectionExhausted || candidatePaused || candidateAccountUnavailable || candidateAccountExhausted {
 				break
 			}
 			if retryAfterAdmission {
@@ -1482,21 +1798,34 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				continue
 			}
 			if persistentCandidateEntered {
-				if outcome.buildErr != "" || !outcome.abandoned {
+				if outcome.buildErr != "" || outcome.accountSwitch {
+					break
+				}
+				if !outcome.abandoned && outcome.cooldownClass == "" {
 					break
 				}
 				trail.Add(name + ":local_retry")
-				if !waitRetryUntil(r.Context(), candidate.LocalRetryIntervalMs, time.Now().Add(outcome.retryAfter), outcome.cooldownUntil) {
+				waitCooldown := outcome.cooldownUntil
+				if isOAuth {
+					// 多账户持续模式：以全部绑定账户中最早的冷却恢复时间为准，而不是最后一个失败账户。
+					if summary := s.chatgptAuth.InspectAccounts(accountIDs); !summary.SoonestCooldown.IsZero() &&
+						(waitCooldown.IsZero() || summary.SoonestCooldown.Before(waitCooldown)) {
+						waitCooldown = summary.SoonestCooldown
+					}
+				}
+				if !waitRetryUntil(r.Context(), candidate.LocalRetryIntervalMs, time.Now().Add(outcome.retryAfter), waitCooldown) {
 					localRetryCanceled = true
 					break
 				}
 				excludedKeys = make(map[string]struct{})
+				excludedAccounts = make(map[string]struct{})
 				localRetryAttempt = true
 				continue
 			}
 			// 触发共享冷却的那次失败不在同一账户上本地重试：重试一定会被冷却拦下。
 			if outcome.buildErr != "" || !outcome.abandoned || !outcome.allowLocalRetry || outcome.freeAttempt || localRetriesRemaining <= 0 || !outcome.cooldownUntil.IsZero() ||
-				(candidate.Provider.UsesKeyList() && (outcome.upstreamStatus == http.StatusUnauthorized || outcome.upstreamStatus == http.StatusPaymentRequired || outcome.upstreamStatus == http.StatusForbidden)) {
+				outcome.accountSwitch ||
+				((candidate.Provider.UsesKeyList() || candidate.Provider.AuthType == "chatgptOAuth") && (outcome.upstreamStatus == http.StatusUnauthorized || outcome.upstreamStatus == http.StatusPaymentRequired || outcome.upstreamStatus == http.StatusForbidden)) {
 				break
 			}
 
@@ -1514,6 +1843,12 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			}
 			continue
 		}
+		if candidateAccountUnavailable {
+			if persistentCandidateEntered || localRetryCanceled {
+				break
+			}
+			continue
+		}
 		if candidatePaused && candidateActualAttempts == 0 {
 			// 取令牌后或排队中被暂停或进入冷却：没有发出请求。熔断 Allow 已借出的半开探针要归还。
 			if s.breaker != nil {
@@ -1525,7 +1860,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				if until := s.candidateAccountCooldown(candidate.Provider); !until.IsZero() && (soonestCooldown.IsZero() || until.Before(soonestCooldown)) {
 					soonestCooldown = until
 				}
-				logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户在准入前进入额度冷却，跳过", name)
+				logf(reqID, "  候选 %s 的 ChatGPT OAuth 账户在准入前进入共享冷却，跳过", name)
 				if persistentCandidateEntered || localRetryCanceled {
 					break
 				}
@@ -1572,6 +1907,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			}
 			lastAbandoned = true
 			lastCooldown = !outcome.cooldownUntil.IsZero()
+			lastCooldownClass = outcome.cooldownClass
 			logf(reqID, "  候选 %s 放弃（%s），不计入尝试额度", name, outcome.trail)
 			continue
 		}
@@ -1581,6 +1917,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		}
 		lastAbandoned = outcome.abandoned
 		lastCooldown = outcome.abandoned && !outcome.cooldownUntil.IsZero()
+		lastCooldownClass = outcome.cooldownClass
 		if !outcome.abandoned {
 			// 只在确实成功后绑定粘性：绑定失败过的目标会把整条会话钉在坏上游上。
 			// 复用 breakerOutcome 判定成功，避免再写一份状态码分类。
@@ -1608,11 +1945,19 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		return
 	}
 
-	if attempts == 0 && (disabledSkips > 0 || pausedSkips > 0 || keySkips > 0 || breakerSkips > 0 || contextSkips > 0 || buildErr != "") {
+	if attempts == 0 && (disabledSkips > 0 || pausedSkips > 0 || accountAuthSkips > 0 || keySkips > 0 || breakerSkips > 0 || contextSkips > 0 || buildErr != "") {
 		reqLog.ErrorSource = "gateway"
 		reqLog.ErrorCategory = "gateway_admission_error"
 	}
 	switch {
+	case attempts == 0 && (cooldownSkips > 0 || cooldownTriggered):
+		// Q12：只要存在冷却不可用的账户（即使其余候选仅停用/暂停），返回 429 account_usage_limited + retry-after。
+		reqLog.AttemptTrail = trail.String()
+		reqLog.Error = writeAccountUsageLimited(w, soonestCooldown)
+	case attempts == 0 && accountAuthSkips > 0:
+		// 无冷却账户但存在需重授权或缺失的 OAuth 账户：503 account_reauth_required。
+		reqLog.AttemptTrail = trail.String()
+		reqLog.Error = writeAccountReauthRequired(w)
 	case attempts == 0 && (disabledSkips > 0 || pausedSkips > 0):
 		// 全部候选的 provider 都被禁用或账户被暂停：人工状态优先于自动熔断，单独一档。
 		// 503 表达「服务端暂时不可用」，成因在配置侧、不是客户端请求问题。
@@ -1643,10 +1988,6 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			}
 		}
 		writeJSONError(w, http.StatusServiceUnavailable, "no_selectable_provider_key", reqLog.Error)
-	case attempts == 0 && (cooldownSkips > 0 || cooldownTriggered):
-		// 账户共享冷却：上游明确报告额度耗尽，retry-after 取最早到期时间。排在无密钥之后、熔断之前。
-		reqLog.AttemptTrail = trail.String()
-		reqLog.Error = writeAccountUsageLimited(w, soonestCooldown)
 	case attempts == 0 && breakerSkips > 0:
 		// 全部候选被熔断：给出最早恢复者的剩余冷却，让客户端知道何时重试
 		reqLog.AttemptTrail = trail.String()
@@ -1681,7 +2022,12 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		writeJSONError(w, http.StatusBadGateway, "all_candidates_failed", reqLog.Error)
 	case lastAbandoned && lastCooldown:
 		// 最后一次真实尝试触发了账户冷却并被放弃（不在同账户上本地重试），后面没有可用候选。
-		reqLog.Error = writeAccountUsageLimited(w, soonestCooldown)
+		// 鉴权拒绝属于需要重新授权，其余（额度耗尽/普通限流/付费拒绝）按 429 冷却终态返回。
+		if lastCooldownClass == chatgptauth.CooldownAuth {
+			reqLog.Error = writeAccountReauthRequired(w)
+		} else {
+			reqLog.Error = writeAccountUsageLimited(w, soonestCooldown)
+		}
 	case lastAbandoned:
 		// 兜底：最后一次尝试被放弃却没有后续候选可试（例如剩余候选全被熔断）。
 		// 放弃时未向客户端写入任何字节，必须在这里补一个终态响应。
@@ -1841,7 +2187,7 @@ func (s *server) candidateOrder(matched *router.Match, stickyKey string) []int {
 func candidateKey(c router.Candidate) string {
 	key := c.Provider.Name + "/" + c.TargetModel
 	if c.Provider.AuthType == "chatgptOAuth" {
-		key += "@" + c.Provider.AccountID
+		key += "@" + strings.Join(c.Provider.BoundAccountIDs(), ",")
 	}
 	return key
 }
@@ -1858,11 +2204,6 @@ func (s *server) rememberSticky(matched *router.Match, stickyKey string, c route
 		return
 	}
 	s.selector.Remember(matched.RouteMatch, stickyKey, candidateKey(c))
-}
-
-// candidateAccountPaused 判断候选是否是绑定了已暂停账户的 ChatGPT OAuth Provider。
-func (s *server) candidateAccountPaused(p *config.Provider) bool {
-	return p != nil && p.AuthType == "chatgptOAuth" && s.chatgptAuth != nil && s.chatgptAuth.IsPaused(p.AccountID)
 }
 
 func (s *server) currentProviderSnapshot(name string) *config.Provider {
@@ -1891,8 +2232,12 @@ type forwardAttemptInput struct {
 	candidate                       router.Candidate
 	keyTicket                       *keypool.Ticket
 	allowKeySwitch                  bool
-	chainBudgetMs                   int
-	disableGenerationTimeout        bool
+	// oauthAccountID 本次尝试锁定的 ChatGPT OAuth 账户 ID；为空时回落到 Provider 首个绑定账户。
+	oauthAccountID string
+	// allowAccountSwitch 表示当前候选是否还有下一个可选择 OAuth 账户。
+	allowAccountSwitch       bool
+	chainBudgetMs            int
+	disableGenerationTimeout bool
 	// contextBudget 本次允许的输出上限硬顶，0 表示不限制。
 	contextBudget int
 	attemptNo     int // 从 1 开始，用于 x-ai-gateway-attempts
@@ -1936,6 +2281,7 @@ type forwardAttemptOutcome struct {
 	// freeAttempt 本次放弃不消耗 maxAttempts 额度，见 failoverDecision.freeAttempt。
 	freeAttempt      bool
 	keySwitch        bool
+	accountSwitch    bool
 	upstreamStatus   int
 	retryAfter       time.Duration
 	upstreamDuration time.Duration
@@ -1948,8 +2294,14 @@ type forwardAttemptOutcome struct {
 	accountPaused bool
 	// accountCooldown 表示绑定账户在准入前进入共享额度冷却，同样没有发出上游请求。
 	accountCooldown bool
-	// cooldownUntil 非零表示本次真实尝试返回额度耗尽并让账户进入（或延长）冷却。
+	// cooldownUntil 非零表示本次真实尝试触发的账户冷却已生效（或由调用方判定生效）。
 	cooldownUntil time.Time
+	// cooldownClass 是本次账户级失败对应的共享冷却分类；空表示不需要写入冷却。
+	cooldownClass chatgptauth.CooldownClass
+	// accountCooldown* 供外层统一决定是否暂缓普通 429 冷却后调用 ReportAccountCooldown。
+	accountCooldownTicket *chatgptauth.InvocationTicket
+	accountCooldownUntil  time.Time
+	accountCooldownStatus int
 }
 
 // accountCooldownOutcome 生成准入阶段因账户共享冷却而放弃的结果：未发出请求、不计尝试、不影响熔断。
@@ -1962,15 +2314,32 @@ func accountCooldownOutcome(detail *metrics.AttemptDetail, providerName string) 
 	return forwardAttemptOutcome{accountCooldown: true, trail: providerName + ":account_cooldown", breakerOutcome: breaker.OutcomeIgnored}
 }
 
-// accountPausedOutcome 生成准入阶段因账户暂停而放弃的结果：未发出请求、不计尝试、不影响熔断。
-// recordChatGPTAdmissionSkip 记录 OAuth 账户的一次准入跳过（未发出上游请求）。
-// 诊断调用单列、客户端已断开的放弃没有结论，两者都不计入。
-func (s *server) recordChatGPTAdmissionSkip(ctx context.Context, p *config.Provider, diagnostic bool, reason string) {
-	if diagnostic || s.chatgptAuth == nil || p == nil || p.AuthType != "chatgptOAuth" || ctx.Err() != nil {
+// updateLastAttemptDetail 回写刚追加的最后一条尝试明细（appendAttemptDetail 按值复制，修改局部变量不会生效）。
+func updateLastAttemptDetail(reqLog *metrics.RequestLog, detail metrics.AttemptDetail) {
+	if reqLog == nil || len(reqLog.AttemptDetails) == 0 {
 		return
 	}
-	s.chatgptAuth.RecordAdmissionSkip(p.AccountID, reason)
+	reqLog.AttemptDetails[len(reqLog.AttemptDetails)-1] = detail
 }
+
+// recordChatGPTAccountAdmissionSkip 记录指定 OAuth 账户的一次准入跳过（未发出上游请求）。
+// 诊断调用单列、客户端已断开的放弃没有结论，两者都不计入。
+func (s *server) recordChatGPTAccountAdmissionSkip(ctx context.Context, accountID string, diagnostic bool, reason string) {
+	if diagnostic || s.chatgptAuth == nil || accountID == "" || ctx.Err() != nil {
+		return
+	}
+	s.chatgptAuth.RecordAdmissionSkip(accountID, reason)
+}
+
+// recordChatGPTAdmissionSkip 按 Provider 主绑定账户记录一次准入跳过。
+func (s *server) recordChatGPTAdmissionSkip(ctx context.Context, p *config.Provider, diagnostic bool, reason string) {
+	if p == nil || p.AuthType != "chatgptOAuth" {
+		return
+	}
+	s.recordChatGPTAccountAdmissionSkip(ctx, p.PrimaryAccountID(), diagnostic, reason)
+}
+
+// accountPausedOutcome 生成准入阶段因账户暂停而放弃的结果：未发出请求、不计尝试、不影响熔断。
 
 func accountPausedOutcome(detail *metrics.AttemptDetail, providerName string) forwardAttemptOutcome {
 	if detail != nil {
@@ -1998,6 +2367,15 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	}
 	targetModel := in.candidate.TargetModel
 	upstreamStreaming := in.internal.Stream && !in.candidate.DisableStream
+	accountID := ""
+	multiAccountOAuth := false
+	if p != nil && p.AuthType == "chatgptOAuth" {
+		accountID = in.oauthAccountID
+		if accountID == "" {
+			accountID = p.PrimaryAccountID()
+		}
+		multiAccountOAuth = p.UsesAccountList() || len(p.BoundAccountIDs()) > 1
+	}
 
 	apiKey, keySource := "", "provider"
 	if in.keyTicket != nil {
@@ -2199,38 +2577,38 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		// 令牌交换本身仍用请求 context，避免中途取消导致已轮换的刷新凭据来不及落盘。
 		// 尝试归属取请求开始时的 Provider 快照：请求途中换绑只影响之后的请求。
 		if in.detail != nil {
-			in.detail.AccountID = p.AccountID
+			in.detail.AccountID = accountID
 		}
 		var watchErr error
-		admission, watchErr = s.chatgptAuth.WatchAdmission(r.Context(), p.AccountID)
+		admission, watchErr = s.chatgptAuth.WatchAdmission(r.Context(), accountID)
 		if errors.Is(watchErr, chatgptauth.ErrAccountPaused) {
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipAccountPaused)
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipAccountPaused)
 			return accountPausedOutcome(in.detail, p.Name)
 		}
 		if errors.Is(watchErr, chatgptauth.ErrAccountCooldown) {
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipCooldown)
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipCooldown)
 			return accountCooldownOutcome(in.detail, p.Name)
 		}
 		if watchErr != nil {
 			return forwardAttemptOutcome{oauthErr: watchErr, buildErr: "账户不可用"}
 		}
 		defer admission.Release()
-		invocation = s.chatgptAuth.BeginInvocationWith(p.AccountID, p.Name, targetModel, chatgptauth.InvocationSource{
+		invocation = s.chatgptAuth.BeginInvocationWith(accountID, p.Name, targetModel, chatgptauth.InvocationSource{
 			Diagnostic:       in.diagnostic,
 			AccountPreflight: in.accountPreflight,
 			LocalRetry:       in.detail != nil && in.detail.LocalRetry,
 		})
-		oauthAccessToken, chatgptAccountID, err = s.chatgptAuth.AccessToken(r.Context(), p.AccountID, client)
-		if err == nil && (admission.Paused() || s.chatgptAuth.IsPaused(p.AccountID)) {
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipAccountPaused)
+		oauthAccessToken, chatgptAccountID, err = s.chatgptAuth.AccessToken(r.Context(), accountID, client)
+		if err == nil && (admission.Paused() || s.chatgptAuth.IsPaused(accountID)) {
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipAccountPaused)
 			return accountPausedOutcome(in.detail, p.Name)
 		}
-		if err == nil && (admission.CooledDown() || !s.chatgptAuth.CooldownUntil(p.AccountID).IsZero()) {
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipCooldown)
+		if err == nil && (admission.CooledDown() || !s.chatgptAuth.CooldownUntil(accountID).IsZero()) {
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipCooldown)
 			return accountCooldownOutcome(in.detail, p.Name)
 		}
 		if err != nil {
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipAuthorization)
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipAuthorization)
 			buildErr := "获取 ChatGPT OAuth 凭据失败: " + err.Error()
 			if in.detail != nil {
 				in.detail.Kind = "build_skip"
@@ -2262,13 +2640,13 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			err     error
 		)
 		if in.accountPreflight {
-			release, waitMs, err = s.qm.AcquireGroupOnly(waitCtx, p.AccountID, int(chatGPTDiagnoseBudget.Milliseconds()))
+			release, waitMs, err = s.qm.AcquireGroupOnly(waitCtx, accountID, int(chatGPTDiagnoseBudget.Milliseconds()))
 		} else if admission != nil && cfg.ChatGPTAccountLimits.Enabled() {
 			// 账户共享约束：账户与 Provider 同时有空位才准入，等待期间不占用任何一方（DESIGN 6.4）。
 			if in.allowInactiveQueue {
-				release, waitMs, err = s.qm.AcquireGroupForDebug(waitCtx, p.Name, p.MaxConcurrent, p.MaxPerSecond, p.MaxQueueWait, p.AccountID)
+				release, waitMs, err = s.qm.AcquireGroupForDebug(waitCtx, p.Name, p.MaxConcurrent, p.MaxPerSecond, p.MaxQueueWait, accountID)
 			} else {
-				release, waitMs, err = s.qm.AcquireGroup(waitCtx, p.Name, p.MaxConcurrent, p.MaxPerSecond, p.MaxQueueWait, p.AccountID)
+				release, waitMs, err = s.qm.AcquireGroup(waitCtx, p.Name, p.MaxConcurrent, p.MaxPerSecond, p.MaxQueueWait, accountID)
 			}
 		} else {
 			if in.allowInactiveQueue {
@@ -2280,17 +2658,17 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		in.reqLog.QueueWaitMs += waitMs
 		if err != nil && admission.Paused() && r.Context().Err() == nil {
 			attemptLog("  候选 %s 的 ChatGPT OAuth 账户在排队期间被暂停，放弃本次尝试", p.Name)
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipAccountPaused)
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipAccountPaused)
 			return accountPausedOutcome(in.detail, p.Name)
 		}
 		if err != nil && admission.CooledDown() && r.Context().Err() == nil {
-			attemptLog("  候选 %s 的 ChatGPT OAuth 账户在排队期间进入额度冷却，放弃本次尝试", p.Name)
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipCooldown)
+			attemptLog("  候选 %s 的 ChatGPT OAuth 账户在排队期间进入共享冷却，放弃本次尝试", p.Name)
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipCooldown)
 			return accountCooldownOutcome(in.detail, p.Name)
 		}
 		if err != nil {
-			// 客户端断开时由 recordChatGPTAdmissionSkip 自行排除；这里只剩队列超时与队列错误。
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipQueue)
+			// 客户端断开时由 recordChatGPTAccountAdmissionSkip 自行排除；这里只剩队列超时与队列错误。
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipQueue)
 			if in.detail != nil {
 				in.detail.Kind = "queue_skip"
 				in.detail.Error = err.Error()
@@ -2333,18 +2711,18 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			return forwardAttemptOutcome{trail: p.Name + ":queue_error", breakerOutcome: breaker.OutcomeIgnored}
 		}
 		defer release()
-		if admission.Paused() || (admission != nil && s.chatgptAuth.IsPaused(p.AccountID)) {
+		if admission.Paused() || (admission != nil && s.chatgptAuth.IsPaused(accountID)) {
 			// 拿到执行槽的同时账户被暂停：归还槽（defer release），不发请求。
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipAccountPaused)
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipAccountPaused)
 			return accountPausedOutcome(in.detail, p.Name)
 		}
-		if admission.CooledDown() || (admission != nil && !s.chatgptAuth.CooldownUntil(p.AccountID).IsZero()) {
-			s.recordChatGPTAdmissionSkip(r.Context(), p, in.diagnostic, chatgptauth.SkipCooldown)
+		if admission.CooledDown() || (admission != nil && !s.chatgptAuth.CooldownUntil(accountID).IsZero()) {
+			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipCooldown)
 			return accountCooldownOutcome(in.detail, p.Name)
 		}
 	}
 	// 诊断不能将排队前的消费确认应用到之后被替换的账户凭据。
-	if in.diagnostic && invocation != nil && !s.chatgptAuth.InvocationCurrent(p.AccountID, invocation) {
+	if in.diagnostic && invocation != nil && !s.chatgptAuth.InvocationCurrent(accountID, invocation) {
 		return forwardAttemptOutcome{oauthErr: chatgptauth.ErrCredentialsReplaced, buildErr: "账户凭据已变化"}
 	}
 	if in.diagnostic && r.Context().Err() != nil {
@@ -2353,7 +2731,8 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	// 从这里开始即视为已准入：之后的暂停与冷却不再截断本次请求。
 	admission.Release()
 
-	timeoutMs, headerTimeoutMs, activityTimeoutMs := forwardAttemptTimeoutsForMode(cfg, upstreamStreaming, in.keyTicket != nil, in.chainBudgetMs, in.disableGenerationTimeout)
+	accountChainMode := in.keyTicket != nil || (p.AuthType == "chatgptOAuth" && (in.allowAccountSwitch || p.UsesAccountList()))
+	timeoutMs, headerTimeoutMs, activityTimeoutMs := forwardAttemptTimeoutsForMode(cfg, upstreamStreaming, accountChainMode, in.chainBudgetMs, in.disableGenerationTimeout)
 
 	// 告知客户端实际服务的候选与尝试次数（对齐 Cloudflare 的 cf-aig-step 思路）。
 	// 所有放弃都发生在 WriteHeader 之前，因此这里覆盖写入是安全的，流式响应也能带上。
@@ -2369,12 +2748,13 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		// abandonReason / abandonBreaker / abandonFree 由 ShouldRetry 回调写、
 		// Forward 返回后读。与 OnUpstreamStatus 一样，回调与 Forward 同 goroutine
 		// 同步执行，用普通变量即可；atomic.Value 只会多一层装箱和类型断言的失败路径。
-		abandonLocalRetry bool
-		abandonReason     string
-		abandonFree       bool
-		abandonKeySwitch  bool
-		abandonRetryAfter time.Duration
-		abandonStatus     int
+		abandonLocalRetry    bool
+		abandonReason        string
+		abandonFree          bool
+		abandonKeySwitch     bool
+		abandonAccountSwitch bool
+		abandonRetryAfter    time.Duration
+		abandonStatus        int
 		// 必须显式初始化成 OutcomeIgnored：Outcome 的零值是 OutcomeSuccess，
 		// 万一回调没写入就用零值，会把一次放弃当成成功上报给熔断器。
 		abandonBreaker = breaker.OutcomeIgnored
@@ -2487,7 +2867,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			captureUpstreamStream(reqID, p.Name, targetModel, in.clientFormat, p.Format, raw, truncated, convErr)
 		}
 	}
-	if in.keyTicket != nil || in.allowFailoverTransfer || in.allowLocalRetry {
+	if in.keyTicket != nil || in.allowFailoverTransfer || in.allowLocalRetry || in.allowAccountSwitch {
 		opts.ShouldRetry = func(upstreamCode int, retryAfter time.Duration, err error) bool {
 			if in.keyTicket != nil && in.allowKeySwitch && isKeyRelatedFailure(upstreamCode) {
 				remaining := time.Duration(in.chainBudgetMs)*time.Millisecond - time.Since(upstreamStarted)
@@ -2502,13 +2882,26 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 					return true
 				}
 			}
+			if p.AuthType == "chatgptOAuth" && in.allowAccountSwitch && isAccountRelatedFailure(upstreamCode) {
+				remaining := time.Duration(in.chainBudgetMs)*time.Millisecond - time.Since(upstreamStarted)
+				if in.disableGenerationTimeout || remaining >= time.Second {
+					abandonReason = fmt.Sprintf("%d/account", upstreamCode)
+					abandonBreaker = breaker.OutcomeIgnored
+					abandonAccountSwitch = true
+					abandonFree = isKeySwitchFreeAttempt(upstreamCode, &cfg.Failover, retryAfter)
+					abandonRetryAfter = retryAfter
+					abandonStatus = upstreamCode
+					abandonErr = err
+					return true
+				}
+			}
 			decision := classifyFailure(&cfg.Failover, upstreamCode, retryAfter, err)
 			failoverOK := !in.continuousRetry && cfg.Failover.Enabled && in.allowFailoverTransfer && decision.transfer
 			localOK := in.allowLocalRetry && decision.transfer && !decision.freeAttempt && localRetryAllowedByStatus(&cfg.Failover, upstreamCode)
 			if in.continuousRetry {
 				localOK = in.allowLocalRetry && decision.transfer && continuousFailureRetryable(upstreamCode, err)
 			}
-			if in.keyTicket != nil && (upstreamCode == http.StatusUnauthorized || upstreamCode == http.StatusForbidden || upstreamCode == http.StatusPaymentRequired) {
+			if (in.keyTicket != nil || p.AuthType == "chatgptOAuth") && (upstreamCode == http.StatusUnauthorized || upstreamCode == http.StatusForbidden || upstreamCode == http.StatusPaymentRequired) {
 				localOK = false
 			}
 			if !failoverOK && !localOK {
@@ -2593,36 +2986,66 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		}
 		var abandonedInvocation *chatgptauth.InvocationResult
 		var cooldownUntil time.Time
+		var cooldownClass chatgptauth.CooldownClass
+		var cdTicket *chatgptauth.InvocationTicket
+		var cdUntil time.Time
+		var cdStatus int
 		if invocation != nil {
 			invocationStatus := abandonStatus
 			if invocationStatus == 0 {
 				invocationStatus = attemptStatus
 			}
-			result := chatgptauth.InvocationResult{HTTPStatus: invocationStatus, Reason: reason, HeaderLatency: headerLatency, HeadersReceived: headersReceived}
-			s.chatgptAuth.FinishInvocation(invocation, result)
-			abandonedInvocation = &result
-			cooldownUntil = s.reportChatGPTUsageLimit(invocation, in.diagnostic, invocationStatus, errorBody, attemptRetryAfter)
-			if !cooldownUntil.IsZero() && isLongRetryAfter(&cfg.Failover, time.Until(cooldownUntil)) {
-				// 冷却超过 maxRetryAfterMs：与长 Retry-After 的 429 同等待遇，不消耗尝试额度。
-				abandonFree = true
-				if in.detail != nil {
-					in.detail.FreeAttempt = true
+			resultReason := reason
+			if p.AuthType == "chatgptOAuth" && isAccountRelatedFailure(invocationStatus) {
+				if class, until, cdReason, ok := classifyAccountCooldown(invocationStatus, errorBody, attemptRetryAfter, time.Now()); ok {
+					cooldownClass = class
+					resultReason = cdReason
+					reason = cdReason
+					if in.detail != nil {
+						in.detail.Reason = cdReason
+						if abandonAccountSwitch {
+							in.detail.Outcome = "account_switched"
+						}
+					}
+					if !in.diagnostic {
+						if abandonAccountSwitch || class != chatgptauth.CooldownRateLimit {
+							cooldownUntil = s.chatgptAuth.ReportAccountCooldown(invocation, class, invocationStatus, until)
+							if class == chatgptauth.CooldownUsageLimit && !cooldownUntil.IsZero() && isLongRetryAfter(&cfg.Failover, time.Until(cooldownUntil)) {
+								// 冷却超过 maxRetryAfterMs：与长 Retry-After 的 429 同等待遇，不消耗尝试额度。
+								abandonFree = true
+								if in.detail != nil {
+									in.detail.FreeAttempt = true
+								}
+							}
+						} else {
+							// 最后一个可选账户的普通 429：由外层决定是否先本地重试、暂缓写入冷却。
+							cdTicket, cdUntil, cdStatus = invocation, until, invocationStatus
+						}
+					}
 				}
 			}
+			result := chatgptauth.InvocationResult{HTTPStatus: invocationStatus, Reason: resultReason, HeaderLatency: headerLatency, HeadersReceived: headersReceived}
+			s.chatgptAuth.FinishInvocation(invocation, result)
+			abandonedInvocation = &result
 		}
 		return forwardAttemptOutcome{
-			invocation:       abandonedInvocation,
-			abandoned:        true,
-			allowLocalRetry:  abandonLocalRetry,
-			requestStarted:   true,
-			trail:            attemptTrail(p.Name, in.keyTicket, attemptStatus, reason),
-			breakerOutcome:   abandonBreaker,
-			freeAttempt:      abandonFree,
-			keySwitch:        abandonKeySwitch,
-			upstreamStatus:   abandonStatus,
-			retryAfter:       abandonRetryAfter,
-			upstreamDuration: upstreamDuration,
-			cooldownUntil:    cooldownUntil,
+			invocation:            abandonedInvocation,
+			abandoned:             true,
+			allowLocalRetry:       abandonLocalRetry,
+			requestStarted:        true,
+			trail:                 accountAttemptTrail(p.Name, accountID, multiAccountOAuth, in.keyTicket, attemptStatus, reason),
+			breakerOutcome:        abandonBreaker,
+			freeAttempt:           abandonFree,
+			keySwitch:             abandonKeySwitch,
+			accountSwitch:         abandonAccountSwitch,
+			upstreamStatus:        abandonStatus,
+			retryAfter:            abandonRetryAfter,
+			upstreamDuration:      upstreamDuration,
+			cooldownUntil:         cooldownUntil,
+			cooldownClass:         cooldownClass,
+			accountCooldownTicket: cdTicket,
+			accountCooldownUntil:  cdUntil,
+			accountCooldownStatus: cdStatus,
 		}
 	}
 
@@ -2695,24 +3118,49 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	}
 	var finalInvocation *chatgptauth.InvocationResult
 	var cooldownUntil time.Time
+	var cooldownClass chatgptauth.CooldownClass
+	var cdTicket *chatgptauth.InvocationTicket
+	var cdUntil time.Time
+	var cdStatus int
+	trailReason := keyFailureReasonIfNeeded(in.keyTicket, status)
 	if invocation != nil {
 		if result, ok := chatGPTInvocationResult(upstreamStatus, forwardErr); ok {
 			result.HeaderLatency, result.HeadersReceived = headerLatency, headersReceived
 			s.chatgptAuth.FinishInvocation(invocation, result)
 			finalInvocation = &result
 		}
-		// 最后一个候选的额度耗尽原样透传给客户端，但仍让账户进入冷却，后续请求不再发往该账户。
-		cooldownUntil = s.reportChatGPTUsageLimit(invocation, in.diagnostic, status, errorBody, attemptRetryAfter)
+		// 最后一个候选的账户级失败原样透传给客户端，但仍让账户进入冷却，后续请求不再发往该账户。
+		if p.AuthType == "chatgptOAuth" && isAccountRelatedFailure(status) {
+			if class, until, cdReason, ok := classifyAccountCooldown(status, errorBody, attemptRetryAfter, time.Now()); ok {
+				cooldownClass = class
+				trailReason = cdReason
+				if in.detail != nil {
+					in.detail.Reason = cdReason
+				}
+				if !in.diagnostic {
+					if class == chatgptauth.CooldownRateLimit {
+						// 普通 429：由外层决定是否先本地重试、暂缓写入冷却。
+						cdTicket, cdUntil, cdStatus = invocation, until, status
+					} else {
+						cooldownUntil = s.chatgptAuth.ReportAccountCooldown(invocation, class, status, until)
+					}
+				}
+			}
+		}
 	}
 	return forwardAttemptOutcome{
-		invocation:       finalInvocation,
-		trail:            attemptTrail(p.Name, in.keyTicket, status, keyFailureReasonIfNeeded(in.keyTicket, status)),
-		requestStarted:   true,
-		breakerOutcome:   breakerOutcome,
-		upstreamStatus:   status,
-		retryAfter:       attemptRetryAfter,
-		upstreamDuration: upstreamDuration,
-		cooldownUntil:    cooldownUntil,
+		invocation:            finalInvocation,
+		trail:                 accountAttemptTrail(p.Name, accountID, multiAccountOAuth, in.keyTicket, status, trailReason),
+		requestStarted:        true,
+		breakerOutcome:        breakerOutcome,
+		upstreamStatus:        status,
+		retryAfter:            attemptRetryAfter,
+		upstreamDuration:      upstreamDuration,
+		cooldownUntil:         cooldownUntil,
+		cooldownClass:         cooldownClass,
+		accountCooldownTicket: cdTicket,
+		accountCooldownUntil:  cdUntil,
+		accountCooldownStatus: cdStatus,
 	}
 }
 
@@ -2753,6 +3201,19 @@ func isKeySwitchFreeAttempt(status int, f *config.Failover, retryAfter time.Dura
 func attemptTrail(provider string, ticket *keypool.Ticket, status int, reason string) string {
 	if ticket != nil {
 		provider += "#" + ticket.Key.ID
+	}
+	if reason != "" {
+		return provider + ":" + reason
+	}
+	return fmt.Sprintf("%s:%d", provider, status)
+}
+
+// accountAttemptTrail 为多账户 OAuth Provider 的尝试轨迹带上账户身份；单账户保持原格式。
+func accountAttemptTrail(provider, accountID string, multiAccount bool, ticket *keypool.Ticket, status int, reason string) string {
+	if ticket != nil {
+		provider += "#" + ticket.Key.ID
+	} else if multiAccount && accountID != "" {
+		provider += "#" + accountID
 	}
 	if reason != "" {
 		return provider + ":" + reason
@@ -3392,13 +3853,22 @@ func (s *server) chatGPTProviderStatus(name string, provider *config.Provider) p
 		status.Message = "ChatGPT OAuth 账户管理器不可用"
 		return status
 	}
-	if strings.TrimSpace(provider.AccountID) == "" {
+	ids := provider.BoundAccountIDs()
+	if len(ids) == 0 {
 		// 解绑后的合法状态：Provider 已停用且没有账户引用，不是异常。
 		status.Status = "unchecked"
 		status.Message = "未绑定 ChatGPT OAuth 账户"
 		return status
 	}
-	account, ok := s.chatgptAuth.Account(provider.AccountID)
+	if len(ids) == 1 {
+		return s.chatGPTSingleAccountStatus(name, provider, ids[0], status)
+	}
+	return s.chatGPTMultiAccountStatus(name, provider, ids, status)
+}
+
+// chatGPTSingleAccountStatus 保持既有单账户健康检测语义（T03/T04）。
+func (s *server) chatGPTSingleAccountStatus(name string, provider *config.Provider, accountID string, status providerhealth.Status) providerhealth.Status {
+	account, ok := s.chatgptAuth.Account(accountID)
 	if !ok {
 		status.Status = "error"
 		status.Message = "绑定的 ChatGPT OAuth 账户不存在"
@@ -3416,7 +3886,7 @@ func (s *server) chatGPTProviderStatus(name string, provider *config.Provider) p
 		return status
 	}
 	// 本地凭据条件只说明能尝试取令牌；健康结论只来自经该 Provider 的真实调用。
-	invocation, _ := s.chatgptAuth.ProviderInvocation(provider.AccountID, name)
+	invocation, _ := s.chatgptAuth.ProviderInvocation(accountID, name)
 	if failedAt := account.Authorization.LastRefreshFailedAt; failedAt != "" && (invocation.State == "unknown" || failedAt > invocation.ObservedAt) {
 		status.Status = "warn"
 		status.Message = account.Authorization.LastRefreshError
@@ -3442,6 +3912,97 @@ func (s *server) chatGPTProviderStatus(name string, provider *config.Provider) p
 	default:
 		status.Status = "unverified"
 		status.Message = account.Authorization.Message + "；尚未经网关实际调用验证"
+	}
+	return status
+}
+
+// chatGPTMultiAccountStatus 聚合多账户绑定 Provider 的健康状态：有可选账户时按可选账户
+// 的最近真实调用结论取最优档（ok > unverified > warn > error），并标明可选账户计数。
+func (s *server) chatGPTMultiAccountStatus(name string, provider *config.Provider, ids []string, status providerhealth.Status) providerhealth.Status {
+	summary := s.chatgptAuth.InspectAccounts(ids)
+	total := len(ids)
+	selectable := len(summary.SelectableIDs)
+	if selectable == 0 {
+		switch {
+		case len(summary.CooldownIDs) > 0:
+			status.Status = "warn"
+			status.Message = fmt.Sprintf("0/%d 个账户可选；全部账户冷却中", total)
+			if !summary.SoonestCooldown.IsZero() {
+				status.Message += "（最早恢复 " + summary.SoonestCooldown.UTC().Format(time.RFC3339) + "）"
+			}
+			status.CheckedAt = time.Now().Format(time.RFC3339)
+		case len(summary.ReauthIDs) > 0 || len(summary.MissingIDs) > 0:
+			status.Status = "error"
+			status.Message = fmt.Sprintf("0/%d 个账户可选；绑定账户需要重新授权或不存在", total)
+		default:
+			status.Status = "unchecked"
+			status.Message = "绑定账户均已暂停，不接收新请求"
+		}
+		return status
+	}
+	prefix := fmt.Sprintf("%d/%d 个账户可选", selectable, total)
+	bestRank := 1 // 0 ok, 1 unverified, 2 warn, 3 error
+	bestStatus := "unverified"
+	bestMessage := ""
+	bestCheckedAt := ""
+	bestHTTP := 0
+	for _, id := range summary.SelectableIDs {
+		account, ok := s.chatgptAuth.Account(id)
+		if !ok {
+			continue
+		}
+		invocation, _ := s.chatgptAuth.ProviderInvocation(id, name)
+		var candidateStatus, candidateMessage, candidateCheckedAt string
+		var candidateHTTP int
+		if failedAt := account.Authorization.LastRefreshFailedAt; failedAt != "" && (invocation.State == "unknown" || failedAt > invocation.ObservedAt) {
+			candidateStatus, candidateMessage, candidateCheckedAt = "warn", account.Authorization.LastRefreshError, failedAt
+		} else {
+			switch invocation.State {
+			case "success":
+				candidateStatus = "ok"
+				candidateMessage = "最近一次真实调用成功"
+				if invocation.Model != "" {
+					candidateMessage += "（模型 " + invocation.Model + "）"
+				}
+				candidateCheckedAt = invocation.ObservedAt
+			case "failure":
+				candidateStatus = chatGPTInvocationHealth(invocation)
+				candidateHTTP = invocation.HTTPStatus
+				candidateMessage = invocation.Message
+				if invocation.Model != "" {
+					candidateMessage += "（模型 " + invocation.Model + "）"
+				}
+				candidateCheckedAt = invocation.ObservedAt
+			default:
+				candidateStatus = "unverified"
+				candidateMessage = account.Authorization.Message + "；尚未经网关实际调用验证"
+			}
+		}
+		rank := 1
+		switch candidateStatus {
+		case "ok":
+			rank = 0
+		case "warn":
+			rank = 2
+		case "error":
+			rank = 3
+		}
+		if bestMessage == "" || rank < bestRank {
+			bestRank = rank
+			bestStatus = candidateStatus
+			bestMessage = candidateMessage
+			bestCheckedAt = candidateCheckedAt
+			bestHTTP = candidateHTTP
+		}
+		if bestRank == 0 {
+			break
+		}
+	}
+	status.Status = bestStatus
+	status.HTTPCode = bestHTTP
+	status.Message = prefix + "；" + bestMessage
+	if bestCheckedAt != "" {
+		status.CheckedAt = bestCheckedAt
 	}
 	return status
 }
@@ -3775,7 +4336,7 @@ func (s *server) handleChatGPTAuthAPI(w http.ResponseWriter, r *http.Request, pa
 				case http.MethodDelete:
 					s.handleUnbindChatGPTAccountProvider(w, parts[0], parts[1])
 				case http.MethodPut:
-					s.handleBindChatGPTAccountProvider(w, parts[0], parts[1])
+					s.handleBindChatGPTAccountProvider(w, r, parts[0], parts[1])
 				default:
 					writeMethodNotAllowed(w, http.MethodDelete, http.MethodPut)
 				}
@@ -3829,9 +4390,15 @@ func (s *server) handleUnbindChatGPTAccountProvider(w http.ResponseWriter, escap
 		writeJSONError(w, http.StatusNotFound, "provider_not_found", "Provider 不存在")
 		return
 	}
-	if provider.AuthType != "chatgptOAuth" || provider.AccountID != id {
+	if provider.AuthType != "chatgptOAuth" || !provider.HasBoundAccount(id) {
 		writeJSONError(w, http.StatusConflict, "binding_not_found", "该 Provider 当前未绑定此 ChatGPT 账户，配置未变更")
 		return
+	}
+	remaining := make([]string, 0, len(provider.BoundAccountIDs()))
+	for _, bound := range provider.BoundAccountIDs() {
+		if bound != id {
+			remaining = append(remaining, bound)
+		}
 	}
 
 	newCfg := *oldCfg
@@ -3842,9 +4409,19 @@ func (s *server) handleUnbindChatGPTAccountProvider(w http.ResponseWriter, escap
 			continue
 		}
 		providerCopy := *current
-		providerCopy.AccountID = ""
-		disabled := false
-		providerCopy.Enabled = &disabled
+		switch len(remaining) {
+		case 0:
+			providerCopy.AccountID = ""
+			providerCopy.AccountIDs = nil
+			disabled := false
+			providerCopy.Enabled = &disabled
+		case 1:
+			providerCopy.AccountID = remaining[0]
+			providerCopy.AccountIDs = nil
+		default:
+			providerCopy.AccountID = ""
+			providerCopy.AccountIDs = remaining
+		}
 		newCfg.Providers[name] = &providerCopy
 	}
 
@@ -3861,16 +4438,18 @@ func (s *server) handleUnbindChatGPTAccountProvider(w http.ResponseWriter, escap
 	s.applyRuntimeConfig(&newCfg, revision)
 
 	w.Header().Set("ETag", strconv.Quote(revision))
+	enabled := len(remaining) > 0 && provider.IsEnabled()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":   "unbound",
-		"provider": providerName,
-		"enabled":  false,
+		"status":            "unbound",
+		"provider":          providerName,
+		"enabled":           enabled,
+		"remainingAccounts": len(remaining),
 	})
 }
 
 // handleBindChatGPTAccountProvider 将已有的 OAuth Provider 绑定到目标账户。
 // Provider 可以尚未绑定或绑定在其他账户上；若原先已禁用，绑定成功后自动启用。
-func (s *server) handleBindChatGPTAccountProvider(w http.ResponseWriter, escapedID, escapedProviderName string) {
+func (s *server) handleBindChatGPTAccountProvider(w http.ResponseWriter, r *http.Request, escapedID, escapedProviderName string) {
 	id, err := url.PathUnescape(escapedID)
 	if err != nil || id == "" || strings.Contains(id, "/") {
 		writeJSONError(w, http.StatusBadRequest, "invalid_account_id", "账户 ID 无效")
@@ -3911,9 +4490,20 @@ func (s *server) handleBindChatGPTAccountProvider(w http.ResponseWriter, escaped
 		writeJSONError(w, http.StatusConflict, "provider_not_oauth", "目标 Provider 不是 ChatGPT OAuth Provider")
 		return
 	}
-	if provider.AccountID == id {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "bound", "provider": providerName, "accountId": id})
+	if provider.HasBoundAccount(id) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "bound", "provider": providerName, "accountId": id, "mode": "unchanged"})
 		return
+	}
+	appendMode := (r != nil && r.URL.Query().Get("mode") == "append") || len(provider.BoundAccountIDs()) >= 2 || provider.UsesAccountList()
+	mode := "replaced"
+	nextIDs := []string{id}
+	if appendMode {
+		nextIDs = append(append([]string(nil), provider.BoundAccountIDs()...), id)
+		if len(nextIDs) > 100 {
+			writeJSONError(w, http.StatusBadRequest, "config_validation_error", "Provider 绑定账户数量超过上限 100")
+			return
+		}
+		mode = "appended"
 	}
 
 	newCfg := *oldCfg
@@ -3924,7 +4514,13 @@ func (s *server) handleBindChatGPTAccountProvider(w http.ResponseWriter, escaped
 			continue
 		}
 		providerCopy := *current
-		providerCopy.AccountID = id
+		if len(nextIDs) == 1 {
+			providerCopy.AccountID = nextIDs[0]
+			providerCopy.AccountIDs = nil
+		} else {
+			providerCopy.AccountID = ""
+			providerCopy.AccountIDs = nextIDs
+		}
 		// Enabled=nil 表示默认启用；绑定成功后恢复该默认值，避免保留旧的禁用状态。
 		if !providerCopy.IsEnabled() {
 			providerCopy.Enabled = nil
@@ -3945,7 +4541,11 @@ func (s *server) handleBindChatGPTAccountProvider(w http.ResponseWriter, escaped
 	s.applyRuntimeConfig(&newCfg, revision)
 
 	w.Header().Set("ETag", strconv.Quote(revision))
-	writeJSON(w, http.StatusOK, map[string]any{"status": "bound", "provider": providerName, "accountId": id})
+	payload := map[string]any{"status": "bound", "provider": providerName, "accountId": id, "mode": mode}
+	if mode == "appended" {
+		payload["accountIds"] = nextIDs
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *server) handleUpdateChatGPTAccountMetadata(w http.ResponseWriter, r *http.Request, escapedID string) {
@@ -4080,17 +4680,31 @@ func (s *server) validateChatGPTAccountReference(name string, p *config.Provider
 	if p == nil || p.AuthType != "chatgptOAuth" {
 		return nil
 	}
-	if strings.TrimSpace(p.AccountID) == "" && !p.IsEnabled() {
-		return nil
+	ids := p.BoundAccountIDs()
+	if len(ids) == 0 {
+		if !p.IsEnabled() {
+			return nil
+		}
+		return &chatGPTReferenceError{
+			status:  http.StatusBadRequest,
+			errType: "config_validation_error",
+			message: fmt.Sprintf("providers.%s 使用 ChatGPT OAuth 时须配置 accountId 或 accountIds，除非 Provider 已禁用", name),
+		}
 	}
 	if s.chatgptAuth == nil {
 		return &chatGPTReferenceError{status: http.StatusServiceUnavailable, errType: "oauth_unavailable", message: "ChatGPT OAuth 账户管理器不可用"}
 	}
-	if _, ok := s.chatgptAuth.Account(p.AccountID); !ok {
-		return &chatGPTReferenceError{
-			status:  http.StatusBadRequest,
-			errType: "config_validation_error",
-			message: fmt.Sprintf("providers.%s.accountId 引用了不存在的 ChatGPT OAuth 账户", name),
+	for _, id := range ids {
+		if _, ok := s.chatgptAuth.Account(id); !ok {
+			field := "accountId"
+			if p.UsesAccountList() {
+				field = "accountIds"
+			}
+			return &chatGPTReferenceError{
+				status:  http.StatusBadRequest,
+				errType: "config_validation_error",
+				message: fmt.Sprintf("providers.%s.%s 引用了不存在的 ChatGPT OAuth 账户", name, field),
+			}
 		}
 	}
 	return nil
@@ -4102,14 +4716,34 @@ func chatGPTAccountReferences(cfg *config.Config) map[string][]string {
 		return refs
 	}
 	for name, provider := range cfg.Providers {
-		if provider != nil && provider.AuthType == "chatgptOAuth" && provider.AccountID != "" {
-			refs[provider.AccountID] = append(refs[provider.AccountID], name)
+		if provider == nil || provider.AuthType != "chatgptOAuth" {
+			continue
+		}
+		for _, id := range provider.BoundAccountIDs() {
+			if id == "" {
+				continue
+			}
+			refs[id] = append(refs[id], name)
 		}
 	}
-	for id := range refs {
-		sort.Strings(refs[id])
+	for id, names := range refs {
+		sort.Strings(names)
+		refs[id] = dedupeSorted(names)
 	}
 	return refs
+}
+
+func dedupeSorted(items []string) []string {
+	if len(items) <= 1 {
+		return items
+	}
+	out := items[:1]
+	for _, item := range items[1:] {
+		if item != out[len(out)-1] {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

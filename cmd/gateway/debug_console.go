@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"ai-gateway/internal/chatgptauth"
 	"ai-gateway/internal/config"
 	"ai-gateway/internal/converter"
 	"ai-gateway/internal/keypool"
@@ -691,6 +692,27 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 	if candidate.Provider.UsesKeyList() {
 		excluded = make(map[string]struct{}, len(candidate.Provider.APIKeys))
 	}
+	isOAuth := candidate.Provider.AuthType == "chatgptOAuth"
+	var accountIDs []string
+	var excludedAccounts map[string]struct{}
+	if isOAuth {
+		if s.chatgptAuth == nil {
+			reqLog.ErrorSource = "gateway"
+			reqLog.ErrorCategory = "oauth_unavailable"
+			reqLog.Error = "ChatGPT OAuth 账户管理器不可用"
+			writeJSONError(w, http.StatusServiceUnavailable, "oauth_unavailable", reqLog.Error)
+			return
+		}
+		accountIDs = candidate.Provider.BoundAccountIDs()
+		excludedAccounts = make(map[string]struct{}, len(accountIDs))
+		if len(accountIDs) == 0 {
+			reqLog.ErrorSource = "gateway"
+			reqLog.ErrorCategory = "no_selectable_provider_account"
+			reqLog.Error = "Provider 未绑定任何 ChatGPT OAuth 账户"
+			writeJSONError(w, http.StatusServiceUnavailable, "no_selectable_provider_account", reqLog.Error)
+			return
+		}
+	}
 	disableGenerationTimeout := candidate.TimeoutMode == config.TimeoutModeClient
 	chainRemaining := time.Duration(requestChainBudgetMsForMode(cfg, internal.Stream, disableGenerationTimeout)) * time.Millisecond
 	var contextBudget int
@@ -712,6 +734,69 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 	for {
 		var ticket *keypool.Ticket
 		var retryAt time.Time
+		var sel chatgptauth.AccountSelection
+		if isOAuth {
+			sel = s.chatgptAuth.SelectAccount(accountIDs, excludedAccounts)
+			if sel.AccountID == "" {
+				remaining := sel.PausedCount + sel.CooldownCount + sel.ReauthCount + sel.MissingCount
+				if remaining > 0 && (requestCount == 0 || lastOutcome.accountSwitch) {
+					sequence++
+					started := time.Now()
+					detail := metrics.AttemptDetail{
+						Sequence:       sequence,
+						Provider:       candidate.Provider.Name,
+						TargetModel:    candidate.TargetModel,
+						ProviderFormat: candidate.Provider.Format,
+						StartedAt:      started.In(beijingLoc).Format(time.RFC3339Nano),
+						Outcome:        "skipped",
+					}
+					switch {
+					case sel.CooldownCount > 0:
+						detail.Kind, detail.Reason = "account_cooldown", "account_cooldown"
+						if !sel.SoonestCooldown.IsZero() {
+							detail.RetryAfterMs = time.Until(sel.SoonestCooldown).Milliseconds()
+						}
+						detail.DurationMs = time.Since(started).Milliseconds()
+						appendAttemptDetail(&reqLog, detail)
+						trail.Add(candidate.Provider.Name + ":account_cooldown")
+						reqLog.AttemptTrail = trail.String()
+						reqLog.ErrorSource = "gateway"
+						reqLog.ErrorCategory = "account_usage_limited"
+						reqLog.Error = "全部绑定账户处于共享冷却，未发起上游请求"
+						if !sel.SoonestCooldown.IsZero() {
+							seconds := int((time.Until(sel.SoonestCooldown) + time.Second - 1) / time.Second)
+							if seconds < 1 {
+								seconds = 1
+							}
+							w.Header().Set("retry-after", strconv.Itoa(seconds))
+						}
+						writeJSONError(w, http.StatusTooManyRequests, "account_usage_limited", reqLog.Error)
+					case sel.ReauthCount > 0 || sel.MissingCount > 0:
+						detail.Kind, detail.Reason = "account_auth_skip", "account_reauth_required"
+						detail.DurationMs = time.Since(started).Milliseconds()
+						appendAttemptDetail(&reqLog, detail)
+						trail.Add(candidate.Provider.Name + ":account_reauth_required")
+						reqLog.AttemptTrail = trail.String()
+						reqLog.ErrorSource = "gateway"
+						reqLog.ErrorCategory = "account_reauth_required"
+						reqLog.Error = "绑定的 ChatGPT OAuth 账户需要重新授权或不可用，未发起上游请求"
+						writeJSONError(w, http.StatusServiceUnavailable, "account_reauth_required", reqLog.Error)
+					default:
+						detail.Kind, detail.Reason = "account_paused", "account_paused"
+						detail.DurationMs = time.Since(started).Milliseconds()
+						appendAttemptDetail(&reqLog, detail)
+						trail.Add(candidate.Provider.Name + ":account_paused")
+						reqLog.AttemptTrail = trail.String()
+						reqLog.ErrorSource = "gateway"
+						reqLog.ErrorCategory = "account_paused"
+						reqLog.Error = "ChatGPT OAuth 账户已暂停，未发起上游请求"
+						writeJSONError(w, http.StatusServiceUnavailable, "account_paused", reqLog.Error)
+					}
+					return
+				}
+				break
+			}
+		}
 		if candidate.Provider.UsesKeyList() {
 			if s.keyPool != nil {
 				ticket, retryAt = s.keyPool.Select(candidate.Provider.Name, candidate.Provider, excluded)
@@ -776,9 +861,15 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 			StartedAt:      attemptStarted.In(beijingLoc).Format(time.RFC3339Nano),
 		}
 		allowSwitch := false
+		allowAccountSwitch := false
 		if ticket != nil && s.keyPool != nil {
 			excluded[ticket.Key.ID] = struct{}{}
 			allowSwitch = s.keyPool.HasSelectable(candidate.Provider.Name, candidate.Provider, excluded)
+		}
+		if isOAuth {
+			detail.AccountID = sel.AccountID
+			allowAccountSwitch = sel.HasMore && (disableGenerationTimeout || chainRemaining >= time.Second)
+			excludedAccounts[sel.AccountID] = struct{}{}
 		}
 		beforeRequest := func(method, requestURL string, headers http.Header, body []byte) {
 			s.handleDebugUpstreamRequest(stream, sequence, candidate, method, requestURL, headers, body)
@@ -794,6 +885,8 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 			candidate:                candidate,
 			keyTicket:                ticket,
 			allowKeySwitch:           allowSwitch,
+			oauthAccountID:           sel.AccountID,
+			allowAccountSwitch:       allowAccountSwitch,
 			chainBudgetMs:            int(chainRemaining / time.Millisecond),
 			disableGenerationTimeout: disableGenerationTimeout,
 			contextBudget:            contextBudget,
@@ -807,6 +900,20 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 			detail:                   &detail,
 			diagnostic:               true,
 		})
+		accountSwitched := false
+		if isOAuth {
+			switch {
+			case lastOutcome.accountSwitch:
+				accountSwitched = true
+			case allowAccountSwitch && r.Context().Err() == nil &&
+				(lastOutcome.accountPaused || lastOutcome.accountCooldown ||
+					(lastOutcome.oauthErr != nil && !lastOutcome.requestStarted)):
+				accountSwitched = true
+			}
+			if accountSwitched {
+				detail.Outcome = "account_switched"
+			}
+		}
 		detail.DurationMs = time.Since(attemptStarted).Milliseconds()
 		appendAttemptDetail(&reqLog, detail)
 		if lastOutcome.requestStarted {
@@ -817,6 +924,12 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 		if lastOutcome.keySwitch {
 			if ticket != nil {
 				excluded[ticket.Key.ID] = struct{}{}
+			}
+			continue
+		}
+		if accountSwitched {
+			if !disableGenerationTimeout && chainRemaining <= 0 {
+				break
 			}
 			continue
 		}

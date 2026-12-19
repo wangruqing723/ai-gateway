@@ -129,7 +129,7 @@ func TestPutConfigChatGPTAccountReferenceValidation(t *testing.T) {
 		message   string
 	}{
 		{"停用且未绑定可保存", "", "    enabled: false\n", http.StatusOK, "", ""},
-		{"启用但未绑定被拒绝", "", "", http.StatusBadRequest, "config_validation_error", "accountId 不能为空"},
+		{"启用但未绑定被拒绝", "", "", http.StatusBadRequest, "config_validation_error", "须配置 accountId 或 accountIds"},
 		{"停用但引用不存在账户被拒绝", "acc_missing", "    enabled: false\n", http.StatusBadRequest, "config_validation_error", "引用了不存在的 ChatGPT OAuth 账户"},
 		{"启用且引用不存在账户被拒绝", "acc_missing", "", http.StatusBadRequest, "config_validation_error", "引用了不存在的 ChatGPT OAuth 账户"},
 		{"启用且引用现有账户可保存", "@first", "", http.StatusOK, "", ""},
