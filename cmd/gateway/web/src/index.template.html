@@ -3643,7 +3643,7 @@
                                     <span>ChatGPT 账户（按顺序优先使用）</span>
                                     <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                         <span class="gw-tip-icon" aria-hidden="true">i</span>
-                                        <span class="gw-tip-body">按列表顺序依次尝试账户；额度耗尽、限流、鉴权/付费拒绝或令牌刷新失败时自动切换到下一个账户。单账户保存为 accountId，多账户保存为 accountIds。</span>
+                                        <span class="gw-tip-body">按列表顺序依次尝试账户；额度耗尽、限流、鉴权/付费拒绝或令牌刷新失败时自动切换到下一个账户。可拖拽左侧把手或使用上下按钮调整顺序。单账户保存为 accountId，多账户保存为 accountIds。</span>
                                     </span>
                                 </span>
                                 <span class="flex items-center gap-2">
@@ -3653,9 +3653,22 @@
                                 </span>
                             </div>
                             <div x-show="providerFormAccountIds().length > 0" class="mb-2 overflow-hidden rounded-lg border border-line bg-panel/60">
-                                <ul data-testid="provider-chatgpt-account-list" aria-label="已绑定的 ChatGPT 账户（按顺序优先使用）" class="divide-y divide-line">
+                                <ul x-ref="providerAccountRows" data-testid="provider-chatgpt-account-list" aria-label="已绑定的 ChatGPT 账户（按顺序优先使用）"
+                                    class="divide-y divide-line" :class="isDragging('provider-account') ? 'gw-dragging' : ''">
                                     <template x-for="(row, rowIndex) in providerFormChatGPTAccountRows()" :key="row.id">
-                                        <li class="flex flex-wrap items-center gap-2 px-2.5 py-2 text-xs" :data-account-id="row.id">
+                                        <li data-drag-row :data-drag-index="rowIndex" :data-account-id="row.id"
+                                            class="flex flex-wrap items-center gap-2 px-2.5 py-2 text-xs transition-colors"
+                                            :class="[rowDropClass('provider-account', rowIndex, providerFormAccountIds().length), isRowDragSource('provider-account', rowIndex) ? 'opacity-50' : '']">
+                                            <button type="button"
+                                                    x-show="providerFormAccountIds().length > 1" x-cloak
+                                                    @pointerdown="startRowDrag('provider-account', rowIndex, $event)"
+                                                    @keydown.arrow-up.prevent="moveProviderChatGPTAccount(row.id, -1)"
+                                                    @keydown.arrow-down.prevent="moveProviderChatGPTAccount(row.id, 1)"
+                                                    data-testid="provider-chatgpt-account-drag-handle"
+                                                    class="gw-drag-handle shrink-0 rounded p-0.5 text-muted hover:text-cyan focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2"
+                                                    title="按住拖动或使用 ↑ / ↓ 键调整顺序" :aria-label="'拖动调整 ' + row.label + ' 顺序'">
+                                                <span class="material-symbols-outlined text-[16px]">drag_indicator</span>
+                                            </button>
                                             <span class="shrink-0 font-mono text-muted" x-text="'#' + (rowIndex + 1)"></span>
                                             <div class="min-w-0 flex-1">
                                                 <div class="flex flex-wrap items-center gap-1.5">
