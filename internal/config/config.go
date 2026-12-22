@@ -596,6 +596,10 @@ type Target struct {
 	InheritProviderBody    bool `yaml:"inheritProviderBody,omitempty" json:"inheritProviderBody,omitempty"`
 	// DisableStream 为 true 时该候选强制向上游发起非流式请求；客户端请求流式时由网关合成 SSE 回写。
 	DisableStream bool `yaml:"disableStream,omitempty" json:"disableStream,omitempty"`
+	// MergeToolAdditions 为 true 时，在 Anthropic 同格式透传前把消息中的 tool_addition 块
+	// 合并激活到顶层 tools（清除被引用工具的 defer_loading，若为内联定义则去重追加）并移除对应块；
+	// 仅允许有效上游协议为 anthropic 的候选启用。
+	MergeToolAdditions bool `yaml:"mergeToolAdditions,omitempty" json:"mergeToolAdditions,omitempty"`
 	// TimeoutMode 覆盖 route.timeoutMode；省略时继承。
 	TimeoutMode string `yaml:"timeoutMode,omitempty" json:"timeoutMode,omitempty"`
 	// MaxTokens 覆盖该目标的输出上限，nil 表示不覆盖。优先级 target > route > provider。
@@ -2230,6 +2234,17 @@ func validateRouteTargets(c *Config, r *Route) error {
 		}
 		if provider != nil && provider.AuthType == "chatgptOAuth" && t.DisableStream {
 			return fmt.Errorf("route %q.targets[%d].disableStream 不能与 authType: chatgptOAuth 同时启用（ChatGPT Codex 端点仅支持上游流式）", r.Match, i)
+		}
+		if t.MergeToolAdditions {
+			effectiveFormat := t.Format
+			if effectiveFormat == "" && provider != nil {
+				effectiveFormat = provider.Format
+			}
+			// effectiveFormat 为空仅出现在迁移校验（c == nil）拿不到 provider 配置时，
+			// 此时由合并后的完整配置校验兜底，避免误伤合法的 anthropic 候选。
+			if effectiveFormat != "" && effectiveFormat != "anthropic" {
+				return fmt.Errorf("route %q.targets[%d].mergeToolAdditions 仅支持有效上游协议为 anthropic 的候选（当前为 %s）", r.Match, i, effectiveFormat)
+			}
 		}
 		if strings.TrimSpace(t.Model) == "" {
 			return fmt.Errorf("route %q.targets[%d] 缺少 model 字段", r.Match, i)

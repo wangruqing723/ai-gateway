@@ -115,6 +115,92 @@ func TestTargetDisableStreamValidationAndTransfer(t *testing.T) {
 	}
 }
 
+func TestTargetMergeToolAdditionsValidationAndTransfer(t *testing.T) {
+	// 1. 默认 false 不应物化进 YAML
+	cfg := transferTestConfig(t)
+	cfg.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m"}}}}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "mergeToolAdditions") {
+		t.Fatalf("默认 false 不应写入 YAML:\n%s", raw)
+	}
+
+	// 2. provider 为 anthropic 时合法，经解码、导出、迁移后保持不变
+	anthropicCfg := transferTestConfig(t)
+	anthropicCfg.Providers["primary"].Format = "anthropic"
+	anthropicCfg.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", MergeToolAdditions: true}}}}
+	raw, err = yaml.Marshal(anthropicCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := DecodeAndValidate(raw)
+	if err != nil {
+		t.Fatalf("anthropic + mergeToolAdditions=true 应合法: %v", err)
+	}
+	if !loaded.Routes[0].Targets[0].MergeToolAdditions {
+		t.Fatal("解码后丢失 mergeToolAdditions=true")
+	}
+	exported, err := ExportTransfer(loaded, TransferExportRequest{Scope: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanTransfer(transferTestConfig(t), exported, TransferOptions{Mode: "replace"}, nil)
+	if err != nil || !plan.CanApply {
+		t.Fatalf("迁移失败: %v", err)
+	}
+	if !plan.Config.Routes[0].Targets[0].MergeToolAdditions {
+		t.Fatal("迁移后丢失 mergeToolAdditions=true")
+	}
+
+	// 3. 非法非布尔值拒绝
+	for _, bad := range []string{"1", `"true"`, "[]"} {
+		invalid := strings.Replace(string(raw), "mergeToolAdditions: true", "mergeToolAdditions: "+bad, 1)
+		if _, err := DecodeAndValidate([]byte(invalid)); err == nil {
+			t.Fatalf("应拒绝 mergeToolAdditions=%s", bad)
+		}
+	}
+
+	// 4. provider 默认协议非 anthropic 且未覆写 format 时拒绝
+	for _, format := range []string{"openai", "openai-responses", "gemini"} {
+		badCfg := transferTestConfig(t)
+		badCfg.Providers["primary"].Format = format
+		badCfg.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", MergeToolAdditions: true}}}}
+		badRaw, err := yaml.Marshal(badCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeAndValidate(badRaw); err == nil || !strings.Contains(err.Error(), "mergeToolAdditions") {
+			t.Fatalf("provider format=%s + mergeToolAdditions=true 应报错，实际: %v", format, err)
+		}
+	}
+
+	// 5. provider 为 anthropic 但 target.format 覆写为非 anthropic 时拒绝
+	overrideBad := transferTestConfig(t)
+	overrideBad.Providers["primary"].Format = "anthropic"
+	overrideBad.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", Format: "openai", MergeToolAdditions: true}}}}
+	overrideBadRaw, err := yaml.Marshal(overrideBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeAndValidate(overrideBadRaw); err == nil || !strings.Contains(err.Error(), "mergeToolAdditions") {
+		t.Fatalf("target.format 覆写为 openai + mergeToolAdditions=true 应报错，实际: %v", err)
+	}
+
+	// 6. provider 为 openai 但 target.format 覆写为 anthropic 时合法
+	overrideOK := transferTestConfig(t)
+	overrideOK.Providers["primary"].Format = "openai"
+	overrideOK.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", Format: "anthropic", MergeToolAdditions: true}}}}
+	overrideOKRaw, err := yaml.Marshal(overrideOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeAndValidate(overrideOKRaw); err != nil {
+		t.Fatalf("target.format 覆写为 anthropic + mergeToolAdditions=true 应合法: %v", err)
+	}
+}
+
 func TestMaxReasoningEffortValidationAndTransfer(t *testing.T) {
 	// 1. 留空不物化进 YAML
 	cfg := transferTestConfig(t)

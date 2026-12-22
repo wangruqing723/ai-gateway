@@ -257,6 +257,209 @@ test('非流式界面绑定双入口开关与 OAuth 禁用状态，并提供候�
     assert.match(template, /客户端请求流式时仍合成为 SSE 回写/);
 });
 
+test('合并工具增量仅规范化布尔 true，默认关闭且不物化 false', () => {
+    const app = createApp();
+    assert.equal(app.candidatePopover.mergeToolAdditions, false);
+    assert.equal(app.routeForm.targets[0].mergeToolAdditions, false);
+    for (const value of [undefined, false, true, 'true', 1]) {
+        for (const field of ['mergeToolAdditions', 'MergeToolAdditions']) {
+            app.config = app.normalizeConfig({ providers: { p: {} }, routes: [{ match: '*', targets: [{ provider: 'p', model: 'm', [field]: value }] }] });
+            const target = app.config.routes[0].targets[0];
+            assert.equal(target.mergeToolAdditions, value === true ? true : undefined);
+            assert.equal(app.configPayload().routes[0].targets[0].mergeToolAdditions, value === true ? true : undefined);
+            assert.equal(app.routesYaml().includes('mergeToolAdditions: true'), value === true);
+            assert.doesNotMatch(app.routesYaml(), /mergeToolAdditions: false/);
+        }
+    }
+    app.addRoute();
+    assert.equal(app.routeForm.targets[0].mergeToolAdditions, false);
+    app.addRouteTarget();
+    assert.equal(app.routeForm.targets[1].mergeToolAdditions, false);
+});
+
+test('新建路由可启用合并工具增量且不影响其他候选默认值', async () => {
+    const app = createApp();
+    app.config = app.normalizeConfig({ providers: { p: {} }, routes: [] });
+    app.addRoute();
+    app.routeForm.match = 'new-*';
+    app.routeForm.targets[0].model = 'm';
+    app.routeForm.targets[0].mergeToolAdditions = true;
+    app.addRouteTarget();
+    app.routeForm.targets[1].model = 'other';
+    await app.saveRoute();
+    assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, true);
+    assert.equal(app.config.routes[0].targets[1].mergeToolAdditions, undefined);
+    assert.equal(app.configPayload().routes[0].targets[0].mergeToolAdditions, true);
+});
+
+test('合并工具增量完整编辑、复制、保存、载荷及预览保留单候选与多候选配置', async () => {
+    const app = createApp();
+    for (const count of [1, 2]) {
+        app.config = app.normalizeConfig({ providers: { p: {} }, routes: [{
+            match: '*', maxTokens: 9000, contextWindow: 120000, timeoutMode: 'client',
+            localRetry: { mode: 'untilDisconnect', intervalMs: 1000 }, extraBody: { route: true },
+            targets: Array.from({ length: count }, (_, index) => ({
+                provider: 'p', model: 'm' + index, mergeToolAdditions: index === 0,
+                disableStream: index === 0,
+                maxTokens: 8000, contextWindow: 100000, timeoutMode: 'global',
+                localRetry: { mode: 'limited', maxRetries: 0 }, extraBody: { target: index }
+            }))
+        }] });
+        app.editRoute(0);
+        assert.equal(app.routeForm.targets[0].mergeToolAdditions, true);
+        assert.equal(app.targetLimitCount(0), 7);
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets.length, count, '合并工具增量候选不能被扁平化而丢失字段');
+        assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, true);
+        assert.equal(app.config.routes[0].maxTokens, 9000);
+        assert.equal(app.config.routes[0].targets[0].maxTokens, 8000);
+        assert.deepEqual(app.configPayload().routes, app.config.routes);
+        assert.match(app.fullConfigPreview(), /mergeToolAdditions: true/);
+        assert.equal(app.routeListTargetOverrideCount(app.config.routes[0], 0), 7);
+        assert.match(app.routeListTargetOverrideTitle(app.config.routes[0], 0), /合并工具增量/);
+        if (count === 2) assert.equal(app.config.routes[0].targets[1].mergeToolAdditions, undefined);
+
+        app.duplicateRoute(0);
+        assert.equal(app.routeForm.targets[0].mergeToolAdditions, true);
+        app.routeForm.match = 'copy';
+        await app.saveRoute();
+        assert.equal(app.config.routes[1].targets[0].mergeToolAdditions, true);
+
+        app.editRoute(0);
+        app.routeForm.targets[0].mergeToolAdditions = false;
+        await app.saveRoute();
+        if (count === 1) {
+            assert.equal(app.config.routes[0].targets[0]?.mergeToolAdditions, undefined, '关闭后不保留合并工具字段');
+        } else {
+            assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, undefined);
+        }
+    }
+    // 单独验证单候选启用合并工具增量时不会被扁平化，关闭后可恢复扁平形态。
+    app.config = app.normalizeConfig({ providers: { p: {} }, routes: [{
+        match: 'single-merge', targets: [{ provider: 'p', model: 'm', mergeToolAdditions: true }]
+    }] });
+    app.editRoute(0);
+    await app.saveRoute();
+    assert.equal(app.config.routes[0].targets.length, 1, '单候选启用合并工具增量必须保留 targets 形态');
+    assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, true);
+    app.editRoute(0);
+    app.routeForm.targets[0].mergeToolAdditions = false;
+    await app.saveRoute();
+    assert.equal(app.config.routes[0].targets, undefined, '关闭合并工具增量后恢复扁平单候选');
+    assert.equal(app.config.routes[0].provider, 'p');
+});
+
+test('合并工具增量快捷编辑可升格扁平候选、识别脏状态、重新打开并清除覆盖', async () => {
+    await withCandidatePopover(async (app) => {
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.mergeToolAdditions, false);
+        assert.equal(app.candidatePopoverDirty(), false);
+        app.candidatePopover.mergeToolAdditions = true;
+        assert.equal(app.candidatePopoverDirty(), true);
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].provider, undefined);
+        assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, true);
+        assert.equal(app.config.routes[0].targets[0].format, undefined, '只启用合并工具增量不物化空协议');
+        assert.equal(app.config.routes[0].targets[0].localRetry.maxRetries, 3);
+        assert.equal(app.config.routes[0].maxTokens, 9000);
+        assert.equal(app.candidatePopover.routeIndex, -1);
+        assert.equal(app.candidatePopover.mergeToolAdditions, false, '关闭时重置开关');
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.mergeToolAdditions, true);
+        app.candidatePopover.mergeToolAdditions = false;
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, undefined);
+        assert.doesNotMatch(app.routesYaml(), /mergeToolAdditions:/);
+    });
+});
+
+test('快捷新增与编辑候选保留各自的合并工具增量值及未展示覆盖', async () => {
+    await withCandidatePopover(async (app) => {
+        app.openCandidatePopover(0, 'new');
+        assert.equal(app.candidatePopover.mergeToolAdditions, false);
+        app.candidatePopover.model = 'second';
+        app.candidatePopover.mergeToolAdditions = true;
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, undefined);
+        assert.equal(app.config.routes[0].targets[1].mergeToolAdditions, true);
+        app.config.routes[0].targets[1].extraBody = { preserved: true };
+        app.config.routes[0].targets[1].contextWindow = 100000;
+        app.openCandidatePopover(0, 1);
+        app.candidatePopover.model = 'renamed';
+        await app.commitCandidatePopover();
+        assert.equal(app.configPayload().routes[0].targets[1].mergeToolAdditions, true);
+        assert.deepEqual(app.config.routes[0].targets[1].extraBody, { preserved: true });
+        assert.equal(app.config.routes[0].targets[1].contextWindow, 100000);
+        app.openCandidatePopover(0, 'new');
+        app.candidatePopover.model = 'third';
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[1].mergeToolAdditions, true, '新增不能抹掉已有候选开关');
+        assert.equal(app.config.routes[0].targets[2].mergeToolAdditions, undefined);
+    });
+});
+
+test('切到非 anthropic 提供商或覆盖格式清除合并工具增量，保存时兜底省略', async () => {
+    await withCandidatePopover(async (app) => {
+        app.config = app.normalizeConfig({ providers: { p: {}, o: { format: 'openai' } },
+            routes: [{ match: '*', provider: 'p', model: 'm' }] });
+        app.editRoute(0);
+        const target = app.routeForm.targets[0];
+        target.mergeToolAdditions = true;
+        target.format = 'openai';
+        app.onRouteTargetFormatChange(0);
+        assert.equal(target.mergeToolAdditions, false);
+        target.mergeToolAdditions = true;
+        target.format = '';
+        target.provider = 'o';
+        app.onRouteTargetProviderChange(0);
+        assert.equal(target.mergeToolAdditions, false, '切换非 anthropic 提供商自动清零');
+        target.mergeToolAdditions = true;
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets?.[0]?.mergeToolAdditions, undefined);
+
+        app.editRoute(0);
+        app.routeForm.targets[0].provider = 'p';
+        app.routeForm.targets[0].mergeToolAdditions = true;
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, true);
+
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.mergeToolAdditions, true);
+        app.candidatePopover.format = 'openai';
+        app.onCandidatePopoverFormatChange();
+        assert.equal(app.candidatePopover.mergeToolAdditions, false, '覆盖格式为非 anthropic 自动清零');
+        app.candidatePopover.mergeToolAdditions = true;
+        app.candidatePopover.provider = 'o';
+        app.candidatePopover.format = '';
+        app.onCandidatePopoverProviderChange();
+        assert.equal(app.candidatePopover.mergeToolAdditions, false, '切换非 anthropic 提供商自动清零');
+        app.candidatePopover.mergeToolAdditions = true;
+        app.candidatePopover.provider = 'p';
+        app.candidatePopover.format = 'openai';
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].mergeToolAdditions, undefined, '快捷保存兜底省略非 anthropic 的勾选值');
+    });
+});
+
+test('合并工具增量界面绑定双入口开关、anthropic 限定禁用状态并提供摘要与徽章', () => {
+    for (const model of ['target', 'candidatePopover']) {
+        const index = template.indexOf(`x-model="${model}.mergeToolAdditions"`);
+        assert.ok(index >= 0, `${model} 开关存在`);
+        const input = template.slice(template.lastIndexOf('<input', index), template.indexOf('>', index) + 1);
+        assert.ok(input.includes('type="checkbox"'));
+        const info = model === 'target' ? 'targetFormatInfo(target)' : 'candidatePopoverFormatInfo()';
+        assert.ok(input.includes(`:disabled="loading || ${info}.effective !== 'anthropic'"`));
+        assert.ok(input.includes('aria-describedby='));
+    }
+    assert.ok(template.includes('x-show="target.mergeToolAdditions === true && !isInlineModel(index, ti)"'));
+    assert.ok(template.includes('x-show="target.mergeToolAdditions === true"'));
+    assert.ok(template.includes('>合并工具</span>'));
+    assert.match(template, /仅有效上游协议为 anthropic 时可启用此项/);
+    assert.match(template, /tool_addition 合并激活到顶层 tools 并移除对应块/);
+    assert.ok(template.includes("id=\"'route-target-merge-tool-additions-' + ti\""));
+    assert.ok(template.includes('id="candidate-popover-merge-tool-additions"'));
+});
+
 test('思考强度上限在 Provider 与 Target 上规范化、预览、保存与快捷编辑均生效', async () => {
     await withCandidatePopover(async (app) => {
         app.config = app.normalizeConfig({

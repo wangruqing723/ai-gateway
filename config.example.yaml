@@ -329,6 +329,9 @@ routes:
   #       # disableStream: true  # 可选：对该候选强制使用非流式请求上游（默认 false 跟随客户端）；
   #                              # 客户端请求 stream=true 时由网关将完整 JSON 响应合成为合规 SSE 回写。
   #                              # 不能用于 authType: chatgptOAuth 的候选。
+  #       # mergeToolAdditions: true # 可选：Anthropic 同格式透传前将消息中的 tool_addition 块合并激活到顶层
+  #                              # tools（清除被引用工具的 defer_loading）并移除消息中的该块（默认 false）。
+  #                              # 仅允许有效上游协议为 anthropic 的候选启用，否则启动校验报错。
   #       # maxReasoningEffort: high # 可选：覆盖该候选发往上游的最高思考强度（minimal / low / medium / high / xhigh）；
   #                                  # 省略继承 Provider，只向下裁剪不向上提升。
   #     - provider: deepseek

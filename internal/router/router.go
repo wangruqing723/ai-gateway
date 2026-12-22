@@ -33,6 +33,8 @@ type Candidate struct {
 	LocalRetryMode string
 	// DisableStream 为 true 时，网关对该候选强制发非流式请求；客户端要求流式时由网关合成 SSE。
 	DisableStream bool
+	// MergeToolAdditions 为 true 时，在 Anthropic 同格式透传前合并激活消息中的 tool_addition 块。
+	MergeToolAdditions bool
 	// MaxReasoningEffort 该候选允许发往上游的最高思考强度，空值表示不限制。
 	// 优先级：target > provider，由 MatchRoute / CandidateForProvider 合成。
 	MaxReasoningEffort string
@@ -151,6 +153,7 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 		LocalRetryIntervalMs: localRetryIntervalMs,
 		LocalRetryMode:       localRetryMode,
 		DisableStream:        target.DisableStream,
+		MergeToolAdditions:   target.MergeToolAdditions,
 		MaxReasoningEffort:   resolveMaxReasoningEffort(target, provider),
 	}
 }

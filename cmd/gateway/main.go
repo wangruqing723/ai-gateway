@@ -2434,6 +2434,11 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 				upstreamMap["input"] = mergeTranslatedResponsesInput(in.rawBody["input"], translated["input"])
 			}
 		}
+		if p.Format == "anthropic" && in.candidate.MergeToolAdditions {
+			// 部分第三方 Anthropic 兼容上游不识别 tool_addition 内容块；按候选显式开关
+			// 将其合并激活到顶层 tools 并移除对应块，且写时拷贝不污染共享的 in.rawBody。
+			converter.MergeAnthropicToolAdditions(upstreamMap)
+		}
 	} else if in.targetCompatibilityPrevalidated {
 		switch p.Format {
 		case "anthropic":

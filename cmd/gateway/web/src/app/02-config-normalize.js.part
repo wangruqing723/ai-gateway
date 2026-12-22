@@ -105,6 +105,7 @@
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
                                 if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
+                                if (pick(t, 'mergeToolAdditions', 'MergeToolAdditions') === true) tgt.mergeToolAdditions = true;
                                 const targetMaxEffort = pick(t, 'maxReasoningEffort', 'MaxReasoningEffort');
                                 if (targetMaxEffort) tgt.maxReasoningEffort = targetMaxEffort;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');

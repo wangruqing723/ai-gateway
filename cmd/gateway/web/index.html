@@ -541,6 +541,9 @@
                                                                 <span x-show="target.disableStream === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
+                                                                <span x-show="target.mergeToolAdditions === true && !isInlineModel(index, ti)" x-cloak
+                                                                      class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
+                                                                      title="将消息内 tool_addition 合并激活到顶层 tools 并移除对应块">合并工具</span>
                                                                 <span x-show="target.maxReasoningEffort && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-muted"
                                                                       :title="'思考强度上限：' + target.maxReasoningEffort + '（仅向下裁剪）'"
@@ -4270,6 +4273,7 @@
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
+                                        <p x-show="target.mergeToolAdditions === true" x-cloak><span class="tag bg-white/[.05] text-muted">合并工具</span> 将消息内 tool_addition 合并进顶层 tools 并移除对应块</p>
                                         <p x-show="target.maxReasoningEffort" x-cloak><span class="tag bg-white/[.05] font-mono text-muted" x-text="'≤' + target.maxReasoningEffort"></span> 思考强度上限（仅向下裁剪）</p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
@@ -4332,6 +4336,17 @@
                                             </label>
                                             <p :id="'route-target-disable-stream-help-' + ti" class="mt-1 text-xs text-muted"
                                                x-text="targetFormatInfo(target).oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
+                                        </div>
+                                        <div class="mb-3">
+                                            <label :for="'route-target-merge-tool-additions-' + ti" class="flex items-center gap-1.5 text-xs">
+                                                <input type="checkbox" :id="'route-target-merge-tool-additions-' + ti"
+                                                       :data-testid="'route-target-merge-tool-additions-' + ti"
+                                                       :aria-describedby="'route-target-merge-tool-additions-help-' + ti"
+                                                       x-model="target.mergeToolAdditions" :disabled="loading || targetFormatInfo(target).effective !== 'anthropic'">
+                                                <span>合并工具增量（移除 tool_addition）</span>
+                                            </label>
+                                            <p :id="'route-target-merge-tool-additions-help-' + ti" class="mt-1 text-xs text-muted"
+                                               x-text="targetFormatInfo(target).effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
                                         </div>
                                         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                             <label :for="'route-target-timeout-mode-' + ti" class="block">
@@ -5516,6 +5531,17 @@
             </div>
 
             <div>
+                <label for="candidate-popover-merge-tool-additions" class="flex items-center gap-1.5 text-xs text-text">
+                    <input id="candidate-popover-merge-tool-additions" type="checkbox" x-model="candidatePopover.mergeToolAdditions"
+                           :disabled="loading || candidatePopoverFormatInfo().effective !== 'anthropic'"
+                           aria-describedby="candidate-popover-merge-tool-additions-help">
+                    <span>合并工具增量（移除 tool_addition）</span>
+                </label>
+                <p id="candidate-popover-merge-tool-additions-help" class="mt-1 text-xs leading-relaxed text-muted"
+                   x-text="candidatePopoverFormatInfo().effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
+            </div>
+
+            <div>
                 <label for="candidate-popover-max-reasoning-effort" class="mb-1 block text-xs font-semibold text-muted">思考强度上限</label>
                 <select id="candidate-popover-max-reasoning-effort" autocomplete="off"
                         x-model="candidatePopover.maxReasoningEffort" :disabled="loading"
@@ -6277,6 +6303,7 @@
                     inheritProviderHeaders: false,
                     inheritProviderBody: false,
                     disableStream: false,
+                    mergeToolAdditions: false,
                     maxReasoningEffort: '',
                     localRetry: { mode: '', maxRetries: null, intervalMs: null },
                     pos: null
@@ -6546,7 +6573,7 @@
                     // _id 是 x-for 的稳定 key（见 _routeTargetSeq）；这份初始占位在
                     // 真正打开弹窗前就会被 addRoute / editRoute 整体替换掉，给 0 只为
                     // 让首次渲染也有 key，不与 newRouteTarget 的自增值（从 1 起）撞车。
-                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
+                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, mergeToolAdditions: false, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, limitsOpen: false }],
                     // 候选选择策略，空等同 failover（按配置顺序）
                     strategy: '',
                     timeoutMode: '',
@@ -6792,6 +6819,7 @@
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
                                 if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
+                                if (pick(t, 'mergeToolAdditions', 'MergeToolAdditions') === true) tgt.mergeToolAdditions = true;
                                 const targetMaxEffort = pick(t, 'maxReasoningEffort', 'MaxReasoningEffort');
                                 if (targetMaxEffort) tgt.maxReasoningEffort = targetMaxEffort;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
@@ -9371,6 +9399,7 @@
                                 if (t.inheritProviderHeaders) base.push(`        inheritProviderHeaders: true`);
                                 if (t.inheritProviderBody) base.push(`        inheritProviderBody: true`);
                                 if (t.disableStream === true) base.push(`        disableStream: true`);
+                                if (t.mergeToolAdditions === true) base.push(`        mergeToolAdditions: true`);
                                 if (t.maxReasoningEffort) base.push(`        maxReasoningEffort: ${t.maxReasoningEffort}`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
@@ -12071,7 +12100,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '')),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true)),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -12103,7 +12132,7 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '')),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true)),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
@@ -12131,9 +12160,9 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false, maxReasoningEffort = '') {
+                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false, maxReasoningEffort = '', mergeToolAdditions = false) {
                     const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, maxReasoningEffort: maxReasoningEffort || '', format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, mergeToolAdditions: mergeToolAdditions === true, maxReasoningEffort: maxReasoningEffort || '', format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -12258,6 +12287,7 @@
                     if (t.timeoutMode) n++;
                     if (t.format) n++;
                     if (t.disableStream === true) n++;
+                    if (t.mergeToolAdditions === true) n++;
                     if (t.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(t.localRetry)) n++;
                     if ((t.extraBody || []).some((r) => (r?.key || '').trim())) n++;
@@ -12276,6 +12306,7 @@
                 onRouteTargetProviderChange(ti) {
                     const target = this.routeForm.targets[ti];
                     if (target && this.targetFormatInfo(target).oauth) target.disableStream = false;
+                    if (target && this.targetFormatInfo(target).effective !== 'anthropic') target.mergeToolAdditions = false;
                     if (target && this.modelPicker.key === 't:' + target._id) this.resetModelPicker();
                 },
 
@@ -12596,6 +12627,8 @@
                         if (t.inheritProviderBody) out.inheritProviderBody = true;
                         // OAuth 上游只接受流式请求；保存时再次兜底，避免写入不兼容组合。
                         if (t.disableStream === true && !this.targetFormatInfo(out).oauth) out.disableStream = true;
+                        // 仅在有效上游协议为 anthropic 且勾选时落盘，避免写入后端严格校验拒绝的组合。
+                        if (t.mergeToolAdditions === true && this.targetFormatInfo(out).effective === 'anthropic') out.mergeToolAdditions = true;
                         if (t.maxReasoningEffort) out.maxReasoningEffort = t.maxReasoningEffort;
                         // 只在真配了才落盘：*int 字段带 null 进 yaml 会落一行 maxTokens: null，
                         // 后端解成 nil 虽无害，但预览和磁盘上多出一堆噪音。
@@ -12640,8 +12673,8 @@
                     }
 
                     // 单候选沿用 provider/model 写法，避免把用户配置擅自改成 targets 形态
-                    // disableStream / maxReasoningEffort 只有候选级字段，不能折进路由层；启用时必须保留 targets。
-                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody && !targets[0].disableStream && !targets[0].maxReasoningEffort;
+                    // disableStream / mergeToolAdditions / maxReasoningEffort 只有候选级字段，不能折进路由层；启用时必须保留 targets。
+                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody && !targets[0].disableStream && !targets[0].mergeToolAdditions && !targets[0].maxReasoningEffort;
                     const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
@@ -13640,6 +13673,7 @@
                     let n = 0;
                     if (src.format) n++;
                     if (src.disableStream === true) n++;
+                    if (src.mergeToolAdditions === true) n++;
                     if (src.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(src.localRetry)) n++;
                     if (src.timeoutMode) n++;
@@ -13656,6 +13690,7 @@
                     const parts = [];
                     if (src.format) parts.push(`协议: ${src.format}`);
                     if (src.disableStream === true) parts.push('上游强制非流式');
+                    if (src.mergeToolAdditions === true) parts.push('合并工具增量');
                     if (src.maxReasoningEffort) parts.push(`思考上限: ${src.maxReasoningEffort}`);
                     const retry = src.localRetry;
                     if (this.localRetryHasValue(retry)) {
@@ -13688,6 +13723,7 @@
                         inheritProviderHeaders: p.inheritProviderHeaders === true,
                         inheritProviderBody: p.inheritProviderBody === true,
                         disableStream: p.disableStream === true,
+                        mergeToolAdditions: p.mergeToolAdditions === true,
                         maxReasoningEffort: (p.maxReasoningEffort || '').trim(),
                         localRetry: {
                             mode: p.localRetry?.mode || '',
@@ -13742,6 +13778,7 @@
                             inheritProviderHeaders: false,
                             inheritProviderBody: false,
                             disableStream: false,
+                            mergeToolAdditions: false,
                             maxReasoningEffort: '',
                             localRetry: { mode: '', maxRetries: null, intervalMs: null }
                         };
@@ -13756,6 +13793,7 @@
                             inheritProviderHeaders: target.inheritProviderHeaders === true,
                             inheritProviderBody: target.inheritProviderBody === true,
                             disableStream: target.disableStream === true,
+                            mergeToolAdditions: target.mergeToolAdditions === true,
                             maxReasoningEffort: target.maxReasoningEffort || '',
                             localRetry: this.localRetryForm(target.localRetry, true)
                         };
@@ -13799,6 +13837,7 @@
                         inheritProviderHeaders: false,
                         inheritProviderBody: false,
                         disableStream: false,
+                        mergeToolAdditions: false,
                         maxReasoningEffort: '',
                         localRetry: { mode: '', maxRetries: null, intervalMs: null },
                         pos: lastPos
@@ -13873,6 +13912,7 @@
                     if (this.modelPicker.key === 'cp') this.resetModelPicker();
                     const info = this.candidatePopoverFormatInfo();
                     if (info.oauth) this.candidatePopover.disableStream = false;
+                    if (info.effective !== 'anthropic') this.candidatePopover.mergeToolAdditions = false;
                     if (info.oauth && this.candidatePopover.format && this.candidatePopover.format !== 'openai-responses') {
                         this.candidatePopover.format = '';
                     }
@@ -13885,6 +13925,7 @@
 
                 onCandidatePopoverFormatChange() {
                     if (this.modelPicker.key === 'cp') this.resetModelPicker();
+                    if (this.candidatePopoverFormatInfo().effective !== 'anthropic') this.candidatePopover.mergeToolAdditions = false;
                     if (!this.candidatePopoverFormatInfo().crossFormat) {
                         this.candidatePopover.inheritProviderHeaders = false;
                         this.candidatePopover.inheritProviderBody = false;
@@ -14031,6 +14072,7 @@
                     const inheritHeaders = crossFormat && p.inheritProviderHeaders === true;
                     const inheritBody = crossFormat && p.inheritProviderBody === true;
                     const disableStream = !formatInfo.oauth && p.disableStream === true;
+                    const mergeToolAdditions = formatInfo.effective === 'anthropic' && p.mergeToolAdditions === true;
                     const maxReasoningEffort = (p.maxReasoningEffort || '').trim();
                     const nextLocalRetry = this.localRetryPayload({
                         mode: p.localRetry?.mode || '',
@@ -14048,6 +14090,7 @@
                         if (inheritHeaders) added.inheritProviderHeaders = true;
                         if (inheritBody) added.inheritProviderBody = true;
                         if (disableStream) added.disableStream = true;
+                        if (mergeToolAdditions) added.mergeToolAdditions = true;
                         if (maxReasoningEffort) added.maxReasoningEffort = maxReasoningEffort;
                         if (nextLocalRetry) added.localRetry = nextLocalRetry;
                         existingTargets.push(added);
@@ -14056,7 +14099,7 @@
                         delete route.model;
                         if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
                     } else if (this.isFlatSingleRoute(route)) {
-                        if (!format && !inheritHeaders && !inheritBody && !disableStream && !maxReasoningEffort) {
+                        if (!format && !inheritHeaders && !inheritBody && !disableStream && !mergeToolAdditions && !maxReasoningEffort) {
                             route.provider = provider;
                             route.model = model;
                             if (nextLocalRetry) route.localRetry = nextLocalRetry;
@@ -14068,6 +14111,7 @@
                             if (inheritHeaders) upgraded.inheritProviderHeaders = true;
                             if (inheritBody) upgraded.inheritProviderBody = true;
                             if (disableStream) upgraded.disableStream = true;
+                            if (mergeToolAdditions) upgraded.mergeToolAdditions = true;
                             if (maxReasoningEffort) upgraded.maxReasoningEffort = maxReasoningEffort;
                             if (nextLocalRetry) upgraded.localRetry = nextLocalRetry;
                             route.targets = [upgraded];
@@ -14091,6 +14135,8 @@
                         else delete target.inheritProviderBody;
                         if (disableStream) target.disableStream = true;
                         else delete target.disableStream;
+                        if (mergeToolAdditions) target.mergeToolAdditions = true;
+                        else delete target.mergeToolAdditions;
                         if (maxReasoningEffort) target.maxReasoningEffort = maxReasoningEffort;
                         else delete target.maxReasoningEffort;
                         if (nextLocalRetry) target.localRetry = nextLocalRetry;

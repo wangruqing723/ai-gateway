@@ -384,6 +384,125 @@ func TestToolAdditionSameFormatPassthroughKeepsNativeRequest(t *testing.T) {
 	}
 }
 
+func TestTargetMergeToolAdditionsPassthroughAndFailoverIsolation(t *testing.T) {
+	t.Run("启用开关时合并激活顶层工具并保留同消息文本", func(t *testing.T) {
+		captured := make(chan map[string]any, 1)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode upstream request: %v", err)
+			} else {
+				captured <- body
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, anthropicOKBody)
+		}))
+		defer upstream.Close()
+		providers := map[string]*config.Provider{
+			"znrx": {Name: "znrx", BaseURL: upstream.URL, Format: "anthropic", MaxConcurrent: 1, MaxQueueWait: 1000},
+		}
+		route := config.Route{
+			Match: "*",
+			Targets: []config.Target{
+				{Provider: "znrx", Model: "glm-5.4", MergeToolAdditions: true},
+			},
+		}
+		srv := newFailoverTestServer(providers, route, upstream.Client(), defaultTestFailover())
+		requestBody := `{"model":"claude-opus-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"MCP instructions"},{"type":"tool_addition","tool":{"type":"tool_reference","name":"tool_one"}}]},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"tool_two"}}]}],"tools":[{"name":"tool_one","input_schema":{"type":"object"},"defer_loading":true},{"name":"tool_two","input_schema":{"type":"object"},"defer_loading":true},{"name":"placeholder","input_schema":{"type":"object"},"defer_loading":true}]}`
+
+		recorder := postInference(srv, "/v1/messages", requestBody)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status/body = %d/%s", recorder.Code, recorder.Body.String())
+		}
+		body := <-captured
+		messages, _ := body["messages"].([]any)
+		if len(messages) != 2 {
+			t.Fatalf("messages len = %d，期望 2（仅移除空消息并保留含 text 的 system 消息）：%#v", len(messages), messages)
+		}
+		sysMsg, _ := messages[1].(map[string]any)
+		if sysMsg["role"] != "system" {
+			t.Fatalf("messages[1].role = %#v，期望 system", sysMsg["role"])
+		}
+		blocks, _ := sysMsg["content"].([]any)
+		if len(blocks) != 1 {
+			t.Fatalf("messages[1].content = %#v，期望仅剩 text 块", blocks)
+		}
+		if blk, _ := blocks[0].(map[string]any); blk["type"] != "text" || blk["text"] != "MCP instructions" {
+			t.Fatalf("messages[1].content[0] = %#v，期望保留 MCP instructions", blk)
+		}
+		tools, _ := body["tools"].([]any)
+		if len(tools) != 3 {
+			t.Fatalf("tools len = %d，期望 3：%#v", len(tools), tools)
+		}
+		for _, raw := range tools {
+			tool, _ := raw.(map[string]any)
+			name, _ := tool["name"].(string)
+			_, hasDefer := tool["defer_loading"]
+			if (name == "tool_one" || name == "tool_two") && hasDefer {
+				t.Fatalf("已引用工具 %s 不应再保留 defer_loading：%#v", name, tool)
+			}
+			if name == "placeholder" && !hasDefer {
+				t.Fatalf("未引用延迟工具 placeholder 应保留 defer_loading：%#v", tool)
+			}
+		}
+	})
+
+	t.Run("多候选 failover 隔离：候选1合并后失败不污染候选2原始请求体", func(t *testing.T) {
+		var capturedPrimary, capturedBackup map[string]any
+		primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&capturedPrimary)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"boom"}}`)
+		}))
+		defer primary.Close()
+		backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&capturedBackup)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, anthropicOKBody)
+		}))
+		defer backup.Close()
+		providers := map[string]*config.Provider{
+			"p1": {Name: "p1", BaseURL: primary.URL, Format: "anthropic", MaxConcurrent: 1, MaxQueueWait: 1000},
+			"p2": {Name: "p2", BaseURL: backup.URL, Format: "anthropic", MaxConcurrent: 1, MaxQueueWait: 1000},
+		}
+		route := config.Route{
+			Match: "*",
+			Targets: []config.Target{
+				{Provider: "p1", Model: "m1", MergeToolAdditions: true},
+				{Provider: "p2", Model: "m2", MergeToolAdditions: false},
+			},
+		}
+		srv := newFailoverTestServer(providers, route, primary.Client(), defaultTestFailover())
+		requestBody := `{"model":"claude-opus-5-5","max_tokens":16,"messages":[{"role":"system","content":[{"type":"text","text":"note"},{"type":"tool_addition","tool":{"type":"tool_reference","name":"tool_one"}}]}],"tools":[{"name":"tool_one","input_schema":{"type":"object"},"defer_loading":true}]}`
+
+		recorder := postInference(srv, "/v1/messages", requestBody)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status/body = %d/%s", recorder.Code, recorder.Body.String())
+		}
+		// 候选 1 收到合并后的请求体
+		p1Msgs, _ := capturedPrimary["messages"].([]any)
+		p1Blocks, _ := p1Msgs[0].(map[string]any)["content"].([]any)
+		if len(p1Blocks) != 1 || p1Blocks[0].(map[string]any)["type"] != "text" {
+			t.Fatalf("候选 1 应已移除 tool_addition：%#v", p1Msgs)
+		}
+		p1Tool := capturedPrimary["tools"].([]any)[0].(map[string]any)
+		if _, exists := p1Tool["defer_loading"]; exists {
+			t.Fatalf("候选 1 应已移除 tool_one 的 defer_loading：%#v", p1Tool)
+		}
+		// 候选 2 必须仍收到未经修改的原始 tool_addition 与 defer_loading
+		p2Msgs, _ := capturedBackup["messages"].([]any)
+		p2Blocks, _ := p2Msgs[0].(map[string]any)["content"].([]any)
+		if len(p2Blocks) != 2 || p2Blocks[1].(map[string]any)["type"] != "tool_addition" {
+			t.Fatalf("候选 2 原始 tool_addition 被污染：%#v", p2Msgs)
+		}
+		p2Tool := capturedBackup["tools"].([]any)[0].(map[string]any)
+		if p2Tool["defer_loading"] != true {
+			t.Fatalf("候选 2 原始 defer_loading 被污染：%#v", p2Tool)
+		}
+	})
+}
+
 func TestRequestLogFormatKeepsClientFormat(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

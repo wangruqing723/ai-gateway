@@ -466,6 +466,21 @@ func TestMatchRouteDisableStream(t *testing.T) {
 	}
 }
 
+func TestMatchRouteMergeToolAdditions(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Routes = []config.Route{{Match: "*", Targets: []config.Target{
+		{Provider: "alpha", Model: "a", MergeToolAdditions: true},
+		{Provider: "alpha", Model: "b"},
+	}}}
+	matched := MatchRoute("requested", cfg)
+	if matched == nil || !matched.Candidates[0].MergeToolAdditions || matched.Candidates[1].MergeToolAdditions {
+		t.Fatalf("候选工具合并开关未独立透传: %#v", matched)
+	}
+	if CandidateForProvider(cfg.Providers["alpha"], "a").MergeToolAdditions {
+		t.Fatal("Provider 隔离调试不应默认启用工具合并")
+	}
+}
+
 func TestMatchRouteMaxReasoningEffortPriority(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Providers["alpha"].MaxReasoningEffort = "high"

@@ -142,7 +142,10 @@ test('config transfer preview, apply, and export preserve timeout, retry, and di
         '        localRetry:',
         '          mode: limited',
         '          maxRetries: 2',
-        '          intervalMs: 300'
+        '          intervalMs: 300',
+        '      - provider: primary',
+        '        model: fixture-merge-model',
+        '        mergeToolAdditions: true'
     ].join('\n');
     const importedConfig = {
         revision: 'fixture-r2',
@@ -153,6 +156,8 @@ test('config transfer preview, apply, and export preserve timeout, retry, and di
             targets: [{
                 provider: 'primary', model: 'fixture-model', format: 'gemini', disableStream: true, timeoutMode: 'global',
                 localRetry: { mode: 'limited', maxRetries: 2, intervalMs: 300 }
+            }, {
+                provider: 'primary', model: 'fixture-merge-model', mergeToolAdditions: true
             }]
         }]
     };
@@ -221,6 +226,9 @@ test('config transfer preview, apply, and export preserve timeout, retry, and di
         assert.equal(app.config.routes[0].targets[0].disableStream, true, '导入后保留强制非流式候选');
         assert.equal(app.configPayload().routes[0].targets[0].disableStream, true, '全量保存载荷保留导入的强制非流式值');
         assert.match(app.routesYaml(), /disableStream: true/, '导入后 YAML 预览保留强制非流式值');
+        assert.equal(app.config.routes[0].targets[1].mergeToolAdditions, true, '导入后保留合并工具增量候选');
+        assert.equal(app.configPayload().routes[0].targets[1].mergeToolAdditions, true, '全量保存载荷保留导入的合并工具增量值');
+        assert.match(app.routesYaml(), /mergeToolAdditions: true/, '导入后 YAML 预览保留合并工具增量值');
         assert.equal(app.config.routes[0].targets[0].timeoutMode, 'global', '导入后的配置加载保留候选显式 global');
         assert.equal(app.config.routes[0].targets[0].localRetry.mode, 'limited', '导入后的配置加载保留候选显式 limited');
         assert.equal(app.config.providers.primary.localRetry.mode, undefined, 'Provider 导入数据不产生重试模式');
@@ -241,6 +249,7 @@ test('config transfer preview, apply, and export preserve timeout, retry, and di
         assert.match(await exportedBlob.text(), /mode: limited/);
         assert.match(await exportedBlob.text(), /format: gemini/);
         assert.match(await exportedBlob.text(), /disableStream: true/, '导出原样保留强制非流式配置');
+        assert.match(await exportedBlob.text(), /mergeToolAdditions: true/, '导出原样保留合并工具增量配置');
     } finally {
         globalThis.fetch = previous.fetch;
         if (previous.document === undefined) delete globalThis.document;

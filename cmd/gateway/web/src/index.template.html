@@ -541,6 +541,9 @@
                                                                 <span x-show="target.disableStream === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
+                                                                <span x-show="target.mergeToolAdditions === true && !isInlineModel(index, ti)" x-cloak
+                                                                      class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
+                                                                      title="将消息内 tool_addition 合并激活到顶层 tools 并移除对应块">合并工具</span>
                                                                 <span x-show="target.maxReasoningEffort && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-muted"
                                                                       :title="'思考强度上限：' + target.maxReasoningEffort + '（仅向下裁剪）'"
@@ -4270,6 +4273,7 @@
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
+                                        <p x-show="target.mergeToolAdditions === true" x-cloak><span class="tag bg-white/[.05] text-muted">合并工具</span> 将消息内 tool_addition 合并进顶层 tools 并移除对应块</p>
                                         <p x-show="target.maxReasoningEffort" x-cloak><span class="tag bg-white/[.05] font-mono text-muted" x-text="'≤' + target.maxReasoningEffort"></span> 思考强度上限（仅向下裁剪）</p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
@@ -4332,6 +4336,17 @@
                                             </label>
                                             <p :id="'route-target-disable-stream-help-' + ti" class="mt-1 text-xs text-muted"
                                                x-text="targetFormatInfo(target).oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
+                                        </div>
+                                        <div class="mb-3">
+                                            <label :for="'route-target-merge-tool-additions-' + ti" class="flex items-center gap-1.5 text-xs">
+                                                <input type="checkbox" :id="'route-target-merge-tool-additions-' + ti"
+                                                       :data-testid="'route-target-merge-tool-additions-' + ti"
+                                                       :aria-describedby="'route-target-merge-tool-additions-help-' + ti"
+                                                       x-model="target.mergeToolAdditions" :disabled="loading || targetFormatInfo(target).effective !== 'anthropic'">
+                                                <span>合并工具增量（移除 tool_addition）</span>
+                                            </label>
+                                            <p :id="'route-target-merge-tool-additions-help-' + ti" class="mt-1 text-xs text-muted"
+                                               x-text="targetFormatInfo(target).effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
                                         </div>
                                         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                             <label :for="'route-target-timeout-mode-' + ti" class="block">
@@ -5513,6 +5528,17 @@
                 </label>
                 <p id="candidate-popover-disable-stream-help" class="mt-1 text-xs leading-relaxed text-muted"
                    x-text="candidatePopoverFormatInfo().oauth ? 'ChatGPT OAuth 上游只支持流式，不能启用此项。' : '默认跟随客户端；启用后等待完整上游响应，客户端请求流式时仍合成为 SSE 回写。'"></p>
+            </div>
+
+            <div>
+                <label for="candidate-popover-merge-tool-additions" class="flex items-center gap-1.5 text-xs text-text">
+                    <input id="candidate-popover-merge-tool-additions" type="checkbox" x-model="candidatePopover.mergeToolAdditions"
+                           :disabled="loading || candidatePopoverFormatInfo().effective !== 'anthropic'"
+                           aria-describedby="candidate-popover-merge-tool-additions-help">
+                    <span>合并工具增量（移除 tool_addition）</span>
+                </label>
+                <p id="candidate-popover-merge-tool-additions-help" class="mt-1 text-xs leading-relaxed text-muted"
+                   x-text="candidatePopoverFormatInfo().effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
             </div>
 
             <div>
