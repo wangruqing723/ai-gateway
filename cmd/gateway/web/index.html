@@ -3458,6 +3458,9 @@
                                                         title="解除冷却">
                                                     <span x-text="resettingProviderKey === key.id ? '解除中…' : '解除'"></span>
                                                 </button>
+                                                <button type="button" @click="key.enabled = false; providerKeyListChanged()"
+                                                        class="btn btn-ghost px-1.5 py-1 text-[11px] text-warn hover:text-white"
+                                                        title="停用此密钥">停用</button>
                                                 <button type="button" @click="probeProviderKey(key)" :disabled="probingProvider"
                                                         class="btn btn-ghost p-1 disabled:opacity-60" title="测试此密钥" aria-label="测试此密钥">
                                                     <span class="material-symbols-outlined text-[16px]"
