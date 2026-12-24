@@ -1556,11 +1556,15 @@ var codexResponsesRejected = []string{
 }
 
 // StripUnsupportedCodexResponsesFields 按 ChatGPT Codex 端点的能力裁剪上游请求体，原地
-// 删除不支持的字段，返回被删掉的字段名。
+// 删除不支持的顶层字段，并写时拷贝剥离 input 数组中各 item 携带的 id 字段，返回被删掉的字段名。
+//
+// ChatGPT Codex 端点强制 store=false，服务端不持久化 item；当多轮会话从其他 Responses 上游
+// failover 到 Codex 时，客户端回传的 input item（如 reasoning 的 rs_...、message 的 msg_...）
+// 若仍带 id，上游会按 id 查持久化记录并返回 404（Item with id '...' not found）。
 //
 // 返回值供调用方记日志：否则「客户端配了 temperature，在 codex 路由上静默不生效」没有任何
-// 线索。命中 codexResponsesRejected 时返回错误且不做任何删除——让该候选以 build_error
-// 收场，比悄悄发出一个上下文不完整的请求安全。
+// 线索。命中 codexResponsesRejected 或 input 中的 item_reference 时返回错误且不做任何删除——
+// 让该候选以 build_error 收场，比悄悄发出一个上下文不完整的请求安全。
 //
 // 只按字段名判断，不看取值：上游做的是字段名白名单校验，留一个 null 同样会被拒。
 func StripUnsupportedCodexResponsesFields(body map[string]any) ([]string, error) {
@@ -1572,12 +1576,52 @@ func StripUnsupportedCodexResponsesFields(body map[string]any) ([]string, error)
 			return nil, fmt.Errorf("ChatGPT Codex 端点不接受 %s：它会改变会话上下文的来源，拒绝静默丢弃", key)
 		}
 	}
+	items, _ := body["input"].([]any)
+	hasInputItemID := false
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if getString(item, "type") == "item_reference" {
+			return nil, fmt.Errorf("ChatGPT Codex 端点不接受 input 中的 item_reference：它引用服务端持久化上下文，拒绝静默丢弃")
+		}
+		if _, exists := item["id"]; exists {
+			hasInputItemID = true
+		}
+	}
 	var dropped []string
 	for _, key := range codexResponsesSilentlyDropped {
 		if _, exists := body[key]; exists {
 			delete(body, key)
 			dropped = append(dropped, key)
 		}
+	}
+	if hasInputItemID {
+		// 写时拷贝：透传路径中 upstreamMap["input"] 与 rawBody["input"] 共享底层切片和 item map，
+		// 不能原地 delete(item, "id") 污染共享请求体。
+		copiedInput := make([]any, len(items))
+		for i, raw := range items {
+			item, ok := raw.(map[string]any)
+			if !ok {
+				copiedInput[i] = raw
+				continue
+			}
+			if _, exists := item["id"]; !exists {
+				copiedInput[i] = raw
+				continue
+			}
+			cloned := make(map[string]any, len(item)-1)
+			for k, v := range item {
+				if k == "id" {
+					continue
+				}
+				cloned[k] = v
+			}
+			copiedInput[i] = cloned
+		}
+		body["input"] = copiedInput
+		dropped = append(dropped, "input[].id")
 	}
 	return dropped, nil
 }

@@ -3548,14 +3548,31 @@ func TestForwardAttemptStripsUnsupportedCodexFields(t *testing.T) {
 		assertStripped(t, recvBody(t, bodies))
 	})
 
-	t.Run("透传路径剔除被拒字段", func(t *testing.T) {
+	t.Run("透传路径剔除被拒字段与 input item id 且不污染 rawBody", func(t *testing.T) {
 		srv, provider, bodies := setup(t)
+		origReasoning := map[string]any{
+			"id":      "rs_869dda0d939ce1846b527548",
+			"type":    "reasoning",
+			"summary": []any{map[string]any{"type": "summary_text", "text": "step"}},
+		}
+		origCall := map[string]any{
+			"id":        "fc_001",
+			"type":      "function_call",
+			"call_id":   "call_001",
+			"name":      "lookup",
+			"arguments": `{}`,
+		}
 		raw := map[string]any{
 			"model": "gpt-6-luna", "stream": false,
-			"input": []any{map[string]any{
-				"type": "message", "role": "user",
-				"content": []any{map[string]any{"type": "input_text", "text": "hi"}},
-			}},
+			"input": []any{
+				map[string]any{
+					"id":   "msg_001",
+					"type": "message", "role": "user",
+					"content": []any{map[string]any{"type": "input_text", "text": "hi"}},
+				},
+				origReasoning,
+				origCall,
+			},
 			"metadata":    map[string]any{"user_id": "u"},
 			"temperature": 0.7, "top_p": 0.9,
 		}
@@ -3568,7 +3585,24 @@ func TestForwardAttemptStripsUnsupportedCodexFields(t *testing.T) {
 			reqLog:       &reqLog,
 			detail:       &detail,
 		})
-		assertStripped(t, recvBody(t, bodies))
+		body := recvBody(t, bodies)
+		assertStripped(t, body)
+		sentInput, ok := body["input"].([]any)
+		if !ok || len(sentInput) != 3 {
+			t.Fatalf("上游应收到 3 条 input，实际 %#v", body["input"])
+		}
+		for i, entry := range sentInput {
+			item := entry.(map[string]any)
+			if _, exists := item["id"]; exists {
+				t.Fatalf("input[%d] 不应携带 id: %#v", i, item)
+			}
+		}
+		if sentInput[2].(map[string]any)["call_id"] != "call_001" {
+			t.Fatalf("function_call.call_id 应保留，实际 %#v", sentInput[2])
+		}
+		if origReasoning["id"] != "rs_869dda0d939ce1846b527548" || origCall["id"] != "fc_001" {
+			t.Fatalf("透传路径不得污染 rawBody 中的 input item")
+		}
 	})
 
 	t.Run("会话状态字段触发 build_error 且不发起请求", func(t *testing.T) {

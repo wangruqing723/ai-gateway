@@ -1656,6 +1656,110 @@ func TestStripUnsupportedCodexResponsesFields(t *testing.T) {
 	}
 }
 
+func TestStripUnsupportedCodexResponsesFieldsInputItemID(t *testing.T) {
+	t.Run("剥离 input item 的 id 且不污染原始切片和 map", func(t *testing.T) {
+		origReasoning := map[string]any{
+			"id":                "rs_869dda0d939ce1846b527548",
+			"type":              "reasoning",
+			"summary":           []any{map[string]any{"type": "summary_text", "text": "thinking"}},
+			"encrypted_content": "enc_abc",
+		}
+		origCall := map[string]any{
+			"id":        "fc_123",
+			"type":      "function_call",
+			"call_id":   "call_456",
+			"name":      "get_weather",
+			"arguments": `{"city":"beijing"}`,
+		}
+		origMsg := map[string]any{
+			"type":    "message",
+			"role":    "user",
+			"content": []any{map[string]any{"type": "input_text", "text": "hi"}},
+		}
+		origInput := []any{origReasoning, origCall, origMsg}
+		body := map[string]any{
+			"model":       "gpt-6-luna",
+			"store":       false,
+			"temperature": 0.5,
+			"input":       origInput,
+		}
+
+		dropped, err := StripUnsupportedCodexResponsesFields(body)
+		if err != nil {
+			t.Fatalf("不应报错: %v", err)
+		}
+		wantDropped := []string{"temperature", "input[].id"}
+		if !reflect.DeepEqual(dropped, wantDropped) {
+			t.Fatalf("dropped = %v，期望 %v", dropped, wantDropped)
+		}
+
+		gotInput, ok := body["input"].([]any)
+		if !ok || len(gotInput) != 3 {
+			t.Fatalf("input 长度异常: %#v", body["input"])
+		}
+		r0 := gotInput[0].(map[string]any)
+		if _, exists := r0["id"]; exists {
+			t.Fatalf("reasoning.id 应已删除: %#v", r0)
+		}
+		if r0["encrypted_content"] != "enc_abc" || r0["type"] != "reasoning" {
+			t.Fatalf("reasoning 其他字段应保留: %#v", r0)
+		}
+		c1 := gotInput[1].(map[string]any)
+		if _, exists := c1["id"]; exists {
+			t.Fatalf("function_call.id 应已删除: %#v", c1)
+		}
+		if c1["call_id"] != "call_456" || c1["name"] != "get_weather" {
+			t.Fatalf("function_call.call_id 等字段不应受影响: %#v", c1)
+		}
+		// 写时拷贝断言：原始 item map 与原始切片均未被修改。
+		if origReasoning["id"] != "rs_869dda0d939ce1846b527548" {
+			t.Fatalf("原始 reasoning map 不得被原地修改: %#v", origReasoning)
+		}
+		if origCall["id"] != "fc_123" {
+			t.Fatalf("原始 function_call map 不得被原地修改: %#v", origCall)
+		}
+		if origInput[0].(map[string]any)["id"] != "rs_869dda0d939ce1846b527548" {
+			t.Fatalf("原始 input 切片不得被原地修改: %#v", origInput)
+		}
+	})
+
+	t.Run("input 含 item_reference 时报错且不改动任何字段", func(t *testing.T) {
+		body := map[string]any{
+			"model":    "gpt-6-luna",
+			"metadata": map[string]any{"a": "b"},
+			"input": []any{
+				map[string]any{"type": "item_reference", "id": "rs_ref_1"},
+			},
+		}
+		dropped, err := StripUnsupportedCodexResponsesFields(body)
+		if err == nil || !strings.Contains(err.Error(), "item_reference") {
+			t.Fatalf("期望 item_reference 报错，实际 err=%v", err)
+		}
+		if len(dropped) != 0 {
+			t.Fatalf("报错时不应返回被删字段，实际 %v", dropped)
+		}
+		if _, exists := body["metadata"]; !exists {
+			t.Fatalf("报错时不应删除 metadata")
+		}
+	})
+
+	t.Run("input 为字符串或不含 id 时不触发删除", func(t *testing.T) {
+		for _, in := range []any{
+			"plain string",
+			[]any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
+		} {
+			body := map[string]any{"model": "gpt-6-luna", "input": in}
+			dropped, err := StripUnsupportedCodexResponsesFields(body)
+			if err != nil {
+				t.Fatalf("不应报错: %v", err)
+			}
+			if len(dropped) != 0 {
+				t.Fatalf("不应有删除项，实际 %v", dropped)
+			}
+		}
+	})
+}
+
 func TestToOpenAIResponsesBodyJSONObjectInputHint(t *testing.T) {
 	t.Run("system 含 json 且 input 不含 json 时前置 developer 提示", func(t *testing.T) {
 		in := FromOpenAIChat(map[string]any{
