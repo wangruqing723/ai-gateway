@@ -138,6 +138,12 @@ type Collector struct {
 	// buckets 是环形秒桶，长度 = 窗口分钟数×60+1，构造后不变。
 	buckets       []metricBucket
 	windowSeconds int64
+	// redaction 是脱敏累计聚合计数，与 totalRequests 一样不受日志环容量限制。
+	redaction RedactionMetrics
+	// redactionEnabled 与 redactionVaultEntries 由运行时通过 SetRedactionStatus 注入，
+	// 默认零值安全（未启用、兜底表条目数为 0）。
+	redactionEnabled      bool
+	redactionVaultEntries func() int
 }
 
 // RequestLog 是单次请求的观测记录。
@@ -203,13 +209,55 @@ type RequestLog struct {
 	// VisionImages = VisionCached + VisionRecognized + VisionFailed：agentic 客户端每轮重发
 	// 完整历史会把同一张图反复计入 VisionImages，其中多数是缓存命中（VisionCached），
 	// 真正调用视觉模型识别的只有 VisionRecognized。前端据此拆分展示，避免把命中误读成新图。
-	VisionImages       int       `json:"visionImages,omitempty"`
-	VisionCached       int       `json:"visionCached,omitempty"`
-	VisionRecognized   int       `json:"visionRecognized,omitempty"`
-	VisionFailed       int       `json:"visionFailed,omitempty"`
-	VisionFailCategory string    `json:"visionFailCategory,omitempty"`
-	VisionFailMessage  string    `json:"visionFailMessage,omitempty"`
-	Started            time.Time `json:"-"`
+	VisionImages       int    `json:"visionImages,omitempty"`
+	VisionCached       int    `json:"visionCached,omitempty"`
+	VisionRecognized   int    `json:"visionRecognized,omitempty"`
+	VisionFailed       int    `json:"visionFailed,omitempty"`
+	VisionFailCategory string `json:"visionFailCategory,omitempty"`
+	VisionFailMessage  string `json:"visionFailMessage,omitempty"`
+	// Redaction 仅在本请求参与脱敏或分流时填充，只记录计数与枚举，绝不包含敏感原值。
+	Redaction *RedactionSummary `json:"redaction,omitempty"`
+	Started   time.Time         `json:"-"`
+}
+
+// RedactionSummary 是单次请求的脱敏摘要，遵循零明文原则：
+// 只包含策略名、命中计数、类别计数与动作枚举，不保存任何敏感原值或占位符原文。
+type RedactionSummary struct {
+	Policy        string         `json:"policy,omitempty"`
+	Applied       bool           `json:"applied"`
+	HitCount      int            `json:"hitCount"`
+	KindCounts    map[string]int `json:"kindCounts,omitempty"`
+	RestoredCount int            `json:"restoredCount"`
+	OrphanCount   int            `json:"orphanCount"`
+	OrphanAction  string         `json:"orphanAction,omitempty"`
+	Blocked       bool           `json:"blocked,omitempty"`
+	ReroutedTo    string         `json:"reroutedTo,omitempty"`
+	Layer2Used    bool           `json:"layer2Used,omitempty"`
+	FailClosed    bool           `json:"failClosed,omitempty"`
+	DurationMs    int64          `json:"durationMs,omitempty"`
+}
+
+// Clone 返回深拷贝，隔离 KindCounts map。
+// 日志写入方与读取方可能各自持有同一个摘要，共享 map 会触发并发读写 panic。
+func (s *RedactionSummary) Clone() *RedactionSummary {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	if s.KindCounts != nil {
+		kinds := make(map[string]int, len(s.KindCounts))
+		for kind, count := range s.KindCounts {
+			kinds[kind] = count
+		}
+		out.KindCounts = kinds
+	}
+	return &out
+}
+
+// cloneRequestLog 返回日志记录的深拷贝，至少隔离 Redaction 内的可变 map。
+func cloneRequestLog(record RequestLog) RequestLog {
+	record.Redaction = record.Redaction.Clone()
+	return record
 }
 
 // AttemptDetail 是一次候选决策的结构化可观测性记录。Kind/Outcome/Reason 使用稳定
@@ -298,14 +346,31 @@ type VisionFailureEntry struct {
 	Message  string `json:"message"`
 }
 
+// RedactionMetrics 是计入 /api/metrics 的脱敏聚合块（零明文）。
+// 除 Enabled 与 VaultEntries 由运行时注入外，其余计数来自非调试请求的累计聚合。
+type RedactionMetrics struct {
+	Enabled          bool             `json:"enabled"`
+	VaultEntries     int              `json:"vaultEntries"`
+	RequestsApplied  int64            `json:"requestsApplied"`
+	TotalHits        int64            `json:"totalHits"`
+	TotalRestored    int64            `json:"totalRestored"`
+	OrphanBlocked    int64            `json:"orphanBlocked"`
+	OrphanWarned     int64            `json:"orphanWarned"`
+	RequestsBlocked  int64            `json:"requestsBlocked"`
+	RequestsRerouted int64            `json:"requestsRerouted"`
+	FailClosedErrors int64            `json:"failClosedErrors"`
+	ByKind           map[string]int64 `json:"byKind,omitempty"`
+}
+
 // Response 是 /api/metrics 的响应结构。
 type Response struct {
-	Summary      Summary         `json:"summary"`
-	Providers    []ProviderStats `json:"providers"`
-	StatusCodes  map[string]int  `json:"statusCodes"`
-	RecentErrors []RequestLog    `json:"recentErrors"`
-	Vision       VisionSummary   `json:"vision,omitempty"`
-	Events       []Event         `json:"events,omitempty"`
+	Summary      Summary          `json:"summary"`
+	Providers    []ProviderStats  `json:"providers"`
+	StatusCodes  map[string]int   `json:"statusCodes"`
+	RecentErrors []RequestLog     `json:"recentErrors"`
+	Vision       VisionSummary    `json:"vision,omitempty"`
+	Redaction    RedactionMetrics `json:"redaction"`
+	Events       []Event          `json:"events,omitempty"`
 }
 
 // NewCollector 创建固定容量的内存采集器，统计窗口取默认值。
@@ -337,6 +402,15 @@ func (c *Collector) WindowMinutes() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return int(c.windowSeconds / 60)
+}
+
+// SetRedactionStatus 注入脱敏总开关与进程内兜底还原表条目数来源，供 /api/metrics 快照输出。
+// vaultEntries 可为 nil（视为 0），传入回调后在每次生成快照时实时读取，以反映 LRU 表的增减。
+func (c *Collector) SetRedactionStatus(enabled bool, vaultEntries func() int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.redactionEnabled = enabled
+	c.redactionVaultEntries = vaultEntries
 }
 
 // SetWindow 调整统计窗口，供配置热重载调用。窗口未变时直接返回。
@@ -396,12 +470,15 @@ func (c *Collector) Add(record RequestLog) {
 	if record.Format == "" {
 		record.Format = record.ClientFormat
 	}
+	// 深拷贝脱敏摘要，避免调用方后续修改 KindCounts map 与日志读取并发冲突。
+	record.Redaction = record.Redaction.Clone()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !record.Debug {
 		c.totalRequests++
 		c.addMetricLocked(record, observedAt)
+		c.addRedactionLocked(record.Redaction)
 	}
 	if len(c.records) < cap(c.records) {
 		c.records = append(c.records, record)
@@ -410,6 +487,48 @@ func (c *Collector) Add(record RequestLog) {
 	c.records[c.next] = record
 	c.next = (c.next + 1) % len(c.records)
 	c.full = true
+}
+
+// addRedactionLocked 将单条非调试请求的脱敏摘要累加进聚合计数。调用方必须持有写锁。
+func (c *Collector) addRedactionLocked(summary *RedactionSummary) {
+	if summary == nil {
+		return
+	}
+	if summary.Applied {
+		c.redaction.RequestsApplied++
+	}
+	if summary.HitCount > 0 {
+		c.redaction.TotalHits += int64(summary.HitCount)
+	}
+	if summary.RestoredCount > 0 {
+		c.redaction.TotalRestored += int64(summary.RestoredCount)
+	}
+	if summary.OrphanCount > 0 {
+		// 孤儿占位符按数量累计，并按策略动作区分「阻断」与「告警放行」。
+		if summary.OrphanAction == "warn" {
+			c.redaction.OrphanWarned += int64(summary.OrphanCount)
+		} else {
+			c.redaction.OrphanBlocked += int64(summary.OrphanCount)
+		}
+	}
+	if summary.Blocked {
+		c.redaction.RequestsBlocked++
+	}
+	if summary.ReroutedTo != "" {
+		c.redaction.RequestsRerouted++
+	}
+	if summary.FailClosed {
+		c.redaction.FailClosedErrors++
+	}
+	for kind, count := range summary.KindCounts {
+		if count <= 0 {
+			continue
+		}
+		if c.redaction.ByKind == nil {
+			c.redaction.ByKind = make(map[string]int64)
+		}
+		c.redaction.ByKind[kind] += int64(count)
+	}
 }
 
 func (c *Collector) addMetricLocked(record RequestLog, observedAt time.Time) {
@@ -479,7 +598,7 @@ func (c *Collector) Logs(filter LogFilter) []RequestLog {
 			offset--
 			return true
 		}
-		out = append(out, record)
+		out = append(out, cloneRequestLog(record))
 		return len(out) < limit
 	})
 	c.mu.RUnlock()
@@ -496,6 +615,17 @@ func (c *Collector) Metrics(now time.Time) Response {
 		},
 		StatusCodes: make(map[string]int),
 	}
+	// 快照脱敏聚合块并深拷贝 ByKind map，读锁释放后返回给调用方也不会与写入并发冲突。
+	redaction := c.redaction
+	if len(c.redaction.ByKind) > 0 {
+		kinds := make(map[string]int64, len(c.redaction.ByKind))
+		for kind, count := range c.redaction.ByKind {
+			kinds[kind] = count
+		}
+		redaction.ByKind = kinds
+	}
+	redaction.Enabled = c.redactionEnabled
+	vaultEntries := c.redactionVaultEntries
 	cutoffSecond := now.Add(-time.Duration(c.windowSeconds) * time.Second).Unix()
 	nowSecond := now.Unix()
 	var latency latencyHistogram
@@ -577,6 +707,14 @@ func (c *Collector) Metrics(now time.Time) Response {
 	recent := c.recentErrorsLocked(8)
 	recentVisionFailures := c.recentVisionFailuresLocked(8)
 	c.mu.RUnlock()
+
+	// 兜底还原表条目数由运行时回调实时提供；在锁外调用，避免与还原表锁形成嵌套。
+	if vaultEntries != nil {
+		if entries := vaultEntries(); entries > 0 {
+			redaction.VaultEntries = entries
+		}
+	}
+	resp.Redaction = redaction
 
 	resp.Summary.SuccessRate = ratio(successes, resp.Summary.WindowRequests)
 	if resp.Summary.WindowRequests > 0 {
@@ -678,7 +816,7 @@ func (c *Collector) recentErrorsLocked(limit int) []RequestLog {
 	}
 	c.forEachRecordNewestLocked(func(record RequestLog) bool {
 		if !record.Debug && !isSuccess(record) {
-			out = append(out, record)
+			out = append(out, cloneRequestLog(record))
 		}
 		return len(out) < limit
 	})

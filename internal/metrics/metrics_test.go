@@ -1,7 +1,9 @@
 package metrics
 
 import (
+	"encoding/json"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -543,5 +545,285 @@ func TestLatencyHistogramMatchesInternalBuckets(t *testing.T) {
 	}
 	if second.Count() != 1 {
 		t.Fatal("合并不应修改来源直方图")
+	}
+}
+
+// 脱敏聚合计数按非调试请求累计，并按类别聚合 byKind；调试记录写入日志环但不进入聚合。
+func TestCollectorRedactionMetricsAggregation(t *testing.T) {
+	c := NewCollector(20)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	c.Add(RequestLog{
+		ID: "applied", Started: now.Add(-6 * time.Second), Status: 200, Provider: "p",
+		Redaction: &RedactionSummary{
+			Policy: "standard", Applied: true, HitCount: 3,
+			KindCounts: map[string]int{"API_KEY": 1, "IP": 2}, RestoredCount: 2,
+		},
+	})
+	c.Add(RequestLog{
+		ID: "blocked", Started: now.Add(-5 * time.Second), Status: 400, Provider: "p",
+		Redaction: &RedactionSummary{
+			Policy: "standard", Applied: true, HitCount: 1,
+			KindCounts: map[string]int{"API_KEY": 1}, Blocked: true,
+		},
+	})
+	c.Add(RequestLog{
+		ID: "rerouted", Started: now.Add(-4 * time.Second), Status: 200, Provider: "local",
+		Redaction: &RedactionSummary{
+			Policy: "standard", HitCount: 2,
+			KindCounts: map[string]int{"IP": 2}, ReroutedTo: "ollama-local/qwen",
+		},
+	})
+	c.Add(RequestLog{
+		ID: "orphan-warn", Started: now.Add(-3 * time.Second), Status: 200, Provider: "p",
+		Redaction: &RedactionSummary{OrphanCount: 2, OrphanAction: "warn", RestoredCount: 1},
+	})
+	c.Add(RequestLog{
+		ID: "orphan-block", Started: now.Add(-2 * time.Second), Status: 502, Provider: "p",
+		Redaction: &RedactionSummary{OrphanCount: 1, OrphanAction: "block"},
+	})
+	c.Add(RequestLog{
+		ID: "fail-closed", Started: now.Add(-time.Second), Status: 503, Provider: "p",
+		Redaction: &RedactionSummary{FailClosed: true},
+	})
+	c.Add(RequestLog{ID: "plain", Started: now, Status: 200, Provider: "p"})
+	// 调试记录虽然带完整摘要，但不得进入 /api/metrics 聚合。
+	c.Add(RequestLog{
+		ID: "debug", Started: now, Status: 200, Provider: "p", Debug: true,
+		Redaction: &RedactionSummary{
+			Policy: "debug", Applied: true, HitCount: 100,
+			KindCounts: map[string]int{"API_KEY": 100}, RestoredCount: 50,
+			OrphanCount: 5, OrphanAction: "warn", Blocked: true,
+			ReroutedTo: "x", FailClosed: true,
+		},
+	})
+
+	got := c.Metrics(now).Redaction
+	if got.RequestsApplied != 2 {
+		t.Errorf("RequestsApplied = %d, want 2", got.RequestsApplied)
+	}
+	if got.TotalHits != 6 {
+		t.Errorf("TotalHits = %d, want 6", got.TotalHits)
+	}
+	if got.TotalRestored != 3 {
+		t.Errorf("TotalRestored = %d, want 3", got.TotalRestored)
+	}
+	if got.OrphanBlocked != 1 {
+		t.Errorf("OrphanBlocked = %d, want 1", got.OrphanBlocked)
+	}
+	if got.OrphanWarned != 2 {
+		t.Errorf("OrphanWarned = %d, want 2", got.OrphanWarned)
+	}
+	if got.RequestsBlocked != 1 {
+		t.Errorf("RequestsBlocked = %d, want 1", got.RequestsBlocked)
+	}
+	if got.RequestsRerouted != 1 {
+		t.Errorf("RequestsRerouted = %d, want 1", got.RequestsRerouted)
+	}
+	if got.FailClosedErrors != 1 {
+		t.Errorf("FailClosedErrors = %d, want 1", got.FailClosedErrors)
+	}
+	if len(got.ByKind) != 2 || got.ByKind["API_KEY"] != 2 || got.ByKind["IP"] != 4 {
+		t.Errorf("ByKind = %#v, want API_KEY=2 IP=4", got.ByKind)
+	}
+	if got.Enabled || got.VaultEntries != 0 {
+		t.Errorf("默认注入状态应为未启用且 0 条: %#v", got)
+	}
+}
+
+// 日志写入与读取都必须深拷贝 RedactionSummary 的 KindCounts，避免调用方修改与并发读取冲突。
+func TestCollectorRedactionSummaryDeepCopy(t *testing.T) {
+	c := NewCollector(10)
+	now := time.Now()
+	kinds := map[string]int{"API_KEY": 1}
+	summary := &RedactionSummary{
+		Policy: "standard", Applied: true, HitCount: 1, KindCounts: kinds, RestoredCount: 1,
+	}
+	c.Add(RequestLog{ID: "r1", Started: now, Status: 500, Provider: "p", Error: "failed", Redaction: summary})
+
+	// 写入后修改调用方自己的 map 与摘要对象，不得影响已落库记录与聚合。
+	kinds["API_KEY"] = 99
+	kinds["IP"] = 5
+	summary.HitCount = 99
+	summary.KindCounts = map[string]int{"EMAIL": 7}
+
+	logs := c.Logs(LogFilter{Limit: 10})
+	if len(logs) != 1 || logs[0].Redaction == nil {
+		t.Fatalf("日志缺少脱敏摘要: %#v", logs)
+	}
+	if logs[0].Redaction.HitCount != 1 || logs[0].Redaction.KindCounts["API_KEY"] != 1 || len(logs[0].Redaction.KindCounts) != 1 {
+		t.Fatalf("写入时未深拷贝脱敏摘要: %#v", logs[0].Redaction)
+	}
+
+	// 修改查询返回的 map 不得污染内部记录。
+	logs[0].Redaction.KindCounts["API_KEY"] = 42
+	logs[0].Redaction.Policy = "mutated"
+	again := c.Logs(LogFilter{Limit: 10})
+	if again[0].Redaction.Policy != "standard" || again[0].Redaction.KindCounts["API_KEY"] != 1 || len(again[0].Redaction.KindCounts) != 1 {
+		t.Fatalf("Logs 返回未深拷贝: %#v", again[0].Redaction)
+	}
+
+	metrics := c.Metrics(now)
+	if metrics.Redaction.TotalHits != 1 || metrics.Redaction.ByKind["API_KEY"] != 1 || len(metrics.Redaction.ByKind) != 1 {
+		t.Fatalf("聚合结果受调用方修改影响: %#v", metrics.Redaction)
+	}
+	if len(metrics.RecentErrors) != 1 || metrics.RecentErrors[0].Redaction == nil {
+		t.Fatalf("最近错误缺少脱敏摘要: %#v", metrics.RecentErrors)
+	}
+	metrics.RecentErrors[0].Redaction.KindCounts["API_KEY"] = 77
+	metrics.Redaction.ByKind["API_KEY"] = 77
+	next := c.Metrics(now)
+	if next.Redaction.ByKind["API_KEY"] != 1 || next.RecentErrors[0].Redaction.KindCounts["API_KEY"] != 1 {
+		t.Fatalf("Metrics 返回未深拷贝: redaction=%#v errors=%#v", next.Redaction, next.RecentErrors[0].Redaction)
+	}
+}
+
+// 并发生成与读取脱敏摘要，配合 -race 验证不存在 map 并发读写。
+func TestCollectorRedactionConcurrentAccess(t *testing.T) {
+	c := NewCollector(32)
+	now := time.Now()
+	const workers = 8
+	const iterations = 200
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				kinds := map[string]int{"API_KEY": 1, "IP": 1}
+				c.Add(RequestLog{
+					ID: strconv.Itoa(worker*iterations + i), Started: now, Status: 200, Provider: "p",
+					Redaction: &RedactionSummary{
+						Policy: "standard", Applied: true, HitCount: 2,
+						KindCounts: kinds, RestoredCount: 1,
+					},
+				})
+				// 写入后立刻改调用方自己的 map 与查询返回的副本；若未深拷贝，-race 会报错。
+				kinds["API_KEY"] = 100
+				for _, record := range c.Logs(LogFilter{Limit: 40}) {
+					if record.Redaction != nil {
+						record.Redaction.KindCounts["MUTATED"] = 1
+					}
+				}
+				m := c.Metrics(now)
+				if m.Redaction.ByKind != nil {
+					m.Redaction.ByKind["MUTATED"] = 1
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	m := c.Metrics(now)
+	want := int64(workers * iterations)
+	if m.Redaction.RequestsApplied != want || m.Redaction.TotalHits != want*2 ||
+		m.Redaction.TotalRestored != want {
+		t.Fatalf("并发聚合计数错误: %#v, want applied/hits/restored = %d/%d/%d",
+			m.Redaction, want, want*2, want)
+	}
+	if m.Redaction.ByKind["API_KEY"] != want || m.Redaction.ByKind["IP"] != want {
+		t.Fatalf("并发 byKind 聚合错误: %#v, want each %d", m.Redaction.ByKind, want)
+	}
+	if _, ok := m.Redaction.ByKind["MUTATED"]; ok {
+		t.Fatalf("返回副本的修改污染了内部 map: %#v", m.Redaction.ByKind)
+	}
+}
+
+// 脱敏开关与兜底表条目数通过 SetRedactionStatus 注入，默认零值安全且回调在快照时实时读取。
+func TestCollectorSetRedactionStatus(t *testing.T) {
+	c := NewCollector(10)
+	now := time.Now()
+
+	zero := c.Metrics(now).Redaction
+	if zero.Enabled || zero.VaultEntries != 0 || zero.ByKind != nil {
+		t.Fatalf("零值 Collector 的脱敏状态应安全: %#v", zero)
+	}
+
+	entries := 0
+	c.SetRedactionStatus(true, func() int { return entries })
+	entries = 42
+	got := c.Metrics(now).Redaction
+	if !got.Enabled || got.VaultEntries != 42 {
+		t.Fatalf("注入状态未生效: %#v", got)
+	}
+
+	entries = -3
+	if got := c.Metrics(now).Redaction; got.VaultEntries != 0 {
+		t.Fatalf("回调返回负值时应保持 0: %#v", got)
+	}
+
+	c.SetRedactionStatus(false, nil)
+	if got := c.Metrics(now).Redaction; got.Enabled || got.VaultEntries != 0 {
+		t.Fatalf("nil 回调时应安全回落零值: %#v", got)
+	}
+}
+
+// 校验 JSON 字段契约与 API_SPEC 第 2.3 / 2.4 节一致，且零值字段按 omitempty 省略。
+func TestRedactionJSONContract(t *testing.T) {
+	summaryRaw, err := json.Marshal(&RedactionSummary{
+		Policy: "standard", Applied: true, HitCount: 3,
+		KindCounts: map[string]int{"API_KEY": 1, "IP": 2}, RestoredCount: 3, DurationMs: 2,
+	})
+	if err != nil {
+		t.Fatalf("marshal RedactionSummary: %v", err)
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(summaryRaw, &summary); err != nil {
+		t.Fatalf("unmarshal RedactionSummary: %v", err)
+	}
+	for _, key := range []string{"policy", "applied", "hitCount", "kindCounts", "restoredCount", "orphanCount", "durationMs"} {
+		if _, ok := summary[key]; !ok {
+			t.Errorf("RedactionSummary JSON 缺少字段 %q: %s", key, summaryRaw)
+		}
+	}
+	for _, key := range []string{"orphanAction", "blocked", "reroutedTo", "layer2Used", "failClosed"} {
+		if _, ok := summary[key]; ok {
+			t.Errorf("零值字段 %q 应被 omitempty 省略: %s", key, summaryRaw)
+		}
+	}
+
+	metricsRaw, err := json.Marshal(RedactionMetrics{
+		Enabled: true, VaultEntries: 128, RequestsApplied: 340, TotalHits: 1520,
+		TotalRestored: 1490, OrphanBlocked: 2, OrphanWarned: 1, RequestsBlocked: 3,
+		RequestsRerouted: 15, FailClosedErrors: 0, ByKind: map[string]int64{"API_KEY": 420},
+	})
+	if err != nil {
+		t.Fatalf("marshal RedactionMetrics: %v", err)
+	}
+	var metrics map[string]any
+	if err := json.Unmarshal(metricsRaw, &metrics); err != nil {
+		t.Fatalf("unmarshal RedactionMetrics: %v", err)
+	}
+	for _, key := range []string{
+		"enabled", "vaultEntries", "requestsApplied", "totalHits", "totalRestored",
+		"orphanBlocked", "orphanWarned", "requestsBlocked", "requestsRerouted",
+		"failClosedErrors", "byKind",
+	} {
+		if _, ok := metrics[key]; !ok {
+			t.Errorf("RedactionMetrics JSON 缺少字段 %q: %s", key, metricsRaw)
+		}
+	}
+
+	nilLog, err := json.Marshal(RequestLog{ID: "a"})
+	if err != nil {
+		t.Fatalf("marshal RequestLog: %v", err)
+	}
+	var nilRecord map[string]any
+	if err := json.Unmarshal(nilLog, &nilRecord); err != nil {
+		t.Fatalf("unmarshal RequestLog: %v", err)
+	}
+	if _, ok := nilRecord["redaction"]; ok {
+		t.Errorf("未参与脱敏时 redaction 字段应省略: %s", nilLog)
+	}
+	withRedaction, err := json.Marshal(RequestLog{ID: "b", Redaction: &RedactionSummary{Applied: true}})
+	if err != nil {
+		t.Fatalf("marshal RequestLog with redaction: %v", err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(withRedaction, &record); err != nil {
+		t.Fatalf("unmarshal RequestLog with redaction: %v", err)
+	}
+	if _, ok := record["redaction"]; !ok {
+		t.Errorf("参与脱敏时 redaction 字段缺失: %s", withRedaction)
 	}
 }

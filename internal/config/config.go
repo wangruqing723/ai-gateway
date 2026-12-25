@@ -239,6 +239,8 @@ type Provider struct {
 	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 合成单候选本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
+	// Redaction 是发往该 provider 时的脱敏策略绑定，nil 表示继承上层。
+	Redaction *RedactionBinding `yaml:"redaction,omitempty" json:"redaction,omitempty"`
 	// OneMContext 决定客户端模型名尾部的 [1m] 标记是否随请求转发给该上游。
 	//
 	// 空值与 OneMContextStrip 等价（剥掉后缀，保持历史行为）；OneMContextPreserve
@@ -611,6 +613,8 @@ type Target struct {
 	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 覆盖本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
+	// Redaction 覆盖该目标的脱敏策略绑定，nil 表示继承 route / provider。
+	Redaction *RedactionBinding `yaml:"redaction,omitempty" json:"redaction,omitempty"`
 	// ExtraBody 覆盖该目标转发时合并进请求体的自定义字段，nil 表示不覆盖。
 	//
 	// 与 maxTokens 的「整值覆盖」不同，extraBody 是按键叠加：最终请求体先合 provider
@@ -651,6 +655,8 @@ type Route struct {
 	ContextWindow *int `yaml:"contextWindow,omitempty" json:"contextWindow,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 覆盖本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
+	// Redaction 覆盖该路由的脱敏策略绑定，nil 表示继承 provider。
+	Redaction *RedactionBinding `yaml:"redaction,omitempty" json:"redaction,omitempty"`
 	// ExtraBody 覆盖该路由转发时合并进请求体的自定义字段，nil 表示不覆盖。
 	// 按键叠加，优先级 target > route > provider，语义见 Target.ExtraBody。
 	ExtraBody map[string]any `yaml:"extraBody,omitempty" json:"extraBody,omitempty"`
@@ -946,6 +952,8 @@ type Config struct {
 	ChatGPTAccountLimits ChatGPTAccountLimits `yaml:"chatgptAccountLimits,omitempty" json:"chatgptAccountLimits"`
 	// ChatGPTBackground 后台令牌预刷新与用量刷新，见 ChatGPTBackground。
 	ChatGPTBackground ChatGPTBackground `yaml:"chatgptBackground,omitempty" json:"chatgptBackground"`
+	// Redaction 是请求敏感信息脱敏配置；零值时整段不写入 YAML。
+	Redaction RedactionConfig `yaml:"redaction,omitempty" json:"redaction"`
 	// ContextSafetyMargin 是估算输入 token 时预留的安全余量，nil 时使用默认值。
 	ContextSafetyMargin *int `yaml:"contextSafetyMargin,omitempty" json:"contextSafetyMargin,omitempty"`
 	// GlobalUserAgent 是按目标 Provider.Format 选择的专用 UA 兜底。Provider.userAgent
@@ -1073,6 +1081,7 @@ func applyDefaults(c *Config) {
 	}
 	applyFailoverDefaults(&c.Failover)
 	applyBreakerDefaults(&c.Breaker)
+	applyRedactionDefaults(&c.Redaction)
 }
 
 // SafetyMargin 返回上下文预算的安全余量；未配置时使用默认值。
@@ -1635,6 +1644,9 @@ func validate(c *Config) error {
 	if err := validateBreaker(&c.Breaker); err != nil {
 		return err
 	}
+	if err := validateRedaction(c); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1777,6 +1789,9 @@ func validateProvider(name string, p *Provider, validateLimits bool) error {
 		return err
 	}
 	if err := validateMaxReasoningEffort(fmt.Sprintf("providers.%s.maxReasoningEffort", name), p.MaxReasoningEffort); err != nil {
+		return err
+	}
+	if err := validateRedactionBindingShape(fmt.Sprintf("providers.%s.redaction", name), p.Redaction); err != nil {
 		return err
 	}
 	// Enabled 无需校验：nil 与 true 同义（默认启用），false 是合法的软停用状态。
@@ -2122,6 +2137,9 @@ func validateRoute(c *Config, r *Route) error {
 	if err := validateLocalRetry(fmt.Sprintf("route %q.localRetry", r.Match), r.LocalRetry, true); err != nil {
 		return err
 	}
+	if err := validateRedactionBindingShape(fmt.Sprintf("route %q.redaction", r.Match), r.Redaction); err != nil {
+		return err
+	}
 	if r.Vision != nil {
 		if strings.TrimSpace(r.Vision.Provider) == "" {
 			return fmt.Errorf("route %q.vision 缺少 provider 字段", r.Match)
@@ -2262,6 +2280,9 @@ func validateRouteTargets(c *Config, r *Route) error {
 			return err
 		}
 		if err := validateLocalRetry(fmt.Sprintf("route %q.targets[%d].localRetry", r.Match, i), t.LocalRetry, true); err != nil {
+			return err
+		}
+		if err := validateRedactionBindingShape(fmt.Sprintf("route %q.targets[%d].redaction", r.Match, i), t.Redaction); err != nil {
 			return err
 		}
 		if err := validateExtraBody(fmt.Sprintf("route %q.targets[%d].extraBody", r.Match, i), t.ExtraBody); err != nil {

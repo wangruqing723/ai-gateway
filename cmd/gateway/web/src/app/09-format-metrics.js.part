@@ -764,7 +764,122 @@
                         if (route.vision?.provider && !providers[route.vision.provider]) issues.push(`路由 ${route.match || '(未命名)'} 的视觉 Provider 不存在`);
                     });
                     if (this.config.directMode) issues.push('直通模式已开启，队列运行中/排队指标不会变化');
+                    const policyNames = new Set(Object.keys(this.config.redaction?.policies || {}));
+                    if (this.config.redaction?.defaultPolicy && !policyNames.has(this.config.redaction.defaultPolicy)) {
+                        issues.push(`默认脱敏策略 ${this.config.redaction.defaultPolicy} 不存在`);
+                    }
+                    Object.entries(providers).forEach(([name, provider]) => {
+                        if (provider.redaction?.mode === 'policy' && !policyNames.has(provider.redaction.policy)) {
+                            issues.push(`Provider ${name} 绑定的脱敏策略 ${provider.redaction.policy || '(空)'} 不存在`);
+                        }
+                    });
+                    routes.forEach((route) => {
+                        if (route.redaction?.mode === 'policy' && !policyNames.has(route.redaction.policy)) {
+                            issues.push(`路由 ${route.match || '(未命名)'} 绑定的脱敏策略 ${route.redaction.policy || '(空)'} 不存在`);
+                        }
+                        (route.targets || []).forEach((target, index) => {
+                            if (target.redaction?.mode === 'policy' && !policyNames.has(target.redaction.policy)) {
+                                issues.push(`路由 ${route.match || '(未命名)'} 候选 ${index + 1} 绑定的脱敏策略 ${target.redaction.policy || '(空)'} 不存在`);
+                            }
+                        });
+                    });
                     return issues;
+                },
+
+                // ── 隐私脱敏：监控聚合与请求日志摘要 ───────────────────────
+                // redactionMetrics 归一 /api/metrics 的 redaction 块，缺失字段一律归零，
+                // 模板里可直接绑定而无需到处判空。
+                redactionMetrics() {
+                    const r = this.metrics?.redaction || {};
+                    return {
+                        enabled: r.enabled === true,
+                        vaultEntries: Number(r.vaultEntries) || 0,
+                        requestsApplied: Number(r.requestsApplied) || 0,
+                        totalHits: Number(r.totalHits) || 0,
+                        totalRestored: Number(r.totalRestored) || 0,
+                        orphanBlocked: Number(r.orphanBlocked) || 0,
+                        orphanWarned: Number(r.orphanWarned) || 0,
+                        requestsBlocked: Number(r.requestsBlocked) || 0,
+                        requestsRerouted: Number(r.requestsRerouted) || 0,
+                        failClosedErrors: Number(r.failClosedErrors) || 0,
+                        byKind: r.byKind && typeof r.byKind === 'object' ? r.byKind : {}
+                    };
+                },
+
+                redactionKindRows() {
+                    return Object.entries(this.redactionMetrics().byKind)
+                        .filter(([, count]) => Number(count) > 0)
+                        .map(([kind, count]) => ({ kind, count: Number(count) }))
+                        .sort((a, b) => b.count - a.count);
+                },
+
+                redactionMetricStatusText() {
+                    const r = this.redactionMetrics();
+                    if (!this.metrics) return '等待指标';
+                    return r.enabled ? '已启用' : '未启用';
+                },
+
+                // 请求日志的脱敏徽标：只展示枚举与计数，绝不读取任何明文。
+                logRedactionBadge(log) {
+                    const r = log?.redaction;
+                    if (!r) return '';
+                    if (r.blocked) return '脱敏阻断';
+                    if (r.reroutedTo) return '本地分流';
+                    if (r.failClosed) return '脱敏失败';
+                    if (Number(r.orphanCount || 0) > 0) {
+                        return r.orphanAction === 'warn'
+                            ? `脱敏告警 ${r.orphanCount}`
+                            : `脱敏孤儿 ${r.orphanCount}`;
+                    }
+                    if (Number(r.hitCount || 0) > 0) return `脱敏 ${r.hitCount} 命中`;
+                    return r.applied ? '已脱敏' : '脱敏零命中';
+                },
+
+                logRedactionBadgeClass(log) {
+                    const r = log?.redaction;
+                    if (!r) return 'bg-white/[.05] text-muted';
+                    if (r.blocked || r.failClosed) return 'border-danger/30 bg-danger/10 text-rose-100';
+                    if (r.reroutedTo) return 'border-violet/30 bg-violet/10 text-violet';
+                    if (Number(r.orphanCount || 0) > 0) return 'border-warn/30 bg-warn/10 text-amber-100';
+                    if (Number(r.hitCount || 0) > 0) return 'border-cyan2/30 bg-cyan2/10 text-cyan';
+                    return 'bg-white/[.05] text-muted';
+                },
+
+                logRedactionKindText(log) {
+                    const counts = log?.redaction?.kindCounts || {};
+                    const parts = Object.entries(counts)
+                        .filter(([, count]) => Number(count) > 0)
+                        .sort((a, b) => b[1] - a[1])
+                        .map(([kind, count]) => `${kind}×${count}`);
+                    return parts.length ? parts.join('、') : '无';
+                },
+
+                logRedactionStateText(log) {
+                    const r = log?.redaction;
+                    if (!r) return '—';
+                    if (r.blocked) return '已阻断请求';
+                    if (r.failClosed) return 'Fail-Closed 阻断';
+                    if (r.reroutedTo) return `已分流到 ${r.reroutedTo}`;
+                    if (Number(r.orphanCount || 0) > 0) {
+                        return `孤儿占位符 ${r.orphanCount}（${r.orphanAction === 'warn' ? '告警放行' : '阻断'}）`;
+                    }
+                    return r.applied ? '已脱敏并正常转发' : '未发生替换';
+                },
+
+                logRedactionSummaryText(log) {
+                    const r = log?.redaction;
+                    if (!r) return '';
+                    return [
+                        r.policy ? `策略 ${r.policy}` : '',
+                        `命中 ${r.hitCount || 0}`,
+                        `还原 ${r.restoredCount || 0}`,
+                        Number(r.orphanCount || 0) > 0 ? `孤儿 ${r.orphanCount}` : '',
+                        r.blocked ? '阻断' : '',
+                        r.reroutedTo ? `分流到 ${r.reroutedTo}` : '',
+                        r.layer2Used ? 'Layer 2' : '',
+                        r.failClosed ? 'Fail-Closed' : '',
+                        `耗时 ${r.durationMs || 0} ms`
+                    ].filter(Boolean).join(' · ');
                 },
 
                 // statusBuckets 把 /api/metrics 的 statusCodes 聚成 2xx/3xx/4xx/5xx/其他。

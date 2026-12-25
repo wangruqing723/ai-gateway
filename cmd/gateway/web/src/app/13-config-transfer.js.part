@@ -927,6 +927,7 @@
 
                 configTransferWarningText(item) {
                     const parts = [];
+                    if (item?.code === 'missing_redaction_policy') parts.push('脱敏策略缺失');
                     if (item?.code) parts.push(item.code);
                     if (item?.message) parts.push(item.message);
                     if (item?.provider) parts.push(`提供商：${item.provider}`);

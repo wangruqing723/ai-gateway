@@ -1732,6 +1732,8 @@
                         contextWindow: null,
                         maxReasoningEffort: '',
                         localRetry: { maxRetries: null, intervalMs: null },
+                        // 脱敏绑定表单默认继承上层。
+                        redaction: { mode: '', policy: '' },
                         userAgent: '',
                         proxy: '',
                         oneMContext: '',
@@ -1790,6 +1792,7 @@
                         contextWindow: p.contextWindow ?? null,
                         maxReasoningEffort: p.maxReasoningEffort || '',
                         localRetry: this.localRetryForm(p.localRetry),
+                        redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
                         proxy: p.proxy || '',
                         oneMContext: p.oneMContext || '',
@@ -1837,6 +1840,7 @@
                         contextWindow: p.contextWindow ?? null,
                         maxReasoningEffort: p.maxReasoningEffort || '',
                         localRetry: this.localRetryForm(p.localRetry),
+                        redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
                         // 副本名在磁盘上没有旧密码可供 sentinel 回查，认证代理必须重填。
                         proxy: (p.proxy || '').includes('__AI_GATEWAY_KEEP_PROXY_PASSWORD__') ? '' : (p.proxy || ''),
@@ -1953,6 +1957,7 @@
                         maxReasoningEffort: this.providerForm.maxReasoningEffort || undefined,
                         // 两项皆空时整体省略；单项为空保留 null 以继续继承下层配置。
                         localRetry: this.localRetryPayload(this.providerForm.localRetry),
+                        redaction: this.redactionBindingPayload(this.providerForm.redaction),
                         userAgent: this.providerForm.userAgent || undefined,
                         proxy: this.providerForm.proxy || undefined,
                         // 留空发 undefined：oneMContext 为空等同 strip，不写进配置文件。
@@ -2283,6 +2288,7 @@
                     if ((f.proxy || '').trim()) n++;
                     if ((f.extraHeaders || []).some((r) => (r?.key || '').trim())) n++;
                     if ((f.extraBody || []).some((r) => (r?.key || '').trim())) n++;
+                    if (f.redaction?.mode) n++;
                     return n;
                 },
 
@@ -2516,7 +2522,7 @@
                                 // failover」直接报错，而策略下拉框只在候选数 > 1 时显示，
                                 // 带着它保存会撞校验且用户没有入口清掉
                                 kept.push(targets.length === 1
-                                    ? { ...r, targets: undefined, strategy: undefined, provider: targets[0].provider, model: targets[0].model }
+                                    ? { ...r, targets: undefined, strategy: undefined, provider: targets[0].provider, model: targets[0].model, redaction: targets[0].redaction || r.redaction }
                                     : { ...r, targets });
                                 return kept;
                             }

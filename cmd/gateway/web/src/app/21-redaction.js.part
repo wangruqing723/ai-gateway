@@ -1,0 +1,295 @@
+                // ── 隐私脱敏管理页：命名策略编辑、试跑沙箱与还原缓存 ─────────
+                // 类别元数据与后端 internal/config/redaction.go 的 13 个内置类别保持一致；
+                // 新增类别时同步这里、redactionCategoryKeys / redactionCategoryDefaults。
+                redactionCategoryMeta() {
+                    return [
+                        { key: 'private_key', label: '私钥块' },
+                        { key: 'api_key', label: 'API 密钥' },
+                        { key: 'jwt', label: 'JWT 令牌' },
+                        { key: 'conn_str', label: '凭据连接串' },
+                        { key: 'secret_kv', label: '键值口令/Secret' },
+                        { key: 'ip', label: 'IPv4 地址' },
+                        { key: 'email', label: '邮箱' },
+                        { key: 'phone', label: '手机号' },
+                        { key: 'id_card', label: '身份证号' },
+                        { key: 'bank_card', label: '银行卡号' },
+                        { key: 'high_entropy', label: '高熵字符串（易误伤）' },
+                        { key: 'home_path', label: '本地家目录路径（易误伤）' },
+                        { key: 'mac', label: 'MAC 地址（易误伤）' }
+                    ];
+                },
+
+                redactionActionOptions(includeOff = false) {
+                    const options = [
+                        { value: 'mask', label: 'mask（可逆占位符）' },
+                        { value: 'redact', label: 'redact（不可逆掩码）' },
+                        { value: 'warn', label: 'warn（仅告警放行）' },
+                        { value: 'block', label: 'block（拦截请求）' }
+                    ];
+                    if (includeOff) options.push({ value: 'off', label: 'off（关闭该类检测）' });
+                    return options;
+                },
+
+                redactionActionLabel(action) {
+                    return {
+                        mask: 'mask 可逆占位符',
+                        redact: 'redact 不可逆掩码',
+                        warn: 'warn 告警放行',
+                        block: 'block 拦截请求',
+                        off: 'off 关闭'
+                    }[action] || action || '--';
+                },
+
+                redactionOrphanActionLabel(value) {
+                    return value === 'warn' ? 'warn（告警放行）' : 'block（默认阻断）';
+                },
+
+                redactionFailModeLabel(value) {
+                    return value === 'open' ? 'open（异常时放行明文）' : 'closed（默认 Fail-Closed）';
+                },
+
+                redactionPolicyNames() {
+                    return Object.keys(this.config.redaction?.policies || {}).sort();
+                },
+
+                // 下拉选项包含当前绑定值，避免引用缺失策略时下拉悄悄回落到第一项。
+                redactionPolicySelectOptions(current = '') {
+                    const names = this.redactionPolicyNames();
+                    if (current && !names.includes(current)) names.push(current);
+                    return names;
+                },
+
+                redactionSavedPolicyNames() {
+                    const policies = this._serverConfigData?.redaction?.policies;
+                    return policies && typeof policies === 'object' ? Object.keys(policies).sort() : [];
+                },
+
+                redactionProviderNames() {
+                    return Object.keys(this.config.providers || {}).sort();
+                },
+
+                redactionProviderOptionLabel(name) {
+                    const provider = this.config.providers?.[name];
+                    return provider?.enabled === false ? `${name}（已停用）` : name;
+                },
+
+                redactionPolicySummary(name) {
+                    const policy = this.config.redaction?.policies?.[name];
+                    if (!policy) return '';
+                    const parts = [];
+                    if (policy.description) parts.push(policy.description);
+                    const customCount = (policy.customWords?.length || 0) + (policy.customRules?.length || 0) + (policy.neverMask?.length || 0);
+                    if (customCount > 0) parts.push(`自定义 ${customCount} 项`);
+                    if (policy.semantic?.enabled) parts.push('Layer 2 语义');
+                    if (policy.reroute?.enabled) parts.push('本地分流');
+                    if (policy.skipSystem) parts.push('跳过 system');
+                    if (policy.failMode === 'open') parts.push('Fail-Open');
+                    return parts.join(' · ') || '默认动作';
+                },
+
+                redactionBindingSummary(binding) {
+                    const normalized = this.normalizeRedactionBinding(binding);
+                    if (!normalized) return '继承上层';
+                    if (normalized.mode === 'off') return '显式关闭';
+                    return `策略：${normalized.policy || '未选择'}`;
+                },
+
+                openRedactionPolicyEditor(name = '') {
+                    const existing = name ? this.config.redaction?.policies?.[name] : null;
+                    this.redactionEditor.originalName = existing ? name : '';
+                    this.redactionEditor.name = existing ? name : '';
+                    this.redactionEditor.form = existing
+                        ? this.normalizeRedactionPolicy(JSON.parse(JSON.stringify(existing)))
+                        : this.defaultRedactionPolicy();
+                    this.redactionEditor.error = '';
+                    this.redactionEditor.open = true;
+                },
+
+                closeRedactionPolicyEditor() {
+                    this.redactionEditor.open = false;
+                    this.redactionEditor.originalName = '';
+                    this.redactionEditor.name = '';
+                    this.redactionEditor.form = null;
+                    this.redactionEditor.error = '';
+                },
+
+                renameRedactionPolicyReferences(oldName, newName) {
+                    if (!oldName || oldName === newName) return;
+                    if (this.config.redaction?.defaultPolicy === oldName) this.config.redaction.defaultPolicy = newName;
+                    Object.values(this.config.providers || {}).forEach((provider) => {
+                        if (provider?.redaction?.mode === 'policy' && provider.redaction.policy === oldName) {
+                            provider.redaction.policy = newName;
+                        }
+                    });
+                    (this.config.routes || []).forEach((route) => {
+                        if (route?.redaction?.mode === 'policy' && route.redaction.policy === oldName) {
+                            route.redaction.policy = newName;
+                        }
+                        (route?.targets || []).forEach((target) => {
+                            if (target?.redaction?.mode === 'policy' && target.redaction.policy === oldName) {
+                                target.redaction.policy = newName;
+                            }
+                        });
+                    });
+                },
+
+                clearRedactionPolicyReferences(name) {
+                    if (this.config.redaction?.defaultPolicy === name) this.config.redaction.defaultPolicy = '';
+                    Object.values(this.config.providers || {}).forEach((provider) => {
+                        if (provider?.redaction?.mode === 'policy' && provider.redaction.policy === name) delete provider.redaction;
+                    });
+                    (this.config.routes || []).forEach((route) => {
+                        if (route?.redaction?.mode === 'policy' && route.redaction.policy === name) delete route.redaction;
+                        (route?.targets || []).forEach((target) => {
+                            if (target?.redaction?.mode === 'policy' && target.redaction.policy === name) delete target.redaction;
+                        });
+                    });
+                },
+
+                applyRedactionPolicyEditor() {
+                    const name = String(this.redactionEditor.name || '').trim();
+                    if (!name) {
+                        this.redactionEditor.error = '策略名不能为空';
+                        return;
+                    }
+                    if ([...name].length > 64) {
+                        this.redactionEditor.error = '策略名最多 64 个字符';
+                        return;
+                    }
+                    const policies = this.config.redaction?.policies || {};
+                    if (name !== this.redactionEditor.originalName && Object.prototype.hasOwnProperty.call(policies, name)) {
+                        this.redactionEditor.error = `策略名「${name}」已存在`;
+                        return;
+                    }
+                    const oldName = this.redactionEditor.originalName;
+                    const snapshot = JSON.parse(JSON.stringify(this.redactionEditor.form || this.defaultRedactionPolicy()));
+                    policies[name] = snapshot;
+                    this.config.redaction = this.config.redaction || this.normalizeRedactionConfig(null);
+                    this.config.redaction.policies = policies;
+                    if (oldName && oldName !== name) {
+                        delete policies[oldName];
+                        this.renameRedactionPolicyReferences(oldName, name);
+                    }
+                    this.closeRedactionPolicyEditor();
+                    this.showStatus(`策略「${name}」已写入配置草稿，请点击顶部保存`, 'success');
+                },
+
+                async deleteRedactionPolicy(name) {
+                    if (!Object.prototype.hasOwnProperty.call(this.config.redaction?.policies || {}, name)) return;
+                    const ok = await this.askConfirm(
+                        `删除脱敏策略「${name}」后，默认策略与 Provider / 路由 / 候选上对它的绑定会一并清除。`,
+                        { title: '删除脱敏策略', confirmText: '删除' }
+                    );
+                    if (!ok) return;
+                    delete this.config.redaction.policies[name];
+                    this.clearRedactionPolicyReferences(name);
+                    if (this.redactionEditor.open && this.redactionEditor.originalName === name) this.closeRedactionPolicyEditor();
+                    if (this.redactionSandbox.draftPolicy === name) this.redactionSandbox.draftPolicy = '';
+                    if (this.redactionSandbox.policy === name) this.redactionSandbox.policy = '';
+                    this.showStatus(`策略「${name}」已从配置草稿移除，请点击顶部保存`, 'success');
+                },
+
+                addRedactionCustomWord() {
+                    if (!this.redactionEditor.form) return;
+                    if (!Array.isArray(this.redactionEditor.form.customWords)) this.redactionEditor.form.customWords = [];
+                    this.redactionEditor.form.customWords.push({ value: '', ignoreCase: false, wholeWord: false, action: 'mask' });
+                },
+
+                removeRedactionCustomWord(index) {
+                    this.redactionEditor.form?.customWords?.splice(index, 1);
+                },
+
+                addRedactionCustomRule() {
+                    if (!this.redactionEditor.form) return;
+                    if (!Array.isArray(this.redactionEditor.form.customRules)) this.redactionEditor.form.customRules = [];
+                    this.redactionEditor.form.customRules.push({ name: '', prefix: '', pattern: '', action: 'mask' });
+                },
+
+                removeRedactionCustomRule(index) {
+                    this.redactionEditor.form?.customRules?.splice(index, 1);
+                },
+
+                addRedactionNeverMask() {
+                    if (!this.redactionEditor.form) return;
+                    if (!Array.isArray(this.redactionEditor.form.neverMask)) this.redactionEditor.form.neverMask = [];
+                    this.redactionEditor.form.neverMask.push({ value: '', isRegex: false });
+                },
+
+                removeRedactionNeverMask(index) {
+                    this.redactionEditor.form?.neverMask?.splice(index, 1);
+                },
+
+                // resolveRedactionSandboxDraft 选出当前草稿试跑对象：显式选 editor 只认编辑器；
+                // 未指定时优先编辑中的策略，其次列表首个策略。
+                resolveRedactionSandboxDraft() {
+                    const draft = this.redactionSandbox.draftPolicy;
+                    if (draft === 'editor') {
+                        if (!this.redactionEditor.open || !this.redactionEditor.form) return null;
+                        return { label: this.redactionEditor.name || '当前编辑策略', form: this.redactionEditor.form };
+                    }
+                    if (!draft && this.redactionEditor.open && this.redactionEditor.form) {
+                        return { label: this.redactionEditor.name || '当前编辑策略', form: this.redactionEditor.form };
+                    }
+                    if (draft) {
+                        const form = this.config.redaction?.policies?.[draft];
+                        if (form) return { label: draft, form };
+                    }
+                    const first = this.redactionPolicyNames()[0];
+                    if (first) return { label: first, form: this.config.redaction.policies[first] };
+                    return null;
+                },
+
+                async runRedactionSandbox() {
+                    if (this.redactionSandbox.running) return;
+                    this.redactionSandbox.error = '';
+                    const body = {
+                        text: this.redactionSandbox.text || '',
+                        runSemantic: this.redactionSandbox.runSemantic === true
+                    };
+                    if (this.redactionSandbox.source === 'draft') {
+                        const picked = this.resolveRedactionSandboxDraft();
+                        if (!picked) {
+                            this.redactionSandbox.error = '没有可试跑的草稿策略，请先打开策略编辑器或创建策略';
+                            return;
+                        }
+                        body.inlinePolicy = this.redactionPolicyPayload(picked.form);
+                    } else {
+                        const policy = this.redactionSandbox.policy || this.redactionSavedPolicyNames()[0] || '';
+                        if (!policy) {
+                            this.redactionSandbox.error = '服务端尚未保存任何脱敏策略；可先保存配置，或切换到当前草稿模式';
+                            return;
+                        }
+                        body.policy = policy;
+                    }
+                    this.redactionSandbox.running = true;
+                    try {
+                        const res = await fetch('/api/redaction/test', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(body)
+                        });
+                        if (!res.ok) throw new Error(await this.errorText(res, '脱敏试跑失败'));
+                        this.redactionSandbox.result = await res.json();
+                    } catch (err) {
+                        this.redactionSandbox.result = null;
+                        this.redactionSandbox.error = err.message || '脱敏试跑失败';
+                    } finally {
+                        this.redactionSandbox.running = false;
+                    }
+                },
+
+                async clearRedactionVault() {
+                    if (this.redactionVaultClearing) return;
+                    this.redactionVaultClearing = true;
+                    try {
+                        const res = await fetch('/api/redaction/vault/clear', { method: 'POST' });
+                        if (!res.ok) throw new Error(await this.errorText(res, '清空还原缓存失败'));
+                        const data = await res.json();
+                        this.showStatus(`已清空内存还原缓存（释放 ${Number(data?.cleared) || 0} 条）`, 'success');
+                        void this.loadMetrics();
+                    } catch (err) {
+                        this.showStatus('清空还原缓存失败: ' + err.message, 'error');
+                    } finally {
+                        this.redactionVaultClearing = false;
+                    }
+                },

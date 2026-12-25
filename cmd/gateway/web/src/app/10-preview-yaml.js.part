@@ -41,6 +41,7 @@
                         this.failoverYaml(),
                         this.breakerYaml(),
                         this.providerHealthYaml(),
+                        this.redactionYaml(),
                         'providers:',
                         this.providersYaml() || '  {}',
                         'routes:',
@@ -90,6 +91,88 @@
                     const value = Number(this.config.providerHealth?.checkIntervalSeconds);
                     const interval = Number.isFinite(value) ? Math.trunc(value) : 0;
                     return ['providerHealth:', `  checkIntervalSeconds: ${interval}`].join('\n');
+                },
+
+                // 脱敏绑定预览：继承（未配置）不输出，与后端 omitempty 一致。
+                renderRedactionBindingLines(binding, pad) {
+                    const normalized = this.normalizeRedactionBinding(binding);
+                    if (!normalized) return [];
+                    const lines = [`${pad}redaction:`, `${pad}  mode: ${normalized.mode}`];
+                    if (normalized.mode === 'policy') lines.push(`${pad}  policy: ${JSON.stringify(normalized.policy || '')}`);
+                    return lines;
+                },
+
+                // redactionYaml 按实际保存载荷渲染顶层 redaction 块，避免预览与落盘不一致。
+                redactionYaml() {
+                    const payload = this.redactionPayload();
+                    const lines = [`redaction:`, `  enabled: ${!!payload.enabled}`];
+                    if (payload.defaultPolicy) lines.push(`  defaultPolicy: ${JSON.stringify(payload.defaultPolicy)}`);
+                    if (payload.vaultMaxEntries !== undefined) lines.push(`  vaultMaxEntries: ${payload.vaultMaxEntries}`);
+                    if (payload.vaultTTLSeconds !== undefined) lines.push(`  vaultTTLSeconds: ${payload.vaultTTLSeconds}`);
+                    const policies = payload.policies || {};
+                    const names = Object.keys(policies).sort();
+                    if (!names.length) return lines.join('\n');
+                    lines.push('  policies:');
+                    names.forEach((name) => {
+                        const p = policies[name] || {};
+                        lines.push(`    ${JSON.stringify(name)}:`);
+                        if (p.description) lines.push(`      description: ${JSON.stringify(p.description)}`);
+                        if (p.skipSystem === true) lines.push('      skipSystem: true');
+                        if (p.injectPreserveHint === false) lines.push('      injectPreserveHint: false');
+                        if (p.orphanToolAction) lines.push(`      orphanToolAction: ${p.orphanToolAction}`);
+                        if (p.failMode) lines.push(`      failMode: ${p.failMode}`);
+                        if (p.categories && Object.keys(p.categories).length) {
+                            lines.push('      categories:');
+                            Object.keys(p.categories).sort().forEach((key) => {
+                                lines.push(`        ${key}: ${p.categories[key]}`);
+                            });
+                        }
+                        if (p.customWords?.length) {
+                            lines.push('      customWords:');
+                            p.customWords.forEach((word) => {
+                                lines.push(`        - value: ${JSON.stringify(word.value)}`);
+                                if (word.ignoreCase === true) lines.push('          ignoreCase: true');
+                                if (word.wholeWord === true) lines.push('          wholeWord: true');
+                                if (word.action) lines.push(`          action: ${word.action}`);
+                            });
+                        }
+                        if (p.customRules?.length) {
+                            lines.push('      customRules:');
+                            p.customRules.forEach((rule) => {
+                                lines.push(`        - name: ${JSON.stringify(rule.name)}`);
+                                if (rule.prefix !== undefined) lines.push(`          prefix: ${JSON.stringify(rule.prefix)}`);
+                                if (rule.pattern !== undefined) lines.push(`          pattern: ${JSON.stringify(rule.pattern)}`);
+                                if (rule.action) lines.push(`          action: ${rule.action}`);
+                            });
+                        }
+                        if (p.neverMask?.length) {
+                            lines.push('      neverMask:');
+                            p.neverMask.forEach((entry) => {
+                                lines.push(`        - value: ${JSON.stringify(entry.value)}`);
+                                if (entry.isRegex === true) lines.push('          isRegex: true');
+                            });
+                        }
+                        if (p.semantic) {
+                            lines.push('      semantic:');
+                            lines.push(`        enabled: ${!!p.semantic.enabled}`);
+                            ['mode', 'endpoint', 'provider', 'model'].forEach((key) => {
+                                if (p.semantic[key] !== undefined) lines.push(`        ${key}: ${JSON.stringify(p.semantic[key])}`);
+                            });
+                            if (p.semantic.timeoutMs !== undefined) lines.push(`        timeoutMs: ${p.semantic.timeoutMs}`);
+                            if (p.semantic.minScore !== undefined) lines.push(`        minScore: ${p.semantic.minScore}`);
+                            if (p.semantic.allowRemoteEndpoint === true) lines.push('        allowRemoteEndpoint: true');
+                            if (p.semantic.fallbackToRules === true) lines.push('        fallbackToRules: true');
+                        }
+                        if (p.reroute) {
+                            lines.push('      reroute:');
+                            lines.push(`        enabled: ${!!p.reroute.enabled}`);
+                            ['provider', 'model'].forEach((key) => {
+                                if (p.reroute[key] !== undefined) lines.push(`        ${key}: ${JSON.stringify(p.reroute[key])}`);
+                            });
+                            if (p.reroute.allowRemoteProvider === true) lines.push('        allowRemoteProvider: true');
+                        }
+                    });
+                    return lines.join('\n');
                 },
 
                 globalUserAgentYaml() {
@@ -233,6 +316,8 @@
                         if (p.extraBody && Object.keys(p.extraBody).length) {
                             lines.push(...this.renderExtraBodyLines(p.extraBody, '    '));
                         }
+                        // 脱敏绑定仅在实际配置时输出，与后端 omitempty 一致。
+                        lines.push(...this.renderRedactionBindingLines(p.redaction, '    '));
                         // enabled 仅在 false 时输出：true 是默认值，写出来会和后端 omitempty
                         // 不一致，预览里多一行噪音。false 必须显式输出，否则禁用状态会被预览掩盖。
                         if (p.enabled === false) lines.push(`    enabled: false`);
@@ -260,6 +345,7 @@
                                 if (t.contextWindow != null) base.push(`        contextWindow: ${t.contextWindow}`);
                                 base.push(...this.renderLocalRetryLines(t.localRetry, '        ', true));
                                 base.push(...this.renderExtraBodyLines(t.extraBody, '        '));
+                                base.push(...this.renderRedactionBindingLines(t.redaction, '        '));
                             });
                         } else {
                             base.push(`    provider: ${r.provider || ''}`);
@@ -275,6 +361,7 @@
                         if (r.contextWindow != null) base.push(`    contextWindow: ${r.contextWindow}`);
                         base.push(...this.renderLocalRetryLines(r.localRetry, '    ', true));
                         base.push(...this.renderExtraBodyLines(r.extraBody, '    '));
+                        base.push(...this.renderRedactionBindingLines(r.redaction, '    '));
                         if (r.vision) {
                             base.push('    vision:');
                             base.push(`      provider: ${r.vision.provider || ''}`);

@@ -48,6 +48,8 @@
                             // 后端 omitempty 未配时不返回该字段，故用 || '' 兜成空串。
                             userAgent: pick(p, 'userAgent', 'UserAgent') || '',
                             proxy: pick(p, 'proxy', 'Proxy') || '',
+                            // 脱敏绑定未配置时返回 undefined，避免给未绑定的 Provider 落空对象。
+                            redaction: this.normalizeRedactionBinding(pick(p, 'redaction', 'Redaction')),
                             // oneMContext 空串等同 strip，兜成空串即可，理由同 userAgent：
                             // 漏读会让手写的 preserve 在下次保存时被静默抹掉。
                             oneMContext: pick(p, 'oneMContext', 'OneMContext') || '',
@@ -92,6 +94,9 @@
                         // route 级 extraBody：保留 map 原样，未配置不挂字段（否则每次保存写空 extraBody）。
                         const routeExtraBody = pick(r, 'extraBody', 'ExtraBody');
                         if (routeExtraBody) route.extraBody = routeExtraBody;
+                        // route 级脱敏绑定：漏读会让手写的绑定在下次保存时被静默抹掉。
+                        const routeRedaction = this.normalizeRedactionBinding(pick(r, 'redaction', 'Redaction'));
+                        if (routeRedaction) route.redaction = routeRedaction;
                         // 多目标写法：保留 targets 原样，后端两种写法互斥，不能同时下发
                         if (Array.isArray(rawTargets) && rawTargets.length) {
                             route.targets = rawTargets.map((t) => {
@@ -116,6 +121,9 @@
                                 if (tContextWindow !== null) tgt.contextWindow = tContextWindow;
                                 const tExtraBody = pick(t, 'extraBody', 'ExtraBody');
                                 if (tExtraBody) tgt.extraBody = tExtraBody;
+                                // target 级脱敏绑定：缓存层 target > route > provider。
+                                const targetRedaction = this.normalizeRedactionBinding(pick(t, 'redaction', 'Redaction'));
+                                if (targetRedaction) tgt.redaction = targetRedaction;
                                 return tgt;
                             });
                             route.provider = '';
@@ -168,8 +176,167 @@
                         // 账户共享约束同 failover：PUT 是全量替换，漏读会让一次表单保存把它抹掉。
                         chatgptAccountLimits: this.normalizeChatGPTAccountLimits(pick(data, 'chatgptAccountLimits', 'ChatGPTAccountLimits')),
                         // 后台刷新同理；旧后端整体缺失时回落为全部关闭。
-                        chatgptBackground: this.normalizeChatGPTBackground(pick(data, 'chatgptBackground', 'ChatGPTBackground'))
+                        chatgptBackground: this.normalizeChatGPTBackground(pick(data, 'chatgptBackground', 'ChatGPTBackground')),
+                        // 请求脱敏：完整读出顶层策略与绑定，PUT 全量替换时不能丢。
+                        redaction: this.normalizeRedactionConfig(pick(data, 'redaction', 'Redaction'))
                     };
+                },
+
+                // ── 请求脱敏配置归一化 ─────────────────────────────────────
+                // 内置类别与默认动作与后端 internal/config/redaction.go 保持一致。
+                redactionCategoryKeys() {
+                    return ['private_key', 'api_key', 'jwt', 'conn_str', 'secret_kv', 'ip', 'email', 'phone', 'id_card', 'bank_card', 'high_entropy', 'home_path', 'mac'];
+                },
+
+                redactionCategoryDefaults() {
+                    return {
+                        private_key: 'redact',
+                        api_key: 'mask',
+                        jwt: 'mask',
+                        conn_str: 'mask',
+                        secret_kv: 'mask',
+                        ip: 'mask',
+                        email: 'mask',
+                        phone: 'mask',
+                        id_card: 'mask',
+                        bank_card: 'mask',
+                        high_entropy: 'off',
+                        home_path: 'off',
+                        mac: 'off'
+                    };
+                },
+
+                defaultRedactionPolicy() {
+                    const categories = {};
+                    const defaults = this.redactionCategoryDefaults();
+                    this.redactionCategoryKeys().forEach((key) => { categories[key] = defaults[key]; });
+                    return {
+                        description: '',
+                        skipSystem: false,
+                        injectPreserveHint: true,
+                        orphanToolAction: 'block',
+                        failMode: 'closed',
+                        categories,
+                        customWords: [],
+                        customRules: [],
+                        neverMask: [],
+                        semantic: {
+                            enabled: false,
+                            mode: 'ner_http',
+                            endpoint: '',
+                            provider: '',
+                            model: '',
+                            timeoutMs: null,
+                            minScore: null,
+                            allowRemoteEndpoint: false,
+                            fallbackToRules: false
+                        },
+                        reroute: {
+                            enabled: false,
+                            provider: '',
+                            model: '',
+                            allowRemoteProvider: false
+                        }
+                    };
+                },
+
+                normalizeRedactionPolicy(raw) {
+                    const policy = this.defaultRedactionPolicy();
+                    if (!raw || typeof raw !== 'object') return policy;
+                    const pick = (obj, lower, upper) => obj?.[lower] ?? obj?.[upper];
+                    policy.description = String(pick(raw, 'description', 'Description') || '');
+                    policy.skipSystem = pick(raw, 'skipSystem', 'SkipSystem') === true;
+                    const hint = pick(raw, 'injectPreserveHint', 'InjectPreserveHint');
+                    policy.injectPreserveHint = hint === undefined ? true : hint !== false;
+                    policy.orphanToolAction = pick(raw, 'orphanToolAction', 'OrphanToolAction') || 'block';
+                    policy.failMode = pick(raw, 'failMode', 'FailMode') || 'closed';
+                    const categories = pick(raw, 'categories', 'Categories');
+                    if (categories && typeof categories === 'object') {
+                        this.redactionCategoryKeys().forEach((key) => {
+                            const action = pick(categories, key, key.toUpperCase());
+                            if (typeof action === 'string' && action) policy.categories[key] = action;
+                        });
+                    }
+                    const words = pick(raw, 'customWords', 'CustomWords');
+                    policy.customWords = Array.isArray(words) ? words.map((word) => ({
+                        value: String(pick(word, 'value', 'Value') || ''),
+                        ignoreCase: pick(word, 'ignoreCase', 'IgnoreCase') === true,
+                        wholeWord: pick(word, 'wholeWord', 'WholeWord') === true,
+                        action: pick(word, 'action', 'Action') || 'mask'
+                    })) : [];
+                    const rules = pick(raw, 'customRules', 'CustomRules');
+                    policy.customRules = Array.isArray(rules) ? rules.map((rule) => ({
+                        name: String(pick(rule, 'name', 'Name') || ''),
+                        prefix: String(pick(rule, 'prefix', 'Prefix') || ''),
+                        pattern: String(pick(rule, 'pattern', 'Pattern') || ''),
+                        action: pick(rule, 'action', 'Action') || 'mask'
+                    })) : [];
+                    const never = pick(raw, 'neverMask', 'NeverMask');
+                    policy.neverMask = Array.isArray(never) ? never.map((entry) => ({
+                        value: String(pick(entry, 'value', 'Value') || ''),
+                        isRegex: pick(entry, 'isRegex', 'IsRegex') === true
+                    })) : [];
+                    const semantic = pick(raw, 'semantic', 'Semantic');
+                    if (semantic && typeof semantic === 'object') {
+                        policy.semantic = {
+                            enabled: pick(semantic, 'enabled', 'Enabled') === true,
+                            mode: pick(semantic, 'mode', 'Mode') || 'ner_http',
+                            endpoint: String(pick(semantic, 'endpoint', 'Endpoint') || ''),
+                            provider: String(pick(semantic, 'provider', 'Provider') || ''),
+                            model: String(pick(semantic, 'model', 'Model') || ''),
+                            timeoutMs: this.numOrNull(pick(semantic, 'timeoutMs', 'TimeoutMs')),
+                            minScore: this.numOrNull(pick(semantic, 'minScore', 'MinScore')),
+                            allowRemoteEndpoint: pick(semantic, 'allowRemoteEndpoint', 'AllowRemoteEndpoint') === true,
+                            fallbackToRules: pick(semantic, 'fallbackToRules', 'FallbackToRules') === true
+                        };
+                    }
+                    const reroute = pick(raw, 'reroute', 'Reroute');
+                    if (reroute && typeof reroute === 'object') {
+                        policy.reroute = {
+                            enabled: pick(reroute, 'enabled', 'Enabled') === true,
+                            provider: String(pick(reroute, 'provider', 'Provider') || ''),
+                            model: String(pick(reroute, 'model', 'Model') || ''),
+                            allowRemoteProvider: pick(reroute, 'allowRemoteProvider', 'AllowRemoteProvider') === true
+                        };
+                    }
+                    return policy;
+                },
+
+                normalizeRedactionConfig(raw) {
+                    const value = raw && typeof raw === 'object' ? raw : {};
+                    const pick = (obj, lower, upper) => obj?.[lower] ?? obj?.[upper];
+                    const rawPolicies = pick(value, 'policies', 'Policies');
+                    const policies = {};
+                    if (rawPolicies && typeof rawPolicies === 'object' && !Array.isArray(rawPolicies)) {
+                        Object.keys(rawPolicies).forEach((name) => {
+                            policies[name] = this.normalizeRedactionPolicy(rawPolicies[name]);
+                        });
+                    }
+                    return {
+                        enabled: pick(value, 'enabled', 'Enabled') === true,
+                        defaultPolicy: pick(value, 'defaultPolicy', 'DefaultPolicy') || '',
+                        vaultMaxEntries: this.numOrNull(pick(value, 'vaultMaxEntries', 'VaultMaxEntries')),
+                        vaultTTLSeconds: this.numOrNull(pick(value, 'vaultTTLSeconds', 'VaultTTLSeconds')),
+                        policies
+                    };
+                },
+
+                // normalizeRedactionBinding 返回落盘形状；继承（空 mode）返回 undefined，
+                // 确保未绑定的 Provider / Route / Target 不写空 redaction 对象。
+                normalizeRedactionBinding(raw) {
+                    if (!raw || typeof raw !== 'object') return undefined;
+                    const mode = raw.mode ?? raw.Mode ?? '';
+                    if (mode === 'off') return { mode: 'off' };
+                    if (mode === 'policy') {
+                        return { mode: 'policy', policy: String(raw.policy ?? raw.Policy ?? '') };
+                    }
+                    return undefined;
+                },
+
+                // 表单绑定用：始终给出 { mode, policy } 可绑定形状。
+                normalizeRedactionBindingForm(raw) {
+                    const binding = this.normalizeRedactionBinding(raw);
+                    return binding ? { mode: binding.mode, policy: binding.policy || '' } : { mode: '', policy: '' };
                 },
 
                 normalizeGlobalUserAgent(raw) {
@@ -313,6 +480,7 @@
                     this.config.providerHealth = this.config.providerHealth || { checkIntervalSeconds: 0 };
                     if (this.config.providerHealth.checkIntervalSeconds == null) this.config.providerHealth.checkIntervalSeconds = 0;
                     this.config.chatgptBackground = this.config.chatgptBackground || this.normalizeChatGPTBackground(null);
+                    this.config.redaction = this.normalizeRedactionConfig(this.config.redaction);
                     const globalExtras = this.config.globalUpstreamExtras || {};
                     ['anthropic', 'openai', 'openai-responses', 'gemini'].forEach((format) => {
                         const entry = globalExtras[format] || {};

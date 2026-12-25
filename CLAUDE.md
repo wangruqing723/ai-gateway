@@ -201,6 +201,8 @@ go test ./internal/<pkg>/ -run TestName -v
 
 ## Key Mechanisms
 
+- **上游请求敏感信息智能脱敏**：顶层 `redaction` 定义全局紧急总开关、内存兜底还原表参数与命名**脱敏策略**（`redaction.policies`），Provider / Route / Target 按 `target > route > provider > defaultPolicy` 绑定生效策略。采用「Layer 1 纯 Go 确定性+启发式引擎（必选，内置私钥/API Key/JWT/连接串/上下文口令+代码变量豁免/PII/自定义词与 RE2 规则/白名单）+ Layer 2 本地/内网语义模型或 NER HTTP（可选，含块级 SHA-256 偏移缓存与内网地址护栏）」两层检测。以确定性短哈希**可逆占位符**（`__AIGW_<KIND>_<HASH8>__`）为主，双层内存**请求还原表**（请求级 + 进程内 TTL/LRU 兜底表，零明文落盘）支持多轮一致、跨轮兜底与大小写/空格宽容还原；协议感知 JSON 遍历器在同格式透传路径原地替换白名单文本叶子，硬跳过签名推理块、`tools` 定义与协议 ID。流式响应普通文本走前缀滑动窗口近零缓冲透传，工具调用参数（`tool_use` / `tool_calls` / `function_call`）逐调用完整缓冲还原并校验，检测到**孤儿占位符**或**不可逆掩码**默认丢弃污染调用并发出协议合规 SSE `error` 中止流（非流式返回 502 `redaction_orphan_placeholder`）。支持可选**敏感请求本地分流**（命中敏感信息转交本地受信任目标明文处理，失败严格 Fail-Closed 返回 503 `redaction_reroute_failed`、绝不回退公网）。管理面提供 `POST /api/redaction/test` 无状态试跑沙箱与 `POST /api/redaction/vault/clear`，日志与指标零明文记录脱敏摘要。详细设计见 `docs/2026-12-25-request-sensitive-redaction/DESIGN.md` 与 `docs/adr/0005-request-redaction-reversibility-and-tool-guard.md`。
+
 - **Gemini 上游协议**：`format: gemini` 接入 Gemini Developer API，不新增客户端入口、不支持 Vertex AI。保留 baseUrl 末尾 `/v1`、`/v1beta`、`/v1alpha`，未指定时补 `/v1beta`；模型放入 generateContent / streamGenerateContent URL，认证仅用 `x-goog-api-key` 并脱敏。三个现有客户端格式均支持流式与非流式转换。工具思维签名使用进程内有界 TTL/LRU 缓存，缺失时使用官方迁移哨兵；Prompt 策略拒绝通过类型化错误识别，不计熔断。`generationConfig` 按子键合并，`maxOutputTokens` 受网关预算保护。模型列表最多翻页 5 次并过滤 generateContent；健康探测使用 models?pageSize=1；Gemini vision 只接受 base64 图片，URL 图片走既有软降级。详细设计见 `docs/2026-12-02-gemini-protocol/DESIGN.md`。
 
 - **直通模式**：`config.DirectMode=true` 时跳过队列，限流交给上游 429 透传，仅保留 `directTimeout*` 三档超时。

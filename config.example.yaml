@@ -146,6 +146,74 @@ cache:
 metrics:
   windowMinutes: 15    # 统计窗口分钟数（默认 15，范围 1-60）
 
+# ── 请求敏感信息脱敏（redaction，可选）──────────────────────────
+# 对发往公网 / 不可信上游的请求做敏感信息检测与确定性可逆占位符替换，
+# 响应回写客户端前自动还原；工具调用参数中的孤儿占位符默认阻断，防污染落盘。
+# 详细设计见 docs/2026-12-25-request-sensitive-redaction/DESIGN.md。
+# 默认关闭（enabled: false）；关闭时保留全部策略与绑定但不执行脱敏。
+# 三层绑定优先级：target > route > provider > defaultPolicy；
+# 绑定 mode 取空（继承）| off（显式关闭）| policy（绑定命名策略）。
+redaction:
+  enabled: false                # 全局紧急总开关
+  defaultPolicy: ""             # 未显式绑定时的默认策略名；空字符串表示默认不脱敏
+  vaultMaxEntries: 10000        # 进程内兜底还原表 LRU 上限（默认 10000，范围 100-100000）
+  vaultTTLSeconds: 1800         # 兜底还原表 TTL 秒数（默认 1800，范围 60-86400）
+  # policies:                   # 命名策略，按上述优先级绑定到 Provider / Route / Target
+  #   standard:
+  #     description: "公网中转标准脱敏"
+  #     skipSystem: false           # 跳过 system / instructions 以保护固定前缀缓存
+  #     injectPreserveHint: true    # 发生可逆替换时注入简短保留指令（默认 true，*bool 区分未写与显式 false）
+  #     orphanToolAction: block     # 工具参数出现孤儿占位符/不可逆掩码：block（默认）| warn
+  #     failMode: closed            # 脱敏异常时：closed（默认）| open（仅允许显式配置）
+  #     categories:                 # 内置类别动作：mask（可逆）| redact（不可逆）| warn | block | off
+  #       private_key: redact   # 默认 redact
+  #       api_key: mask
+  #       jwt: mask
+  #       conn_str: mask
+  #       secret_kv: mask
+  #       ip: mask
+  #       email: mask
+  #       phone: mask
+  #       id_card: mask
+  #       bank_card: mask
+  #       high_entropy: off     # 易误伤类别默认 off
+  #       home_path: off
+  #       mac: off
+  #     customWords:                # 自定义敏感词表；action 取 mask | redact | warn | block（默认 mask）
+  #       - value: "Nightjar"
+  #         ignoreCase: true
+  #         wholeWord: false
+  #         action: mask
+  #     customRules:                # 规则名仅允许 [A-Z0-9_]，2-32 位，不得与内置类别冲突
+  #       - name: "INTERNAL_TOKEN"
+  #         prefix: "corp_tk_"      # prefix 与 pattern 二选一
+  #         action: mask
+  #       - name: "INTERNAL_ID"
+  #         pattern: 'INT-[0-9]{6}' # RE2 正则；必须可编译且不得匹配空字符串
+  #         action: mask
+  #     neverMask:                  # 白名单，命中后豁免一切检测（字面量或 RE2 正则）
+  #       - value: "127.0.0.1"
+  #         isRegex: false
+  #     semantic:                   # 可选 Layer 2 语义模型增强，默认关闭
+  #       enabled: false
+  #       mode: ner_http            # ner_http（专用 NER 服务）| provider（复用已配置 Provider）
+  #       endpoint: "http://127.0.0.1:5001/analyze" # mode=ner_http 时必填
+  #       provider: ""              # mode=provider 时必填，须为已启用 Provider
+  #       model: ""                 # mode=provider 时必填
+  #       timeoutMs: 4000           # 默认 4000，范围 500-30000
+  #       minScore: 0.75            # 置信度阈值，默认 0.75，范围 0.1-1.0
+  #       allowRemoteEndpoint: false # 默认仅允许回环/私有内网地址；指向公网须显式 true（防二次泄露）
+  #       fallbackToRules: false    # 语义层超时/失败时是否降级仅走纯 Go 规则层
+  #     reroute:                    # 可选：命中敏感信息时直接分流到受信任本地目标，失败严格 Fail-Closed
+  #       enabled: false
+  #       provider: "ollama-local"  # 须为已启用 Provider
+  #       model: "qwen2.5-coder:32b"
+  #       allowRemoteProvider: false # 默认仅允许回环/私有内网地址；公网须显式 true
+  #   local_trusted:              # 内网可信上游免脱敏策略示例（绑定 mode: off 即可显式关闭）
+  #     skipSystem: true
+  #     categories:
+  #       ip: off
+
 # ── ChatGPT OAuth 账户共享约束（可选，默认整段不写）────────────
 # 每个账户各有一个共享桶，同一账户绑定的全部 Provider 共用，
 # 不会因为多建几个 Provider 就多出账户额度。只有账户与 Provider 同时有空位才放行，
@@ -249,6 +317,9 @@ providers:
     #                         # 启动不报错（禁用不该挡住网关起来）。
     #                         # 周期健康探测与整表快照跳过已禁用 provider；单行的手动
     #                         # 检测仍可单独探测，便于禁用期间盯着它恢复。模型列表查询不受影响。
+    # redaction:            # 可选：该 Provider 的脱敏策略绑定（优先级 target > route > provider）
+    #   mode: policy        # ""（继承）| off（显式关闭）| policy（绑定命名策略）
+    #   policy: standard    # mode: policy 时必填，须在 redaction.policies 中存在
 
   multi_key_example:
     baseUrl: "https://api.example.com"
@@ -332,6 +403,9 @@ routes:
   #       # mergeToolAdditions: true # 可选：Anthropic 同格式透传前将消息中的 tool_addition 块合并激活到顶层
   #                              # tools（清除被引用工具的 defer_loading）并移除消息中的该块（默认 false）。
   #                              # 仅允许有效上游协议为 anthropic 的候选启用，否则启动校验报错。
+  #       # redaction:           # 可选：该候选的脱敏策略绑定
+  #       #   mode: off          # ""（继承）| off（显式关闭）| policy（绑定命名策略）
+  #       #   policy: standard   # mode: policy 时必填
   #       # maxReasoningEffort: high # 可选：覆盖该候选发往上游的最高思考强度（minimal / low / medium / high / xhigh）；
   #                                  # 省略继承 Provider，只向下裁剪不向上提升。
   #     - provider: deepseek
@@ -342,6 +416,8 @@ routes:
   # 同一路由下各上游输出上限不同时写在候选上；整条路由统一时写在路由级。
   # contextWindow 也可写在候选、路由、上游三处，但它只向下压 maxTokens，不向上抬。
   # timeoutMode 仅可写在候选和路由：省略表示继承，候选 > 路由 > 全局（默认 global）。
+  # redaction 绑定同样可写在候选、路由、上游三处：省略继承，候选 > 路由 > 上游 > defaultPolicy；
+  # mode: off 显式关闭，mode: policy 绑定 redaction.policies 中的命名策略。
   # global 使用现有网关生成超时；client 关闭非流式整体、流式响应头等待和活跃生成超时。
   # client 不关闭排队等待、底层建连/TLS 或独立 vision 超时；客户端断开会终止请求。
   # 连接持续沉默但未报错时不会主动重连。Provider 表单和 Provider 配置不设置 timeoutMode。

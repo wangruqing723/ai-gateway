@@ -45,6 +45,7 @@ import (
 	"ai-gateway/internal/providermodels"
 	"ai-gateway/internal/proxy"
 	"ai-gateway/internal/queue"
+	"ai-gateway/internal/redaction"
 	"ai-gateway/internal/router"
 	"ai-gateway/internal/tokenest"
 	"ai-gateway/internal/vision"
@@ -140,6 +141,10 @@ func main() {
 		eventLog:          eventLog,
 		selector:          balancer.New(),
 		webDevDir:         os.Getenv("AI_GATEWAY_WEB_DIR"),
+	}
+	srv.redaction = newRedactionManager(srv.metrics)
+	if err := srv.redaction.Reconcile(cfg, httpPool); err != nil {
+		fmt.Fprintf(os.Stderr, "[gateway] 初始化脱敏策略失败: %s\n", err)
 	}
 	keyPool.SetEventHandler(srv.onKeyPoolEvent)
 	keyPool.Reconcile(cfg)
@@ -296,6 +301,10 @@ type server struct {
 	// router 是无状态纯函数，这些状态只能由 server 持有并显式传入。
 	selector  *balancer.Selector
 	webDevDir string
+	// redaction 持有运行时请求脱敏策略与进程内兜底还原表；redactionInit 用于
+	// 仅构造 server 字面量的测试场景延迟初始化。
+	redaction     *redactionManager
+	redactionInit sync.Once
 }
 
 func (s *server) startProviderHealthLoop(parent context.Context) {
@@ -654,6 +663,38 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 
 	if urlPath == "/api/debug/run" {
 		s.handleDebugRun(w, r)
+		return
+	}
+
+	// 脱敏试跑沙箱：无状态、零落盘、不写请求日志。
+	if urlPath == "/api/redaction/test" {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if isCrossSiteRequest(r) {
+			writeForbiddenOrigin(w)
+			return
+		}
+		if requestMediaType(r) != "application/json" {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "脱敏试跑请求须使用 application/json")
+			return
+		}
+		s.handleRedactionTest(w, r)
+		return
+	}
+
+	// 清空进程内兜底还原表。
+	if urlPath == "/api/redaction/vault/clear" {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if isCrossSiteRequest(r) {
+			writeForbiddenOrigin(w)
+			return
+		}
+		s.handleRedactionVaultClear(w, r)
 		return
 	}
 
@@ -1120,6 +1161,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		nextHTTPAttemptNo  int
 		nextDetailSequence int
 		localRetryCanceled bool
+		redactionTerminal  bool
 	)
 	// 按 order 遍历全部候选，但真实尝试次数受 attemptLimit 约束：
 	// 被熔断跳过的候选不消耗尝试额度，否则熔断反而会削弱可用性。
@@ -1420,6 +1462,8 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		outcomeTrailRecorded := false
 		retryAfterAdmission := false
 		var outcome forwardAttemptOutcome
+		// 同候选的本地重试 / 多密钥 / 多账户切换复用同一份脱敏结果与还原表。
+		redactionState := &candidateRedactionState{}
 		for {
 			if persistentCandidateEntered && localRetryAttempt {
 				currentProvider := s.currentProviderSnapshot(name)
@@ -1646,10 +1690,19 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					reqLog:                          &reqLog,
 					detail:                          &detail,
 					onBeforeRequest:                 onBeforeRequest,
+					redactionState:                  redactionState,
+					routeMatch:                      matched.RouteMatch,
 				})
 				outcomeTrailRecorded = false
 				detail.DurationMs = time.Since(attemptStarted).Milliseconds()
 				appendAttemptDetail(&reqLog, detail)
+				if outcome.redactionTerminal {
+					if outcome.trail != "" {
+						trail.Add(outcome.trail)
+					}
+					redactionTerminal = true
+					break
+				}
 				// 准入前竞态暂停/冷却：未发出请求，多账户候选直接无缝切下一个可选择账户。
 				if outcome.accountPaused || outcome.accountCooldown {
 					if isOAuth && selAccountID != "" {
@@ -1790,6 +1843,9 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				break
 			}
 
+			if redactionTerminal {
+				break
+			}
 			if candidateNoKey || candidateKeySelectionExhausted || candidatePaused || candidateAccountUnavailable || candidateAccountExhausted {
 				break
 			}
@@ -1836,6 +1892,10 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				break
 			}
 			localRetryAttempt = true
+		}
+		if redactionTerminal {
+			// 脱敏终态已在 forwardAttempt 中写出：直接结束外层候选循环。
+			break
 		}
 		if candidateNoKey {
 			if persistentCandidateEntered || localRetryCanceled {
@@ -1938,6 +1998,14 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 	reqLog.Attempts = attempts
 	if trail.Len() > 1 {
 		reqLog.AttemptTrail = trail.String()
+	}
+	if redactionTerminal {
+		// 脱敏阻断 / Fail-Closed / 分流失败已由 forwardAttempt 写出终态响应：
+		// 不消耗 maxAttempts、不登记熔断，也不再尝试后续候选。
+		if trail.Len() > 0 {
+			reqLog.AttemptTrail = trail.String()
+		}
+		return
 	}
 	if localRetryCanceled {
 		// 客户端在本地重试等待期间断开，不再转向下一个候选，也不写合成终态。
@@ -2255,6 +2323,12 @@ type forwardAttemptInput struct {
 	diagnostic bool
 	// accountPreflight 复用协议与凭据路径，但只进入账户共享队列，使用管理代理客户端。
 	accountPreflight bool
+	// redactionState 在同一候选的本地重试 / 密钥切换 / 账户切换之间共享脱敏结果。
+	redactionState *candidateRedactionState
+	// routeMatch 是该请求命中的路由规则；用于解析候选的 target > route > provider 脱敏绑定。
+	routeMatch string
+	// providerOnlyDebug 表示调试控制台 Provider 模式：只按 Provider 绑定，不查找路由目标。
+	providerOnlyDebug bool
 }
 
 // localRetryAllowedByStatus 将普通 4xx 的有限次本地重试与候选转移解耦。
@@ -2302,6 +2376,9 @@ type forwardAttemptOutcome struct {
 	accountCooldownTicket *chatgptauth.InvocationTicket
 	accountCooldownUntil  time.Time
 	accountCooldownStatus int
+	// redactionTerminal 表示脱敏安全边界已写出终态响应（阻断 / Fail-Closed / 分流失败），
+	// 候选循环须立即停止且不消耗尝试额度、不上报熔断。
+	redactionTerminal bool
 }
 
 // accountCooldownOutcome 生成准入阶段因账户共享冷却而放弃的结果：未发出请求、不计尝试、不影响熔断。
@@ -2355,6 +2432,16 @@ func accountPausedOutcome(detail *metrics.AttemptDetail, providerName string) fo
 func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwardAttemptInput) forwardAttemptOutcome {
 	cfg := in.cfg
 	reqID := in.reqID
+	// 每次尝试从干净响应头开始：前一候选/前一次本地重试留下的脱敏标记不应泄漏到本次结果。
+	if w != nil {
+		h := w.Header()
+		h.Del("x-ai-gateway-redaction")
+		h.Del("x-ai-gateway-redaction-hits")
+		h.Del("x-ai-gateway-redaction-orphan")
+	}
+	if in.reqLog != nil {
+		in.reqLog.Redaction = nil
+	}
 	attemptLog := func(format string, args ...any) {
 		if !in.diagnostic {
 			logf(reqID, format, args...)
@@ -2546,6 +2633,91 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		// 并由外层在全部候选均不可构建时生成统一终态。
 		return forwardAttemptOutcome{buildErr: buildErr}
 	}
+
+	// 候选级脱敏：在最终上游请求体构造完成后、进入队列与转发前执行。
+	// 同一候选的本地重试 / 多密钥 / 多账户切换复用同一份结果。
+	st := in.redactionState
+	if st == nil {
+		st = &candidateRedactionState{}
+	}
+	s.prepareCandidateRedaction(st, r, cfg, p, targetModel, in.routeMatch, in.providerOnlyDebug, in.diagnostic, p.Format, upstreamBody, reqID)
+	if in.reqLog != nil && st.summary != nil {
+		in.reqLog.Redaction = st.summary
+	}
+	if st.terminal != nil {
+		return s.writeRedactionTerminal(w, &in, st)
+	}
+	if st.active && !st.rerouted {
+		upstreamBody = st.body
+		hdr := w.Header()
+		if st.headerValue != "" {
+			hdr.Set("x-ai-gateway-redaction", st.headerValue)
+		}
+		if st.headerHits > 0 {
+			hdr.Set("x-ai-gateway-redaction-hits", strconv.Itoa(st.headerHits))
+		}
+	}
+	if st.rerouted {
+		if !st.rerouteBuilt {
+			rerouteBody, rerouteHeaders, rerouteUA, buildRerouteErr := s.buildRerouteUpstreamBody(&in, st)
+			if buildRerouteErr != nil {
+				return s.failReroute(w, &in, st)
+			}
+			st.rerouteBody = rerouteBody
+			st.rerouteGlobalHeaders = rerouteHeaders
+			st.rerouteGlobalUserAgent = rerouteUA
+			st.rerouteBuilt = true
+		}
+		// 本地分流：切换 Provider / 模型并始终按原始明文请求体转发，同时关闭
+		// 公网候选的转移与重试，失败严格 Fail-Closed。
+		rerouteProvider := *st.rerouteProvider
+		p = &rerouteProvider
+		targetModel = st.rerouteModel
+		in.candidate = st.rerouteCandidate
+		in.candidate.Provider = p
+		in.keyTicket = nil
+		in.allowKeySwitch = false
+		in.allowAccountSwitch = false
+		in.allowFailoverTransfer = false
+		in.allowLocalRetry = false
+		in.continuousRetry = false
+		upstreamBody = st.rerouteBody
+		var rerouteKey, rerouteSource string
+		if p.UsesKeyList() && s.keyPool != nil {
+			keyTicket, _ := s.keyPool.Select(p.Name, p, nil)
+			if keyTicket == nil {
+				return s.failReroute(w, &in, st)
+			}
+			rerouteKey = keyTicket.Key.Value
+			rerouteSource = "provider"
+		} else {
+			rerouteKey, rerouteSource = router.ResolveAPIKeyWithSource(p, r.Header)
+		}
+		apiKey, keySource = rerouteKey, rerouteSource
+		if p.AuthType == "chatgptOAuth" {
+			apiKey = ""
+			keySource = "chatgptOAuth"
+		}
+		p.APIKey = apiKey
+		if in.detail != nil {
+			in.detail.KeyID = ""
+			in.detail.KeyName = ""
+			in.detail.KeyFingerprint = keyFingerprint(apiKey)
+		}
+		accountID = ""
+		multiAccountOAuth = false
+		if p.AuthType == "chatgptOAuth" {
+			accountID = p.PrimaryAccountID()
+			multiAccountOAuth = p.UsesAccountList() || len(p.BoundAccountIDs()) > 1
+		}
+		globalExtras = nil
+		globalHeaders = st.rerouteGlobalHeaders
+		globalUserAgent = st.rerouteGlobalUserAgent
+		if cfg != nil {
+			globalExtras = cfg.GlobalUpstreamExtras.ForFormat(p.Format)
+		}
+		upstreamStreaming = in.internal.Stream && !in.candidate.DisableStream
+	}
 	var client *http.Client
 	if in.accountPreflight {
 		client = s.chatgptAuth.ManagementClient()
@@ -2568,6 +2740,9 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	// admission 只在 OAuth Provider 上非 nil；nil 的 Context/Paused/Release 都安全。
 	var admission *chatgptauth.AdmissionWatch
 	if p.AuthType == "chatgptOAuth" {
+		if st.rerouted {
+			return s.failReroute(w, &in, st)
+		}
 		if s.chatgptAuth == nil {
 			buildErr := "ChatGPT OAuth 账户管理器未初始化"
 			if in.detail != nil {
@@ -2661,6 +2836,10 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			}
 		}
 		in.reqLog.QueueWaitMs += waitMs
+		if st.rerouted && err != nil {
+			attemptLog("  本地分流目标 %s 队列异常: %s", p.Name, err.Error())
+			return s.failReroute(w, &in, st)
+		}
 		if err != nil && admission.Paused() && r.Context().Err() == nil {
 			attemptLog("  候选 %s 的 ChatGPT OAuth 账户在排队期间被暂停，放弃本次尝试", p.Name)
 			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipAccountPaused)
@@ -2719,10 +2898,16 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		if admission.Paused() || (admission != nil && s.chatgptAuth.IsPaused(accountID)) {
 			// 拿到执行槽的同时账户被暂停：归还槽（defer release），不发请求。
 			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipAccountPaused)
+			if st.rerouted {
+				return s.failReroute(w, &in, st)
+			}
 			return accountPausedOutcome(in.detail, p.Name)
 		}
 		if admission.CooledDown() || (admission != nil && !s.chatgptAuth.CooldownUntil(accountID).IsZero()) {
 			s.recordChatGPTAccountAdmissionSkip(r.Context(), accountID, in.diagnostic, chatgptauth.SkipCooldown)
+			if st.rerouted {
+				return s.failReroute(w, &in, st)
+			}
 			return accountCooldownOutcome(in.detail, p.Name)
 		}
 	}
@@ -2784,9 +2969,15 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		// connection reset、context deadline exceeded 等排障信息。
 		abandonErr error
 	)
+	var rerouteWriter *rerouteResponseWriter
+	clientRes := w
+	if st.rerouted {
+		rerouteWriter = newRerouteResponseWriter(w)
+		clientRes = rerouteWriter
+	}
 	opts := &proxy.Options{
 		ClientReq:                  r,
-		ClientRes:                  w,
+		ClientRes:                  clientRes,
 		UpstreamBody:               upstreamBody,
 		Provider:                   p,
 		OAuthAccessToken:           oauthAccessToken,
@@ -2866,6 +3057,32 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			in.reqLog.FirstByteMs = time.Since(in.start).Milliseconds()
 		},
 	}
+	if st.active && !st.rerouted && st.table != nil {
+		opts.ResponseRedaction = &proxy.ResponseRedaction{
+			Table:            st.table,
+			Vault:            st.vault,
+			OrphanToolAction: st.orphanAction,
+			OnStats: func(stats redaction.RestoreStats) {
+				if st.summary == nil {
+					return
+				}
+				st.summary.RestoredCount += stats.RestoredCount
+				st.summary.OrphanCount += stats.OrphanCount
+				if st.orphanAction != "" {
+					st.summary.OrphanAction = st.orphanAction
+				}
+			},
+		}
+	}
+	if st.rerouted && rerouteWriter != nil {
+		hdr := rerouteWriter.Header()
+		if st.headerValue != "" {
+			hdr.Set("x-ai-gateway-redaction", st.headerValue)
+		}
+		if st.headerHits > 0 {
+			hdr.Set("x-ai-gateway-redaction-hits", strconv.Itoa(st.headerHits))
+		}
+	}
 	// 只在排查开关开启时挂回调：为 nil 时 proxy 完全不缓冲原始流。
 	if !in.diagnostic && os.Getenv("AI_GATEWAY_DEBUG_UPSTREAM_STREAM") != "" {
 		opts.OnStreamConversionError = func(raw []byte, truncated bool, convErr error) {
@@ -2926,6 +3143,14 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	upstreamStarted = time.Now()
 	forwardErr := proxy.Forward(opts)
 	upstreamDuration := time.Since(upstreamStarted)
+	if st.rerouted && rerouteWriter != nil {
+		if !rerouteWriter.finish(forwardErr) {
+			attemptLog("  本地分流目标 %s 转发失败，按 Fail-Closed 阻断: %v", p.Name, forwardErr)
+			return s.failReroute(w, &in, st)
+		}
+	}
+	var orphanErr *redaction.OrphanPlaceholderError
+	orphanPlaceholder := errors.As(forwardErr, &orphanErr)
 	_, clientToken, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 	// 诊断失败不能反馈到重试与熔断判据；同格式流显式错误只修正观测结果。
 	defer func() {
@@ -3109,11 +3334,36 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	//
 	// 这里必须显式赋值：OutcomeSuccess 是零值，漏赋会让最后一个候选（allowFailoverTransfer=false，
 	// 不触发放弃）的 5xx 被当成成功上报，既开不了路还会清零此前累积的失败streak。
-	breakerOutcome := breakerOutcomeFor(upstreamStatus, forwardErr)
+	baseBreakerOutcome := breakerOutcomeFor(upstreamStatus, forwardErr)
+	breakerOutcome := baseBreakerOutcome
+	if st.rerouted {
+		// 本地分流成功时不对原公网候选记账；分流目标自身的熔断由本函数单独上报。
+		breakerOutcome = breaker.OutcomeIgnored
+		if st.rerouteBreakerBorrowed && !in.diagnostic && s.breaker != nil {
+			if forwardErr == nil {
+				s.breaker.Report(st.rerouteProviderName, breaker.OutcomeSuccess)
+			} else {
+				s.breaker.Report(st.rerouteProviderName, breaker.OutcomeIgnored)
+			}
+			st.rerouteBreakerBorrowed = false
+		}
+	}
+	if orphanPlaceholder {
+		// 孤儿占位符 / 不可逆掩码是响应还原拦截，不是上游故障，不计熔断。
+		breakerOutcome = breaker.OutcomeIgnored
+	}
 	if in.detail != nil {
-		if breakerOutcome == breaker.OutcomeSuccess {
+		reroutedOK := st.rerouted && forwardErr == nil && upstreamStatus >= 200 && upstreamStatus < 300
+		switch {
+		case orphanPlaceholder:
+			in.detail.Outcome = "final_error"
+			in.detail.Reason = "redaction_orphan_placeholder"
+		case reroutedOK || (baseBreakerOutcome == breaker.OutcomeSuccess && !st.rerouted):
 			in.detail.Outcome = "success"
-		} else {
+		case !st.rerouted:
+			in.detail.Outcome = "final_error"
+			in.detail.Reason = attemptFailureReason(upstreamStatus, forwardErr)
+		default:
 			in.detail.Outcome = "final_error"
 			in.detail.Reason = attemptFailureReason(upstreamStatus, forwardErr)
 		}
@@ -3691,6 +3941,7 @@ func (s *server) handleHealth(w http.ResponseWriter, head bool) {
 		// stickyMappings 当前有效的 prompt cache 粘性映射数，
 		// 用来判断粘性是否真的在生效（长期为 0 说明前缀太短或策略是 failover）
 		"stickyMappings": s.stickyMappings(),
+		"redaction":      s.redactionHealthInfo(cfg),
 		"memory": map[string]any{
 			"heapAllocMB": heapAllocMB,
 			"sysMB":       sysMB,
@@ -3706,6 +3957,23 @@ func (s *server) handleHealth(w http.ResponseWriter, head bool) {
 	w.WriteHeader(http.StatusOK)
 	if !head {
 		_, _ = w.Write(out)
+	}
+}
+
+// redactionHealthInfo 返回 /health 中的脱敏运行状态摘要。
+func (s *server) redactionHealthInfo(cfg *config.Config) map[string]any {
+	enabled := false
+	if cfg != nil {
+		enabled = cfg.Redaction.Enabled
+	}
+	vaultEntries := 0
+	if s.redaction != nil {
+		enabled = s.redaction.Enabled()
+		vaultEntries = s.redaction.VaultLen()
+	}
+	return map[string]any{
+		"enabled":      enabled,
+		"vaultEntries": vaultEntries,
 	}
 }
 
@@ -5913,6 +6181,12 @@ func (s *server) applyRuntimeConfig(newCfg *config.Config, revision string) []st
 	s.revision = revision
 	s.reconcileProviderQueriesLocked(newCfg)
 	s.cfgMu.Unlock()
+	if mgr := s.ensureRedaction(newCfg); mgr != nil {
+		// 热重载原子替换策略快照；Vault 实例与既有映射保持不变。
+		if err := mgr.Reconcile(newCfg, s.httpPool); err != nil {
+			logSystem("脱敏策略热重载失败，保留旧策略: %s", err)
+		}
+	}
 	if s.chatgptAuth != nil {
 		// 账户统计窗口与全局指标窗口一致；账户锁不与配置锁嵌套，放在释放 cfgMu 之后。
 		s.chatgptAuth.SetStatsWindow(newCfg.Metrics.WindowMinutes)

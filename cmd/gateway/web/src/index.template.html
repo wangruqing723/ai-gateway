@@ -643,6 +643,451 @@
                                 </div>
                             </section>
 
+                            <!-- ══════════ 隐私脱敏配置页 ══════════ -->
+                            <section x-show="activeTab === 'redaction'" x-cloak class="glass rounded-xl p-4 sm:p-5" data-testid="redaction-global">
+                                <div class="mb-4 flex flex-col gap-3 border-b border-line pb-4 sm:flex-row sm:items-center sm:justify-between">
+                                    <div class="flex flex-wrap items-center gap-2.5">
+                                        <h2 class="text-base font-bold text-white sm:text-lg">隐私脱敏</h2>
+                                        <span class="tag" :class="config.redaction?.enabled ? 'border-good/35 bg-good/10 text-emerald-100' : 'bg-white/[.05] text-muted'"
+                                              x-text="config.redaction?.enabled ? '总开关已启用' : '总开关已关闭'"></span>
+                                        <span class="gw-tip gw-tip-down gw-tip-right" tabindex="0" role="note">
+                                            <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                            <span class="gw-tip-body">在请求发往上游前识别并脱敏凭据与隐私信息；可逆占位符在响应返回客户端时自动还原。总开关关闭时保留所有策略与绑定，但明文转发不执行脱敏。</span>
+                                        </span>
+                                    </div>
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <span class="chip bg-ink" aria-label="进程内还原表条目数">
+                                            <span class="material-symbols-outlined text-[16px] text-cyan">key</span>
+                                            <span class="text-muted">还原表</span>
+                                            <span class="font-mono text-text" x-text="redactionMetrics().vaultEntries"></span>
+                                        </span>
+                                        <button type="button" @click="clearRedactionVault()" :disabled="redactionVaultClearing"
+                                                class="btn btn-secondary disabled:opacity-50" title="立即清空进程内兜底还原表（不影响正在进行的请求级还原）">
+                                            <span class="material-symbols-outlined" :class="redactionVaultClearing && 'gw-spin'" x-text="redactionVaultClearing ? 'progress_activity' : 'restart_alt'"></span>
+                                            <span x-text="redactionVaultClearing ? '正在清空…' : '清空还原缓存'"></span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+                                    <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-line bg-ink/60 p-3">
+                                        <input autocomplete="off" type="checkbox" x-model="config.redaction.enabled" class="mt-0.5 h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                        <span>
+                                            <span class="block text-sm font-bold text-text">启用请求脱敏（总开关）</span>
+                                            <span class="mt-0.5 block text-[11px] leading-relaxed text-muted">紧急关闭时不执行任何脱敏，策略与绑定保留。</span>
+                                        </span>
+                                    </label>
+                                    <label class="block">
+                                        <span class="mb-1.5 block text-xs font-bold text-muted">默认策略（未绑定任何层时生效）</span>
+                                        <select autocomplete="off" x-model="config.redaction.defaultPolicy" class="field text-sm">
+                                            <option value="">默认不脱敏</option>
+                                            <template x-for="name in redactionPolicyNames()" :key="'default-policy-' + name">
+                                                <option :value="name" :selected="name === config.redaction.defaultPolicy" x-text="name"></option>
+                                            </template>
+                                        </select>
+                                    </label>
+                                    <label class="block">
+                                        <span class="mb-1.5 block text-xs font-bold text-muted">内存还原表容量上限</span>
+                                        <input autocomplete="off" type="number" min="100" max="100000" step="1" x-model.number="config.redaction.vaultMaxEntries" placeholder="默认 10000" class="field">
+                                        <span class="mt-1 block text-[11px] text-muted">100–100000 条；留空使用后端默认 10000。</span>
+                                    </label>
+                                    <label class="block">
+                                        <span class="mb-1.5 block text-xs font-bold text-muted">内存还原表 TTL</span>
+                                        <div class="field-unit-wrap">
+                                            <input autocomplete="off" type="number" min="60" max="86400" step="1" x-model.number="config.redaction.vaultTTLSeconds" placeholder="默认 1800" class="field">
+                                            <span class="field-unit">秒</span>
+                                        </div>
+                                        <span class="mt-1 block text-[11px] text-muted">60–86400 秒；仅驻留内存，绝不落盘。</span>
+                                    </label>
+                                </div>
+                                <p class="mt-3 rounded-lg border border-cyan2/25 bg-cyan2/5 px-3 py-2 text-xs leading-relaxed text-muted">
+                                    每个候选按 <span class="font-mono text-cyan">target &gt; route &gt; provider &gt; defaultPolicy</span> 解析生效策略；
+                                    异常时默认 Fail-Closed 阻断请求，防止敏感内容未经脱敏泄漏。
+                                </p>
+                            </section>
+
+                            <section x-show="activeTab === 'redaction'" x-cloak class="glass rounded-xl p-4 sm:p-5" data-testid="redaction-policy-list">
+                                <div class="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
+                                    <div class="flex items-center gap-2.5">
+                                        <h2 class="text-base font-bold text-white sm:text-lg">命名脱敏策略</h2>
+                                        <span class="rounded-full bg-white/[.07] px-2 py-0.5 font-mono text-xs text-muted" x-text="redactionPolicyNames().length + ' 个'"></span>
+                                    </div>
+                                    <button type="button" @click="openRedactionPolicyEditor()" data-testid="redaction-policy-new" class="btn btn-primary text-xs">
+                                        <span class="material-symbols-outlined text-[16px]">add</span>
+                                        <span>新建策略</span>
+                                    </button>
+                                </div>
+                                <div x-show="redactionPolicyNames().length === 0" class="rounded-xl border border-dashed border-line p-8 text-center">
+                                    <span class="material-symbols-outlined text-3xl text-muted/40">health_and_safety</span>
+                                    <p class="mt-2 text-sm text-muted">还没有命名脱敏策略；新建策略后可在 Provider / 路由 / 候选中绑定。</p>
+                                </div>
+                                <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                    <template x-for="name in redactionPolicyNames()" :key="'redaction-policy-' + name">
+                                        <article class="flex flex-col gap-3 rounded-xl border border-line/80 bg-panel2/50 p-4">
+                                            <div class="flex items-start justify-between gap-3">
+                                                <div class="min-w-0">
+                                                    <div class="flex flex-wrap items-center gap-2">
+                                                        <h3 class="truncate font-mono text-sm font-bold text-white" x-text="name"></h3>
+                                                        <span x-show="config.redaction.defaultPolicy === name" class="tag border-cyan2/30 bg-cyan2/10 text-cyan">默认策略</span>
+                                                    </div>
+                                                    <p class="mt-1 break-words text-xs text-muted" x-text="redactionPolicySummary(name)"></p>
+                                                </div>
+                                                <div class="flex shrink-0 items-center gap-1">
+                                                    <button type="button" @click="openRedactionPolicyEditor(name)" class="btn btn-secondary px-2 py-1 text-xs">编辑</button>
+                                                    <button type="button" @click="deleteRedactionPolicy(name)" class="btn btn-ghost btn-ghost-danger px-1.5 py-1" title="删除策略" aria-label="删除策略">
+                                                        <span class="material-symbols-outlined text-[16px]">delete</span>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div class="flex flex-wrap gap-1.5 text-[11px] text-muted">
+                                                <span class="chip bg-ink/70 px-2" x-text="'工具孤儿：' + (config.redaction.policies[name]?.orphanToolAction === 'warn' ? '告警' : '阻断')"></span>
+                                                <span class="chip bg-ink/70 px-2" x-text="'异常模式：' + (config.redaction.policies[name]?.failMode === 'open' ? 'open' : 'closed')"></span>
+                                                <span class="chip bg-ink/70 px-2" x-text="'保留指令：' + (config.redaction.policies[name]?.injectPreserveHint === false ? '关闭' : '开启')"></span>
+                                            </div>
+                                        </article>
+                                    </template>
+                                </div>
+                            </section>
+
+                            <template x-if="redactionEditor.open && redactionEditor.form">
+                                <section class="glass rounded-xl p-4 sm:p-5" data-testid="redaction-policy-editor">
+                                    <div class="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
+                                        <div class="flex flex-wrap items-center gap-2.5">
+                                            <h2 class="text-base font-bold text-white sm:text-lg" x-text="redactionEditor.originalName ? '编辑脱敏策略' : '新建脱敏策略'"></h2>
+                                            <span class="font-mono text-xs text-muted" x-text="redactionEditor.originalName || '未保存'"></span>
+                                        </div>
+                                        <div class="flex items-center gap-2">
+                                            <button type="button" @click="closeRedactionPolicyEditor()" class="btn btn-secondary text-xs">取消</button>
+                                            <button type="button" @click="applyRedactionPolicyEditor()" data-testid="redaction-policy-apply" class="btn btn-primary text-xs">应用到配置</button>
+                                        </div>
+                                    </div>
+                                    <p x-show="redactionEditor.error" x-cloak role="alert" class="mb-3 rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-rose-100" x-text="redactionEditor.error"></p>
+
+                                    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                                        <label class="block">
+                                            <span class="mb-1.5 block text-xs font-bold text-muted">策略名</span>
+                                            <input autocomplete="off" type="text" x-model="redactionEditor.name" maxlength="64" placeholder="例如: standard" class="field font-mono text-sm">
+                                        </label>
+                                        <label class="block">
+                                            <span class="mb-1.5 block text-xs font-bold text-muted">描述（可选）</span>
+                                            <input autocomplete="off" type="text" x-model="redactionEditor.form.description" placeholder="例如: 公网中转标准脱敏" class="field text-sm">
+                                        </label>
+                                    </div>
+
+                                    <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                                        <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink/60 px-3 py-2 text-xs text-muted">
+                                            <input autocomplete="off" type="checkbox" x-model="redactionEditor.form.skipSystem" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                            <span>跳过 system / instructions（保护固定前缀缓存）</span>
+                                        </label>
+                                        <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink/60 px-3 py-2 text-xs text-muted">
+                                            <input autocomplete="off" type="checkbox" x-model="redactionEditor.form.injectPreserveHint" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                            <span>触发可逆替换时注入保留指令（默认开启）</span>
+                                        </label>
+                                        <label class="block">
+                                            <span class="mb-1.5 block text-xs font-bold text-muted">工具参数孤儿占位符动作</span>
+                                            <select autocomplete="off" x-model="redactionEditor.form.orphanToolAction" class="field text-xs">
+                                                <option value="block">block（阻断污染调用，默认）</option>
+                                                <option value="warn">warn（告警放行）</option>
+                                            </select>
+                                        </label>
+                                        <label class="block">
+                                            <span class="mb-1.5 block text-xs font-bold text-muted">异常失败策略</span>
+                                            <select autocomplete="off" x-model="redactionEditor.form.failMode" class="field text-xs">
+                                                <option value="closed">closed（Fail-Closed，默认）</option>
+                                                <option value="open">open（异常时放行明文）</option>
+                                            </select>
+                                        </label>
+                                    </div>
+
+                                    <div class="mt-6 border-t border-line pt-5">
+                                        <div class="mb-3 flex items-center gap-1.5">
+                                            <h3 class="text-sm font-bold text-white">内置类别动作</h3>
+                                            <span class="gw-tip gw-tip-down gw-tip-right" tabindex="0" role="note">
+                                                <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                                <span class="gw-tip-body">mask 生成可逆占位符并在响应还原；redact 生成不可逆掩码；warn 只记录告警；block 直接拦截请求；off 关闭该类检测。</span>
+                                            </span>
+                                        </div>
+                                        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                                            <template x-for="cat in redactionCategoryMeta()" :key="'redaction-cat-' + cat.key">
+                                                <label class="block rounded-lg border border-line/70 bg-panel2/40 p-3">
+                                                    <span class="mb-1.5 flex items-center justify-between gap-2 text-xs font-bold text-text">
+                                                        <span x-text="cat.label"></span>
+                                                        <code class="text-[10px] font-normal text-muted" x-text="cat.key"></code>
+                                                    </span>
+                                                    <select autocomplete="off" x-model="redactionEditor.form.categories[cat.key]" class="field py-1 text-xs">
+                                                        <template x-for="opt in redactionActionOptions(true)" :key="'cat-' + cat.key + '-' + opt.value">
+                                                            <option :value="opt.value" :selected="opt.value === redactionEditor.form.categories[cat.key]" x-text="opt.label"></option>
+                                                        </template>
+                                                    </select>
+                                                </label>
+                                            </template>
+                                        </div>
+                                    </div>
+
+                                    <div class="mt-6 border-t border-line pt-5">
+                                        <div class="mb-3 flex items-center justify-between gap-2">
+                                            <div class="flex items-center gap-1.5">
+                                                <h3 class="text-sm font-bold text-white">自定义敏感词</h3>
+                                                <span class="text-xs text-muted">字面词表，支持忽略大小写与整词匹配</span>
+                                            </div>
+                                            <button type="button" @click="addRedactionCustomWord()" class="btn btn-secondary px-2 py-1 text-xs">+ 添加敏感词</button>
+                                        </div>
+                                        <p x-show="!(redactionEditor.form.customWords || []).length" class="rounded-lg border border-dashed border-line px-3 py-2 text-xs text-muted">未配置自定义敏感词</p>
+                                        <template x-for="(word, wi) in (redactionEditor.form.customWords || [])" :key="'redaction-word-' + wi">
+                                            <div class="mb-2 grid grid-cols-1 gap-2 rounded-lg border border-line/70 bg-panel2/30 p-2 sm:grid-cols-[minmax(0,1fr)_auto_auto_minmax(0,9rem)_auto] sm:items-center">
+                                                <input autocomplete="off" type="text" x-model="word.value" placeholder="敏感词文本" class="field py-1 text-xs">
+                                                <label class="flex items-center gap-1 text-[11px] text-muted"><input type="checkbox" x-model="word.ignoreCase"><span>忽略大小写</span></label>
+                                                <label class="flex items-center gap-1 text-[11px] text-muted"><input type="checkbox" x-model="word.wholeWord"><span>整词匹配</span></label>
+                                                <select autocomplete="off" x-model="word.action" class="field py-1 text-xs">
+                                                    <template x-for="opt in redactionActionOptions(false)" :key="'word-' + wi + '-' + opt.value">
+                                                        <option :value="opt.value" :selected="opt.value === word.action" x-text="opt.label"></option>
+                                                    </template>
+                                                </select>
+                                                <button type="button" @click="removeRedactionCustomWord(wi)" class="btn btn-ghost btn-ghost-danger p-1" title="删除敏感词" aria-label="删除敏感词">
+                                                    <span class="material-symbols-outlined text-[16px]">delete</span>
+                                                </button>
+                                            </div>
+                                        </template>
+                                    </div>
+
+                                    <div class="mt-6 border-t border-line pt-5">
+                                        <div class="mb-3 flex items-center justify-between gap-2">
+                                            <div class="flex items-center gap-1.5">
+                                                <h3 class="text-sm font-bold text-white">自定义前缀 / 正则规则</h3>
+                                                <span class="text-xs text-muted">规则名仅允许 A-Z、0-9、_（2–32 位），prefix 与 pattern 二选一</span>
+                                            </div>
+                                            <button type="button" @click="addRedactionCustomRule()" class="btn btn-secondary px-2 py-1 text-xs">+ 添加规则</button>
+                                        </div>
+                                        <p x-show="!(redactionEditor.form.customRules || []).length" class="rounded-lg border border-dashed border-line px-3 py-2 text-xs text-muted">未配置自定义规则</p>
+                                        <template x-for="(rule, ri) in (redactionEditor.form.customRules || [])" :key="'redaction-rule-' + ri">
+                                            <div class="mb-2 grid grid-cols-1 gap-2 rounded-lg border border-line/70 bg-panel2/30 p-2 sm:grid-cols-[minmax(0,8rem)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,9rem)_auto] sm:items-center">
+                                                <input autocomplete="off" type="text" x-model="rule.name" placeholder="规则名如 INTERNAL_TOKEN" class="field py-1 font-mono text-xs">
+                                                <input autocomplete="off" type="text" x-model="rule.prefix" placeholder="按前缀匹配（prefix）" class="field py-1 font-mono text-xs">
+                                                <input autocomplete="off" type="text" x-model="rule.pattern" placeholder="或 RE2 正则（pattern）" class="field py-1 font-mono text-xs">
+                                                <select autocomplete="off" x-model="rule.action" class="field py-1 text-xs">
+                                                    <template x-for="opt in redactionActionOptions(false)" :key="'rule-' + ri + '-' + opt.value">
+                                                        <option :value="opt.value" :selected="opt.value === rule.action" x-text="opt.label"></option>
+                                                    </template>
+                                                </select>
+                                                <button type="button" @click="removeRedactionCustomRule(ri)" class="btn btn-ghost btn-ghost-danger p-1" title="删除规则" aria-label="删除规则">
+                                                    <span class="material-symbols-outlined text-[16px]">delete</span>
+                                                </button>
+                                            </div>
+                                        </template>
+                                    </div>
+
+                                    <div class="mt-6 border-t border-line pt-5">
+                                        <div class="mb-3 flex items-center justify-between gap-2">
+                                            <div class="flex items-center gap-1.5">
+                                                <h3 class="text-sm font-bold text-white">白名单（neverMask）</h3>
+                                                <span class="text-xs text-muted">命中字面量或正则后豁免一切检测</span>
+                                            </div>
+                                            <button type="button" @click="addRedactionNeverMask()" class="btn btn-secondary px-2 py-1 text-xs">+ 添加白名单</button>
+                                        </div>
+                                        <p x-show="!(redactionEditor.form.neverMask || []).length" class="rounded-lg border border-dashed border-line px-3 py-2 text-xs text-muted">未配置白名单</p>
+                                        <template x-for="(entry, ni) in (redactionEditor.form.neverMask || [])" :key="'redaction-never-' + ni">
+                                            <div class="mb-2 grid grid-cols-1 gap-2 rounded-lg border border-line/70 bg-panel2/30 p-2 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-center">
+                                                <input autocomplete="off" type="text" x-model="entry.value" placeholder="字面量或 RE2 正则" class="field py-1 font-mono text-xs">
+                                                <label class="flex items-center gap-1 text-[11px] text-muted"><input type="checkbox" x-model="entry.isRegex"><span>按正则匹配</span></label>
+                                                <button type="button" @click="removeRedactionNeverMask(ni)" class="btn btn-ghost btn-ghost-danger p-1" title="删除白名单" aria-label="删除白名单">
+                                                    <span class="material-symbols-outlined text-[16px]">delete</span>
+                                                </button>
+                                            </div>
+                                        </template>
+                                    </div>
+
+                                    <div class="mt-6 border-t border-line pt-5">
+                                        <div class="mb-3 flex items-center gap-2">
+                                            <h3 class="text-sm font-bold text-white">Layer 2 语义模型（可选）</h3>
+                                            <label class="flex items-center gap-1.5 text-xs text-muted">
+                                                <input type="checkbox" x-model="redactionEditor.form.semantic.enabled" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                                <span>启用语义检测增强</span>
+                                            </label>
+                                        </div>
+                                        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                                            <label class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">后端模式</span>
+                                                <select autocomplete="off" x-model="redactionEditor.form.semantic.mode" :disabled="!redactionEditor.form.semantic.enabled" class="field text-xs disabled:opacity-50">
+                                                    <option value="ner_http">ner_http（本地 NER HTTP 服务）</option>
+                                                    <option value="provider">provider（复用本地 Provider）</option>
+                                                </select>
+                                            </label>
+                                            <label x-show="redactionEditor.form.semantic.mode === 'ner_http'" class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">NER 端点 URL</span>
+                                                <input autocomplete="off" type="text" x-model="redactionEditor.form.semantic.endpoint" :disabled="!redactionEditor.form.semantic.enabled" placeholder="http://127.0.0.1:5001/analyze" class="field font-mono text-xs disabled:opacity-50">
+                                            </label>
+                                            <label x-show="redactionEditor.form.semantic.mode === 'provider'" class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">语义模型 Provider</span>
+                                                <select autocomplete="off" x-model="redactionEditor.form.semantic.provider" :disabled="!redactionEditor.form.semantic.enabled" class="field text-xs disabled:opacity-50">
+                                                    <option value="">请选择 Provider</option>
+                                                    <template x-for="name in redactionProviderNames()" :key="'sem-provider-' + name">
+                                                        <option :value="name" :selected="name === redactionEditor.form.semantic.provider" x-text="redactionProviderOptionLabel(name)"></option>
+                                                    </template>
+                                                </select>
+                                            </label>
+                                            <label x-show="redactionEditor.form.semantic.mode === 'provider'" class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">语义模型名</span>
+                                                <input autocomplete="off" type="text" x-model="redactionEditor.form.semantic.model" :disabled="!redactionEditor.form.semantic.enabled" placeholder="例如: qwen2.5:7b" class="field font-mono text-xs disabled:opacity-50">
+                                            </label>
+                                            <label class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">超时（毫秒）</span>
+                                                <input autocomplete="off" type="number" min="500" max="30000" step="100" x-model.number="redactionEditor.form.semantic.timeoutMs" :disabled="!redactionEditor.form.semantic.enabled" placeholder="默认 4000" class="field text-xs disabled:opacity-50">
+                                            </label>
+                                            <label class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">置信度阈值 minScore</span>
+                                                <input autocomplete="off" type="number" min="0.1" max="1" step="0.05" x-model.number="redactionEditor.form.semantic.minScore" :disabled="!redactionEditor.form.semantic.enabled" placeholder="默认 0.75" class="field text-xs disabled:opacity-50">
+                                            </label>
+                                        </div>
+                                        <div class="mt-3 flex flex-wrap items-center gap-4 text-xs text-muted">
+                                            <label class="flex items-center gap-1.5">
+                                                <input type="checkbox" x-model="redactionEditor.form.semantic.allowRemoteEndpoint" :disabled="!redactionEditor.form.semantic.enabled" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                                <span>允许公网/远端语义端点（防二次泄露，默认仅回环/内网）</span>
+                                            </label>
+                                            <label class="flex items-center gap-1.5">
+                                                <input type="checkbox" x-model="redactionEditor.form.semantic.fallbackToRules" :disabled="!redactionEditor.form.semantic.enabled" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                                <span>语义失败时降级仅走规则层</span>
+                                            </label>
+                                        </div>
+                                    </div>
+
+                                    <div class="mt-6 border-t border-line pt-5">
+                                        <div class="mb-3 flex items-center gap-2">
+                                            <h3 class="text-sm font-bold text-white">敏感请求本地分流（可选）</h3>
+                                            <label class="flex items-center gap-1.5 text-xs text-muted">
+                                                <input type="checkbox" x-model="redactionEditor.form.reroute.enabled" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                                <span>命中敏感信息时转发到本地受信任目标（失败严格阻断，绝不回退公网）</span>
+                                            </label>
+                                        </div>
+                                        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                                            <label class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">本地分流 Provider</span>
+                                                <select autocomplete="off" x-model="redactionEditor.form.reroute.provider" :disabled="!redactionEditor.form.reroute.enabled" class="field text-xs disabled:opacity-50">
+                                                    <option value="">请选择 Provider</option>
+                                                    <template x-for="name in redactionProviderNames()" :key="'reroute-provider-' + name">
+                                                        <option :value="name" :selected="name === redactionEditor.form.reroute.provider" x-text="redactionProviderOptionLabel(name)"></option>
+                                                    </template>
+                                                </select>
+                                            </label>
+                                            <label class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">本地分流模型名</span>
+                                                <input autocomplete="off" type="text" x-model="redactionEditor.form.reroute.model" :disabled="!redactionEditor.form.reroute.enabled" placeholder="例如: qwen2.5-coder:32b" class="field font-mono text-xs disabled:opacity-50">
+                                            </label>
+                                            <label class="flex items-center gap-1.5 self-end pb-2 text-xs text-muted">
+                                                <input type="checkbox" x-model="redactionEditor.form.reroute.allowRemoteProvider" :disabled="!redactionEditor.form.reroute.enabled" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                                <span>允许指向公网 Provider（默认仅本地/内网）</span>
+                                            </label>
+                                        </div>
+                                    </div>
+                                </section>
+                            </template>
+
+                            <section x-show="activeTab === 'redaction'" x-cloak class="glass rounded-xl p-4 sm:p-5" data-testid="redaction-sandbox">
+                                <div class="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
+                                    <div class="flex flex-wrap items-center gap-2.5">
+                                        <h2 class="text-base font-bold text-white sm:text-lg">试跑沙箱（Try it）</h2>
+                                        <span class="gw-tip gw-tip-down gw-tip-right" tabindex="0" role="note">
+                                            <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                            <span class="gw-tip-body">无状态试跑：输入文本不落盘、不写入请求日志、不污染全局还原表。可测试服务端已保存策略，或直接把当前策略草稿作为 inlinePolicy 试跑。</span>
+                                        </span>
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                                    <label class="block">
+                                        <span class="mb-1.5 block text-xs font-bold text-muted">待检测文本</span>
+                                        <textarea autocomplete="off" spellcheck="false" rows="7" x-model="redactionSandbox.text" placeholder="粘贴任意文本，例如包含 API Key、邮箱、内网 IP 或自定义敏感词的请求片段" class="field font-mono text-xs"></textarea>
+                                    </label>
+                                    <div class="space-y-4">
+                                        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                                            <label class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">策略来源</span>
+                                                <select autocomplete="off" x-model="redactionSandbox.source" class="field text-xs">
+                                                    <option value="saved">服务端已保存策略（policy）</option>
+                                                    <option value="draft">当前策略草稿（inlinePolicy）</option>
+                                                </select>
+                                            </label>
+                                            <label x-show="redactionSandbox.source === 'saved'" class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">已保存策略</span>
+                                                <select autocomplete="off" x-model="redactionSandbox.policy" class="field text-xs">
+                                                    <option value="">自动选择首个已保存策略</option>
+                                                    <template x-for="name in redactionSavedPolicyNames()" :key="'sandbox-saved-' + name">
+                                                        <option :value="name" :selected="name === redactionSandbox.policy" x-text="name"></option>
+                                                    </template>
+                                                </select>
+                                            </label>
+                                            <label x-show="redactionSandbox.source === 'draft'" x-cloak class="block">
+                                                <span class="mb-1.5 block text-xs font-bold text-muted">草稿策略</span>
+                                                <select autocomplete="off" x-model="redactionSandbox.draftPolicy" class="field text-xs">
+                                                    <option value="">自动（优先编辑器中的策略）</option>
+                                                    <option value="editor" x-text="redactionEditor.open && redactionEditor.form ? '当前编辑：' + (redactionEditor.name || '未命名策略') : '当前编辑策略（未打开编辑器）'"></option>
+                                                    <template x-for="name in redactionPolicyNames()" :key="'sandbox-draft-' + name">
+                                                        <option :value="name" :selected="name === redactionSandbox.draftPolicy" x-text="'草稿：' + name"></option>
+                                                    </template>
+                                                </select>
+                                            </label>
+                                        </div>
+                                        <div class="flex flex-wrap items-center justify-between gap-3">
+                                            <label class="flex items-center gap-1.5 text-xs text-muted">
+                                                <input type="checkbox" x-model="redactionSandbox.runSemantic" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                                <span>同时调用 Layer 2 语义检测</span>
+                                            </label>
+                                            <button type="button" @click="runRedactionSandbox()" :disabled="redactionSandbox.running" data-testid="redaction-sandbox-run" class="btn btn-primary text-xs disabled:opacity-50">
+                                                <span class="material-symbols-outlined" :class="redactionSandbox.running && 'gw-spin'" x-text="redactionSandbox.running ? 'progress_activity' : 'bolt'"></span>
+                                                <span x-text="redactionSandbox.running ? '试跑中…' : '试跑'"></span>
+                                            </button>
+                                        </div>
+                                        <p x-show="redactionSandbox.error" x-cloak role="alert" class="break-words rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-rose-100" x-text="redactionSandbox.error"></p>
+                                    </div>
+                                </div>
+
+                                <template x-if="redactionSandbox.result">
+                                    <div class="mt-5 space-y-4 border-t border-line pt-5" data-testid="redaction-sandbox-result">
+                                        <div class="flex flex-wrap items-center gap-2 text-xs">
+                                            <span class="tag" :class="redactionSandbox.result.blocked ? 'border-danger/35 bg-danger/10 text-rose-100' : (redactionSandbox.result.restoreExactMatch ? 'border-good/35 bg-good/10 text-emerald-100' : 'border-warn/35 bg-warn/10 text-amber-100')"
+                                                  x-text="redactionSandbox.result.blocked ? '命中阻断策略' : (redactionSandbox.result.restoreExactMatch ? '可逆还原精确一致' : '模拟还原未完全还原')"></span>
+                                            <span x-show="redactionSandbox.result.blockedReason" class="chip border-danger/30 bg-danger/10 text-rose-100" x-text="'阻断类别：' + redactionSandbox.result.blockedReason"></span>
+                                            <span class="chip bg-white/[.05] text-muted" x-text="'命中 ' + ((redactionSandbox.result.matches || []).length) + ' 处'"></span>
+                                            <span class="chip bg-white/[.05] text-muted" x-text="'耗时 ' + (redactionSandbox.result.durationMs ?? 0) + ' ms'"></span>
+                                        </div>
+                                        <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                                            <div class="min-w-0 rounded-lg border border-line bg-ink/70 p-3">
+                                                <div class="mb-1.5 text-xs font-bold text-cyan">脱敏后文本</div>
+                                                <pre class="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-text" x-text="redactionSandbox.result.redactedText || '（空）'"></pre>
+                                            </div>
+                                            <div class="min-w-0 rounded-lg border border-line bg-ink/70 p-3">
+                                                <div class="mb-1.5 text-xs font-bold text-good">模拟还原后文本</div>
+                                                <pre class="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-text" x-text="redactionSandbox.result.restoredText || '（空）'"></pre>
+                                            </div>
+                                        </div>
+                                        <div class="overflow-x-auto rounded-lg border border-line bg-panel2/40">
+                                            <table class="w-full min-w-[720px] text-left text-xs">
+                                                <thead class="text-muted">
+                                                    <tr>
+                                                        <th class="whitespace-nowrap px-3 py-2">类别</th>
+                                                        <th class="whitespace-nowrap px-3 py-2">动作</th>
+                                                        <th class="whitespace-nowrap px-3 py-2">占位符</th>
+                                                        <th class="whitespace-nowrap px-3 py-2">安全预览</th>
+                                                        <th class="whitespace-nowrap px-3 py-2">来源</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody class="divide-y divide-line">
+                                                    <template x-for="(match, mi) in (redactionSandbox.result.matches || [])" :key="'sandbox-match-' + mi">
+                                                        <tr>
+                                                            <td class="whitespace-nowrap px-3 py-2 font-mono text-cyan" x-text="match.kind"></td>
+                                                            <td class="whitespace-nowrap px-3 py-2" x-text="redactionActionLabel(match.action)"></td>
+                                                            <td class="break-all px-3 py-2 font-mono text-text" x-text="match.placeholder || '—'"></td>
+                                                            <td class="break-all px-3 py-2 font-mono text-muted" x-text="match.preview || '—'"></td>
+                                                            <td class="break-all px-3 py-2 font-mono text-muted" x-text="match.source || '—'"></td>
+                                                        </tr>
+                                                    </template>
+                                                    <tr x-show="!(redactionSandbox.result.matches || []).length">
+                                                        <td colspan="5" class="px-3 py-6 text-center text-muted">未命中任何敏感信息</td>
+                                                    </tr>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </template>
+                            </section>
+
                             <details x-show="activeTab === 'settings'" @toggle="$refs.globalUpstreamExtrasChevron.style.transform = $el.open ? 'rotate(180deg)' : 'rotate(0deg)'" class="glass rounded-lg p-4 sm:p-5" data-testid="global-upstream-extras">
                                 <summary class="flex cursor-pointer list-none items-start justify-between gap-3">
                                     <div class="min-w-0">
@@ -2364,6 +2809,67 @@
                         </article>
                     </div>
 
+                    <!-- 隐私脱敏聚合摘要：/api/metrics 的 redaction 块，零明文计数。 -->
+                    <section class="glass rounded-lg p-4" data-testid="monitor-redaction-card">
+                        <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="material-symbols-outlined text-cyan">health_and_safety</span>
+                                <h2 class="text-lg font-bold text-white">隐私脱敏</h2>
+                                <span class="tag" :class="redactionMetrics().enabled ? 'border-good/35 bg-good/10 text-emerald-100' : 'bg-white/[.05] text-muted'"
+                                      x-text="redactionMetricStatusText()"></span>
+                                <span class="gw-tip gw-tip-down gw-tip-right" tabindex="0" role="note">
+                                    <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                    <span class="gw-tip-body">累计计数只统计非调试请求；还原表条目数为进程内兜底表实时值。所有指标只含计数与类别名，绝不包含敏感原值。</span>
+                                </span>
+                            </div>
+                            <span class="text-xs text-muted" x-text="'还原表 ' + redactionMetrics().vaultEntries + ' 条'"></span>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+                            <div class="rounded-lg border border-line/70 bg-panel2/40 p-3">
+                                <div class="text-xs text-muted">已脱敏请求</div>
+                                <div class="mt-1 font-mono text-lg font-bold text-white" x-text="redactionMetrics().requestsApplied"></div>
+                            </div>
+                            <div class="rounded-lg border border-line/70 bg-panel2/40 p-3">
+                                <div class="text-xs text-muted">命中总数</div>
+                                <div class="mt-1 font-mono text-lg font-bold text-cyan" x-text="redactionMetrics().totalHits"></div>
+                            </div>
+                            <div class="rounded-lg border border-line/70 bg-panel2/40 p-3">
+                                <div class="text-xs text-muted">已还原</div>
+                                <div class="mt-1 font-mono text-lg font-bold text-good" x-text="redactionMetrics().totalRestored"></div>
+                            </div>
+                            <div class="rounded-lg border border-line/70 bg-panel2/40 p-3">
+                                <div class="text-xs text-muted">孤儿阻断 / 告警</div>
+                                <div class="mt-1 font-mono text-lg font-bold text-warn">
+                                    <span x-text="redactionMetrics().orphanBlocked"></span>
+                                    <span class="text-muted"> / </span>
+                                    <span x-text="redactionMetrics().orphanWarned"></span>
+                                </div>
+                            </div>
+                            <div class="rounded-lg border border-line/70 bg-panel2/40 p-3">
+                                <div class="text-xs text-muted">请求阻断 / Fail-Closed</div>
+                                <div class="mt-1 font-mono text-lg font-bold text-danger">
+                                    <span x-text="redactionMetrics().requestsBlocked"></span>
+                                    <span class="text-muted"> / </span>
+                                    <span x-text="redactionMetrics().failClosedErrors"></span>
+                                </div>
+                            </div>
+                            <div class="rounded-lg border border-line/70 bg-panel2/40 p-3">
+                                <div class="text-xs text-muted">本地分流</div>
+                                <div class="mt-1 font-mono text-lg font-bold text-violet" x-text="redactionMetrics().requestsRerouted"></div>
+                            </div>
+                        </div>
+                        <div class="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span class="text-muted">分类命中：</span>
+                            <template x-for="row in redactionKindRows()" :key="'redaction-kind-' + row.kind">
+                                <span class="chip bg-white/[.05] px-2 text-text">
+                                    <span class="font-mono text-cyan" x-text="row.kind"></span>
+                                    <span class="font-mono" x-text="'×' + row.count"></span>
+                                </span>
+                            </template>
+                            <span x-show="redactionKindRows().length === 0" class="text-muted">暂无命中</span>
+                        </div>
+                    </section>
+
                     <div class="grid grid-cols-1 gap-5 xl:grid-cols-4">
                         <!-- Provider 运行状态为主视觉占 3/4；右侧 1/4 放运行时状态 + 状态码分布 + 配置健康，三块按内容自然高度。
                              桌面端 Provider 面板用 contain: size，不向网格行贡献高度：行高由右栏决定，
@@ -3033,6 +3539,11 @@
                                                   :title="log.visionModel ? '视觉模型: ' + log.visionModel : ''"></span>
                                             <span x-show="log.debug" x-cloak class="tag mt-1 w-fit bg-cyan2/10 text-cyan"
                                                   x-text="'调试' + (log.debugMode ? ' · ' + debugModeLabel(log.debugMode) : '')"></span>
+                                            <!-- 脱敏徽标只显示枚举与计数，零明文；完整摘要展开详情查看。 -->
+                                            <span x-show="log.redaction" x-cloak class="tag mt-1 w-fit"
+                                                  :class="logRedactionBadgeClass(log)"
+                                                  :title="logRedactionSummaryText(log)"
+                                                  x-text="logRedactionBadge(log)"></span>
                                         </td>
                                         <!-- Provider 列只留 provider 名：上游目标模型已并入模型列的 modelTrail，
                                              避免把同一次映射拆到两列去拼。该 provider 把请求打到了 modelTrail
@@ -3251,6 +3762,51 @@
                                                         </template>
                                                     </tbody>
                                                 </table>
+                                            </div>
+                                            <div x-show="log.redaction" x-cloak class="mt-4 rounded-lg border border-cyan2/25 bg-cyan2/5 px-3 py-2">
+                                                <div class="flex flex-wrap items-center gap-2">
+                                                    <span class="text-xs font-bold text-cyan">隐私脱敏摘要</span>
+                                                    <span class="tag" :class="logRedactionBadgeClass(log)" x-text="logRedactionBadge(log)"></span>
+                                                    <span class="text-[11px] text-muted" x-text="'耗时 ' + (log.redaction?.durationMs || 0) + ' ms'"></span>
+                                                </div>
+                                                <dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                                                    <div>
+                                                        <dt class="text-muted">策略</dt>
+                                                        <dd class="mt-0.5 break-all font-mono text-text" x-text="log.redaction?.policy || '（未记录）'"></dd>
+                                                    </div>
+                                                    <div>
+                                                        <dt class="text-muted">命中 / 已还原</dt>
+                                                        <dd class="mt-0.5 font-mono text-text" x-text="(log.redaction?.hitCount || 0) + ' / ' + (log.redaction?.restoredCount || 0)"></dd>
+                                                    </div>
+                                                    <div>
+                                                        <dt class="text-muted">分类计数</dt>
+                                                        <dd class="mt-0.5 break-all font-mono text-text" x-text="logRedactionKindText(log)"></dd>
+                                                    </div>
+                                                    <div>
+                                                        <dt class="text-muted">状态</dt>
+                                                        <dd class="mt-0.5 text-text" x-text="logRedactionStateText(log)"></dd>
+                                                    </div>
+                                                    <div x-show="Number(log.redaction?.orphanCount || 0) > 0">
+                                                        <dt class="text-muted">孤儿占位符</dt>
+                                                        <dd class="mt-0.5 font-mono text-warn" x-text="(log.redaction?.orphanCount || 0) + ' · ' + (log.redaction?.orphanAction === 'warn' ? '告警放行' : '阻断')"></dd>
+                                                    </div>
+                                                    <div x-show="log.redaction?.blocked">
+                                                        <dt class="text-muted">请求阻断</dt>
+                                                        <dd class="mt-0.5 text-rose-100">已阻断（未发往上游）</dd>
+                                                    </div>
+                                                    <div x-show="log.redaction?.reroutedTo">
+                                                        <dt class="text-muted">本地分流目标</dt>
+                                                        <dd class="mt-0.5 break-all font-mono text-violet" x-text="log.redaction?.reroutedTo"></dd>
+                                                    </div>
+                                                    <div x-show="log.redaction?.layer2Used">
+                                                        <dt class="text-muted">Layer 2 语义</dt>
+                                                        <dd class="mt-0.5 text-cyan">已使用</dd>
+                                                    </div>
+                                                    <div x-show="log.redaction?.failClosed">
+                                                        <dt class="text-muted">异常策略</dt>
+                                                        <dd class="mt-0.5 text-rose-100">Fail-Closed 阻断</dd>
+                                                    </div>
+                                                </dl>
                                             </div>
                                             <div x-show="hasLogValue(log.error)" class="mt-3 rounded-lg border border-danger/25 bg-danger/5 px-3 py-2">
                                                 <div class="text-xs text-muted">错误全文</div>
@@ -4026,6 +4582,34 @@
                                 </template>
                             </div>
                         </section>
+                        <section class="mt-6 border-t border-line pt-5" data-testid="provider-redaction">
+                            <div class="mb-3 flex items-center gap-1.5">
+                                <h4 class="text-sm font-semibold text-white">隐私脱敏</h4>
+                                <span class="gw-tip gw-tip-right" tabindex="0" role="note">
+                                    <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                    <span class="gw-tip-body">该 Provider 的脱敏策略绑定；候选 Route / Target 可继续覆盖。继承时沿用路由级，再回落到全局默认策略。</span>
+                                </span>
+                            </div>
+                            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                                <label class="block">
+                                    <span class="mb-1.5 block text-xs font-bold text-muted">绑定模式</span>
+                                    <select autocomplete="off" x-model="providerForm.redaction.mode" class="field text-sm" aria-label="Provider 脱敏绑定模式">
+                                        <option value="">继承上层 / 默认策略</option>
+                                        <option value="off">显式关闭（该 Provider 不脱敏）</option>
+                                        <option value="policy">指定命名策略</option>
+                                    </select>
+                                </label>
+                                <label x-show="providerForm.redaction.mode === 'policy'" class="block">
+                                    <span class="mb-1.5 block text-xs font-bold text-muted">脱敏策略</span>
+                                    <select autocomplete="off" x-model="providerForm.redaction.policy" class="field text-sm" aria-label="Provider 脱敏策略">
+                                        <option value="">请选择策略</option>
+                                        <template x-for="name in redactionPolicySelectOptions(providerForm.redaction.policy)" :key="'provider-policy-' + name">
+                                            <option :value="name" :selected="name === providerForm.redaction.policy" x-text="name"></option>
+                                        </template>
+                                    </select>
+                                </label>
+                            </div>
+                        </section>
                     </div>
                 </div>
             </div>
@@ -4117,6 +4701,35 @@
                                 <span class="mb-1.5 block text-xs font-bold text-muted">匹配模式</span>
                                 <input autocomplete="off" type="text" x-model="routeForm.match" placeholder="例如: claude-* 或 gpt-4" class="field font-mono">
                             </label>
+                        </section>
+
+                        <section class="mt-4 rounded-xl border border-line bg-panel2/40 p-3" data-testid="route-redaction">
+                            <div class="mb-2 flex items-center gap-1.5">
+                                <h4 class="text-sm font-semibold text-white">隐私脱敏（路由级）</h4>
+                                <span class="gw-tip gw-tip-right" tabindex="0" role="note">
+                                    <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                    <span class="gw-tip-body">路由级绑定在 Provider 之上、候选 Target 之下；继承时沿用 Provider 绑定，再回落到全局默认策略。</span>
+                                </span>
+                            </div>
+                            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <label class="block">
+                                    <span class="mb-1 block text-xs text-muted">绑定模式</span>
+                                    <select autocomplete="off" x-model="routeForm.redaction.mode" class="field py-1 text-xs" aria-label="路由脱敏绑定模式">
+                                        <option value="">继承 Provider / 默认策略</option>
+                                        <option value="off">显式关闭（该路由不脱敏）</option>
+                                        <option value="policy">指定命名策略</option>
+                                    </select>
+                                </label>
+                                <label x-show="routeForm.redaction.mode === 'policy'" class="block">
+                                    <span class="mb-1 block text-xs text-muted">脱敏策略</span>
+                                    <select autocomplete="off" x-model="routeForm.redaction.policy" class="field py-1 text-xs" aria-label="路由脱敏策略">
+                                        <option value="">请选择策略</option>
+                                        <template x-for="name in redactionPolicySelectOptions(routeForm.redaction.policy)" :key="'route-policy-' + name">
+                                            <option :value="name" :selected="name === routeForm.redaction.policy" x-text="name"></option>
+                                        </template>
+                                    </select>
+                                </label>
+                            </div>
                         </section>
 
                         <!-- 目标候选区：结构重构为卡片流与直观的策略选择器 -->
@@ -4278,6 +4891,9 @@
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
                                         <p x-show="target.mergeToolAdditions === true" x-cloak><span class="tag bg-white/[.05] text-muted">合并工具</span> 将消息内 tool_addition 合并进顶层 tools 并移除对应块</p>
                                         <p x-show="target.maxReasoningEffort" x-cloak><span class="tag bg-white/[.05] font-mono text-muted" x-text="'≤' + target.maxReasoningEffort"></span> 思考强度上限（仅向下裁剪）</p>
+                                        <p x-show="target.redaction?.mode" x-cloak>
+                                            脱敏：<span class="text-cyan" x-text="redactionBindingSummary(target.redaction)"></span>
+                                        </p>
                                         <p>
                                             超时：<span class="text-cyan" x-text="timeoutModeInfo(target).summary"></span>
                                             <span class="mx-1 text-line">·</span>
@@ -4435,6 +5051,42 @@
                                                     </button>
                                                 </div>
                                             </template>
+                                        </div>
+
+                                        <!-- 候选级脱敏绑定：target > route > provider -->
+                                        <div class="mt-3 border-t border-line/40 pt-2.5" data-testid="route-target-redaction">
+                                            <div class="mb-1.5 flex items-center gap-1.5">
+                                                <span class="text-[11px] font-bold text-muted">隐私脱敏绑定（候选级）</span>
+                                                <span class="gw-tip gw-tip-down gw-tip-right" tabindex="0" role="note">
+                                                    <span class="gw-tip-icon" aria-hidden="true">i</span>
+                                                    <span class="gw-tip-body">优先级 target &gt; route &gt; provider；继承时沿用路由级绑定，再回落到 Provider 绑定与全局默认策略。</span>
+                                                </span>
+                                            </div>
+                                            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                                                <label :for="'route-target-redaction-mode-' + ti" class="block">
+                                                    <span class="mb-1 block text-[11px] text-muted">绑定模式</span>
+                                                    <select autocomplete="off" :id="'route-target-redaction-mode-' + ti"
+                                                            :data-testid="'route-target-redaction-mode-' + ti"
+                                                            :aria-label="'候选 ' + (ti + 1) + ' 脱敏绑定模式'"
+                                                            x-model="target.redaction.mode" class="field py-1 text-xs">
+                                                        <option value="">继承路由 / Provider</option>
+                                                        <option value="off">显式关闭（该候选不脱敏）</option>
+                                                        <option value="policy">指定命名策略</option>
+                                                    </select>
+                                                </label>
+                                                <label x-show="target.redaction.mode === 'policy'" :for="'route-target-redaction-policy-' + ti" class="block">
+                                                    <span class="mb-1 block text-[11px] text-muted">脱敏策略</span>
+                                                    <select autocomplete="off" :id="'route-target-redaction-policy-' + ti"
+                                                            :data-testid="'route-target-redaction-policy-' + ti"
+                                                            :aria-label="'候选 ' + (ti + 1) + ' 脱敏策略'"
+                                                            x-model="target.redaction.policy" class="field py-1 text-xs">
+                                                        <option value="">请选择策略</option>
+                                                        <template x-for="name in redactionPolicySelectOptions(target.redaction.policy)" :key="'target-policy-' + ti + '-' + name">
+                                                            <option :value="name" :selected="name === target.redaction.policy" x-text="name"></option>
+                                                        </template>
+                                                    </select>
+                                                </label>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>

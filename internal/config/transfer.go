@@ -474,6 +474,7 @@ func PlanTransfer(current *Config, content []byte, options TransferOptions, acco
 	if plan.Summary.Providers.Overwrite+plan.Summary.Providers.Delete+plan.Summary.Routes.Overwrite+plan.Summary.Routes.Delete > 0 {
 		plan.Warnings = append(plan.Warnings, TransferIssue{Code: "manual_backup_recommended", Message: "覆盖或替换前，建议先手动导出当前配置备份"})
 	}
+	plan.addMissingRedactionPolicyWarnings(candidate)
 	if len(plan.Blockers) == 0 {
 		if err := validate(candidate); err != nil {
 			plan.Blockers = append(plan.Blockers, TransferIssue{Code: "final_config_invalid", Message: "完整目标配置未通过校验，请检查所选配置及依赖"})
@@ -517,6 +518,50 @@ func (plan *TransferPlan) addRouteChange(index int, targetIndex *int, action str
 	}
 	plan.Changes.Routes = append(plan.Changes.Routes, TransferRouteChange{SourceIndex: intPtr(index), TargetIndex: targetIndex, Match: after.Match, Action: action, ChangedFields: fields, ProviderDependencies: transferDependencies(after)})
 	plan.Summary.Routes.count(action)
+}
+
+// addMissingRedactionPolicyWarnings 检查导入后的 Provider / Route / Target 脱敏绑定
+// 是否引用了目标实例中不存在的命名策略；缺失时给出明确告警，不静默失效。
+// 最终配置校验还会因引用不存在而阻断应用，用户需先在目标实例创建策略或调整绑定。
+func (plan *TransferPlan) addMissingRedactionPolicyWarnings(candidate *Config) {
+	missing := func(binding *RedactionBinding) (string, bool) {
+		if binding == nil || binding.Mode != RedactionModePolicy {
+			return "", false
+		}
+		if _, ok := candidate.Redaction.Policies[binding.Policy]; ok {
+			return "", false
+		}
+		return binding.Policy, true
+	}
+	warn := func(policy string, issue TransferIssue) {
+		issue.Code = "missing_redaction_policy"
+		issue.Message = fmt.Sprintf("导入的脱敏策略引用 %q 在目标实例中不存在；请先创建该策略或调整绑定", policy)
+		plan.Warnings = append(plan.Warnings, issue)
+	}
+	for _, name := range transferProviderNames(candidate.Providers) {
+		provider := candidate.Providers[name]
+		if provider == nil {
+			continue
+		}
+		if policy, ok := missing(provider.Redaction); ok {
+			warn(policy, TransferIssue{Provider: name, Field: "redaction.policy"})
+		}
+	}
+	for index := range candidate.Routes {
+		route := &candidate.Routes[index]
+		if policy, ok := missing(route.Redaction); ok {
+			warn(policy, TransferIssue{RouteIndex: intPtr(index), Field: "redaction.policy"})
+		}
+		for targetIndex := range route.Targets {
+			if policy, ok := missing(route.Targets[targetIndex].Redaction); ok {
+				warn(policy, TransferIssue{
+					Provider:   route.Targets[targetIndex].Provider,
+					RouteIndex: intPtr(index),
+					Field:      fmt.Sprintf("targets[%d].redaction.policy", targetIndex),
+				})
+			}
+		}
+	}
 }
 
 func decodeTransfer(content []byte) (*transferDocument, error) {

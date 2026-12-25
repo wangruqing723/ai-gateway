@@ -101,8 +101,10 @@ type debugResponseChunk struct {
 }
 
 type debugDone struct {
-	Log     metrics.RequestLog `json:"log"`
-	Aborted bool               `json:"aborted"`
+	Log metrics.RequestLog `json:"log"`
+	// Redaction 回显本次调试请求的脱敏摘要（零明文），与 Log.Redaction 同源。
+	Redaction *metrics.RedactionSummary `json:"redaction,omitempty"`
+	Aborted   bool                      `json:"aborted"`
 }
 
 // debugEnvelopeWriter 把链路的普通 HTTP 响应封装为调试 SSE 事件。
@@ -437,7 +439,9 @@ func (s *server) handleDebugRun(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = stream.Finish()
 	if record != nil {
-		_ = stream.WriteEvent(debugDoneEvent, debugDone{Log: *record, Aborted: r.Context().Err() != nil})
+		done := debugDone{Log: *record, Aborted: r.Context().Err() != nil}
+		done.Redaction = record.Redaction.Clone()
+		_ = stream.WriteEvent(debugDoneEvent, done)
 	}
 }
 
@@ -731,6 +735,7 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 		contextBudget = budget
 	}
 
+	redactionState := &candidateRedactionState{}
 	for {
 		var ticket *keypool.Ticket
 		var retryAt time.Time
@@ -899,7 +904,18 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 			reqLog:                   &reqLog,
 			detail:                   &detail,
 			diagnostic:               true,
+			redactionState:           redactionState,
+			providerOnlyDebug:        true,
 		})
+		if lastOutcome.redactionTerminal {
+			if lastOutcome.trail != "" {
+				trail.Add(lastOutcome.trail)
+			}
+			if trail.Len() > 0 {
+				reqLog.AttemptTrail = trail.String()
+			}
+			return
+		}
 		accountSwitched := false
 		if isOAuth {
 			switch {

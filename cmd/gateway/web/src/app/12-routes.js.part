@@ -114,6 +114,8 @@
                         maxTokens: null,
                         contextWindow: null,
                         localRetry: { mode: '', maxRetries: null, intervalMs: null },
+                        // 路由级脱敏绑定：候选未覆盖时生效。
+                        redaction: { mode: '', policy: '' },
                         extraBody: [],
                         enableVision: false,
                         visionProvider: defaultProvider,
@@ -130,7 +132,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true, t.redaction)),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -139,6 +141,7 @@
                         maxTokens: route.maxTokens ?? null,
                         contextWindow: route.contextWindow ?? null,
                         localRetry: this.localRetryForm(route.localRetry, true),
+                        redaction: this.normalizeRedactionBindingForm(route.redaction),
                         extraBody: this.bodyToRows(route.extraBody),
                         enableVision: !!route.vision,
                         visionProvider: route.vision?.provider || '',
@@ -162,13 +165,14 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true, t.redaction)),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
                         maxTokens: route.maxTokens ?? null,
                         contextWindow: route.contextWindow ?? null,
                         localRetry: this.localRetryForm(route.localRetry, true),
+                        redaction: this.normalizeRedactionBindingForm(route.redaction),
                         extraBody: this.bodyToRows(route.extraBody),
                         enableVision: !!route.vision,
                         visionProvider: route.vision?.provider || '',
@@ -190,9 +194,9 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false, maxReasoningEffort = '', mergeToolAdditions = false) {
+                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false, maxReasoningEffort = '', mergeToolAdditions = false, redaction = null) {
                     const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, mergeToolAdditions: mergeToolAdditions === true, maxReasoningEffort: maxReasoningEffort || '', format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, mergeToolAdditions: mergeToolAdditions === true, maxReasoningEffort: maxReasoningEffort || '', format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, redaction: this.normalizeRedactionBindingForm(redaction), extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -321,6 +325,7 @@
                     if (t.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(t.localRetry)) n++;
                     if ((t.extraBody || []).some((r) => (r?.key || '').trim())) n++;
+                    if (t.redaction?.mode) n++;
                     return n;
                 },
 
@@ -669,6 +674,9 @@
                         // 候选级 extraBody：空表格折回 undefined，不落盘噪音。
                         const extraBody = this.rowsToBody(t.extraBody);
                         if (extraBody) out.extraBody = extraBody;
+                        // 候选级脱敏绑定：继承时省略，不写空 redaction 对象。
+                        const targetRedaction = this.redactionBindingPayload(t.redaction);
+                        if (targetRedaction) out.redaction = targetRedaction;
                         return out;
                     });
                     if (!targets.length || targets.some((t) => !t.provider || !t.model)) {
@@ -757,6 +765,12 @@
                         routeExtraBody = Object.assign({}, routeExtraForm || {}, targets[0].extraBody);
                     }
                     if (routeExtraBody && Object.keys(routeExtraBody).length) route.extraBody = routeExtraBody;
+                    // 路由级脱敏绑定：单候选扁平写法把候选绑定折进路由级（优先于路由级），
+                    // 与 timeoutMode / localRetry / maxTokens 的折叠语义一致。
+                    const routeRedaction = this.redactionBindingPayload(this.routeForm.redaction);
+                    const targetRedaction = flattenTarget ? this.redactionBindingPayload(targets[0].redaction) : undefined;
+                    const effectiveRedaction = targetRedaction || routeRedaction;
+                    if (effectiveRedaction) route.redaction = effectiveRedaction;
                     if (this.routeForm.enableVision) {
                         route.vision = {
                             provider: this.routeForm.visionProvider,

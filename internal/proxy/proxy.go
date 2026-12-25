@@ -21,6 +21,7 @@ import (
 	"ai-gateway/internal/config"
 	"ai-gateway/internal/converter"
 	"ai-gateway/internal/httputil"
+	"ai-gateway/internal/redaction"
 )
 
 // LogFunc 日志函数，绑定了 reqId
@@ -100,6 +101,29 @@ type StreamConversionErrorFunc func(raw []byte, truncated bool, convErr error)
 // BeforeRequestFunc 在最终请求头构造完成后、HTTPClient.Do 前同步调用。
 type BeforeRequestFunc func(method, requestURL string, headers http.Header, body []byte)
 
+// ResponseRedaction 是挂载在代理响应出口上的脱敏还原配置。
+//
+// 代理在把最终客户端格式的响应写回前，用 Table / Vault 还原占位符，并对
+// 工具调用参数执行残余扫描（孤儿占位符 / 不可逆掩码）。Options.ResponseRedaction
+// 为 nil 时完全不启用，走原有零额外开销路径。
+type ResponseRedaction struct {
+	// Table 是本次请求的还原表（占位符 -> 原值），可为 nil（仅靠 Vault 兜底）。
+	Table *redaction.RequestTable
+	// Vault 是进程内兜底还原表，可为 nil。
+	Vault *redaction.Vault
+	// OrphanToolAction 是工具参数出现孤儿占位符或不可逆掩码时的动作：
+	// "block"（默认/空值）阻断并返回错误，"warn" 放行并计数。
+	OrphanToolAction string
+	// OnStats 在非流式还原结束或流式还原器退出时上报一次累计统计，可为 nil。
+	OnStats func(redaction.RestoreStats)
+}
+
+func reportResponseRedactionStats(rr *ResponseRedaction, stats redaction.RestoreStats) {
+	if rr != nil && rr.OnStats != nil {
+		rr.OnStats(stats)
+	}
+}
+
 // Options 转发选项
 type Options struct {
 	ClientReq    *http.Request
@@ -167,6 +191,9 @@ type Options struct {
 	// 映射，为空表示无需还原。响应侧据它把上游返回的扁平 function_call 名改回
 	// {name, namespace}，否则 Codex 报 unsupported call。透传路径同样需要。
 	ToolNamespaces map[string]converter.NamespacedName
+	// ResponseRedaction 非 nil 时在响应出口执行占位符还原与工具参数残余拦截。
+	// 为 nil 时完全走原路径，不增加缓冲与分配。
+	ResponseRedaction *ResponseRedaction
 
 	// responseCompleted 只在本次 Forward 副本中记录已完整写出的 Responses 成功终态。
 	// 它不等同于收到 200 或读到终态；终态必须成功写出并刷新后才能设置。
@@ -790,12 +817,97 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 		return writeSynthesizedStream(ctx, opts, converter.SynthesizeSSE(result, opts.ClientFormat))
 	}
 	out, _ := json.Marshal(result)
+	if rr := opts.ResponseRedaction; rr != nil {
+		restored, stats, restoreErr := redaction.RestoreResponseJSON(opts.ClientFormat, out, rr.Table, rr.Vault, rr.OrphanToolAction)
+		reportResponseRedactionStats(rr, stats)
+		if restoreErr != nil {
+			var orphan *redaction.OrphanPlaceholderError
+			if errors.As(restoreErr, &orphan) {
+				opts.Log("响应工具参数包含孤儿占位符/不可逆掩码，已阻断: %s", orphan.Error())
+				markResponseStarted(opts)
+				writeJSONError(opts.ClientRes, http.StatusBadGateway, "redaction_orphan_placeholder", orphan.Error())
+				return orphan
+			}
+			opts.Log("响应脱敏还原失败: %s", restoreErr.Error())
+			markResponseStarted(opts)
+			writeJSONError(opts.ClientRes, http.StatusBadGateway, "redaction_failed", restoreErr.Error())
+			return restoreErr
+		}
+		// warn 放行场景：仍有残余孤儿占位符但未阻断，写出前通过头部标记数量。
+		if stats.OrphanCount > 0 && !stats.OrphanBlocked {
+			opts.ClientRes.Header().Set("x-ai-gateway-redaction-orphan", strconv.Itoa(stats.OrphanCount))
+		}
+		out = restored
+	}
 	markResponseStarted(opts)
 	return writeResponseWithDeadline(ctx, opts.ClientRes, http.StatusOK, out)
 }
 
+// streamRedaction 封装流式响应还原器与孤儿阻断时的 SSE 错误写出逻辑。
+// 仅在 opts.ResponseRedaction != nil 时创建；为 nil 时调用方走零额外开销路径。
+type streamRedaction struct {
+	rr            *ResponseRedaction
+	sr            *redaction.StreamRestorer
+	statsReported bool
+}
+
+func newStreamRedaction(opts *Options) *streamRedaction {
+	rr := opts.ResponseRedaction
+	return &streamRedaction{
+		rr: rr,
+		sr: redaction.NewStreamRestorer(opts.ClientFormat, rr.Table, rr.Vault, rr.OrphanToolAction),
+	}
+}
+
+// reportStats 保证统计只上报一次；调用方在流退出时通过 defer 调用有且仅有此一次。
+func (r *streamRedaction) reportStats() {
+	if r == nil || r.statsReported {
+		return
+	}
+	r.statsReported = true
+	reportResponseRedactionStats(r.rr, r.sr.Stats())
+}
+
+func (r *streamRedaction) write(payload []byte, opts *Options, flusher http.Flusher, timeout time.Duration) error {
+	out, err := r.sr.Feed(payload)
+	return r.emit(out, err, opts, flusher, timeout)
+}
+
+func (r *streamRedaction) flush(opts *Options, flusher http.Flusher, timeout time.Duration) error {
+	out, err := r.sr.Flush()
+	return r.emit(out, err, opts, flusher, timeout)
+}
+
+// emit 写出还原器产出的安全字节，再处理错误。命中孤儿阻断时污染的工具调用事件
+// 已被还原器丢弃，这里只补写协议合规的 SSE error 事件并返回类型化错误。
+func (r *streamRedaction) emit(out []byte, err error, opts *Options, flusher http.Flusher, timeout time.Duration) error {
+	if len(out) > 0 {
+		if werr := writeAndFlushStream(opts.ClientRes, flusher, out, timeout); werr != nil {
+			return werr
+		}
+		if containsStreamContent(out) {
+			markFirstByte(opts)
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	var orphan *redaction.OrphanPlaceholderError
+	if errors.As(err, &orphan) {
+		if werr := writeStreamFailure(opts.ClientRes, flusher, timeout, opts.ClientFormat, "redaction_orphan_placeholder", orphan.Error()); werr != nil {
+			return werr
+		}
+	}
+	return err
+}
+
 // writeSynthesizedStream 将非流式响应合成的 SSE 事件序列回写给流式客户端。
 func writeSynthesizedStream(ctx context.Context, opts *Options, events []string) error {
+	var ra *streamRedaction
+	if opts.ResponseRedaction != nil {
+		ra = newStreamRedaction(opts)
+		defer ra.reportStats()
+	}
 	h := opts.ClientRes.Header()
 	h.Set("content-type", "text/event-stream")
 	h.Set("cache-control", "no-cache")
@@ -824,6 +936,29 @@ func writeSynthesizedStream(ctx context.Context, opts *Options, events []string)
 	flusher, _ := opts.ClientRes.(http.Flusher)
 
 	firstByteMarked := false
+	if ra != nil {
+		for _, chunk := range events {
+			if chunk == "" {
+				continue
+			}
+			if err := ra.write([]byte(chunk), opts, flusher, 0); err != nil {
+				if clientRequestCanceled(opts) {
+					opts.Log("客户端断开连接")
+					return nil
+				}
+				return err
+			}
+		}
+		if err := ra.flush(opts, flusher, 0); err != nil {
+			if clientRequestCanceled(opts) {
+				opts.Log("客户端断开连接")
+				return nil
+			}
+			return err
+		}
+		opts.responseCompleted = true
+		return nil
+	}
 	for _, chunk := range events {
 		if _, err := opts.ClientRes.Write([]byte(chunk)); err != nil {
 			if clientRequestCanceled(opts) {
@@ -992,10 +1127,32 @@ func chatGPTOAuthStreamResponse(raw []byte) chatGPTOAuthStreamResult {
 // 在这一阶段就能识别并放弃，交给故障转移；确认有内容后才向客户端提交 200 头。
 // 提交之后用活跃超时计时器：每收到一块数据就重置；超时则 cancel ctx 断开上游，
 // 并向客户端补发合规 SSE 收尾事件。
-func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Response, opts *Options) error {
+func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Response, opts *Options) (resultErr error) {
 	flusher, ok := opts.ClientRes.(http.Flusher)
 	if !ok {
 		return fmt.Errorf("ResponseWriter 不支持 Flush，无法流式转发")
+	}
+	activityTimeout := time.Duration(opts.StreamActivityTimeout) * time.Millisecond
+	if opts.DisableGenerationTimeout {
+		activityTimeout = 0
+	}
+
+	// 响应脱敏还原仅在配置了 ResponseRedaction 时启用；为 nil 时下面所有写入
+	// 都继续走原路径，不引入任何缓冲、分配或行为变化。defer 保证无论正常结束
+	// 还是中途出错退出（含预读阶段放弃候选）OnStats 都恰好上报一次。
+	var ra *streamRedaction
+	if opts.ResponseRedaction != nil {
+		ra = newStreamRedaction(opts)
+		defer func() {
+			// 正常结束或成功终态提前返回时冲刷残留文本窗口与工具缓冲；中途出错
+			// （含孤儿阻断、转换失败、上游超时）不冲刷，避免放出半截未校验的工具调用。
+			if resultErr == nil && !clientRequestCanceled(opts) {
+				if err := ra.flush(opts, flusher, activityTimeout); err != nil {
+					resultErr = err
+				}
+			}
+			ra.reportStats()
+		}()
 	}
 
 	h := opts.ClientRes.Header()
@@ -1047,10 +1204,6 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 	markResponseStarted(opts)
 	opts.ClientRes.WriteHeader(http.StatusOK)
 
-	activityTimeout := time.Duration(opts.StreamActivityTimeout) * time.Millisecond
-	if opts.DisableGenerationTimeout {
-		activityTimeout = 0
-	}
 	if err := writeAndFlushStream(opts.ClientRes, flusher, nil, activityTimeout); err != nil {
 		return finishStreamWrite(err, cancel, opts)
 	}
@@ -1132,6 +1285,13 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 
 	if isPassthrough {
 		handleChunk = func(chunk []byte) (bool, error) {
+			if ra != nil {
+				if err := ra.write(chunk, opts, flusher, activityTimeout); err != nil {
+					return true, finishStreamWrite(err, cancel, opts)
+				}
+				markStreamWritten(len(chunk))
+				return false, nil
+			}
 			if werr := writeAndFlushStream(opts.ClientRes, flusher, chunk, activityTimeout); werr != nil {
 				return true, finishStreamWrite(werr, cancel, opts)
 			}
@@ -1178,7 +1338,11 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 				chunk = chunk[idx+1:]
 				line = strings.TrimRight(line, "\r")
 				if line == "" {
-					if werr := writeAndFlushStream(opts.ClientRes, flusher, []byte("\n"), activityTimeout); werr != nil {
+					if ra != nil {
+						if err := ra.write([]byte("\n"), opts, flusher, activityTimeout); err != nil {
+							return true, finishStreamWrite(err, cancel, opts)
+						}
+					} else if werr := writeAndFlushStream(opts.ClientRes, flusher, []byte("\n"), activityTimeout); werr != nil {
 						return true, finishStreamWrite(werr, cancel, opts)
 					}
 					markStreamWritten(sourceBytes)
@@ -1189,7 +1353,7 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 					// 已消费的换行，避免 event/data 粘连或丢失事件间空行。
 					line += "\n"
 				}
-				if stop, err := writeTransformedLine(transform, line, cancel, opts, flusher, activityTimeout); stop {
+				if stop, err := writeTransformedLine(transform, line, cancel, opts, flusher, activityTimeout, ra); stop {
 					capture.reportIfConversionError(transform)
 					return true, err
 				}
@@ -1205,7 +1369,7 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 				line := strings.TrimRight(string(lineBuf), "\r")
 				lineBuf = lineBuf[:0]
 				if line != "" {
-					if stop, err := writeTransformedLine(transform, line, cancel, opts, flusher, activityTimeout); stop {
+					if stop, err := writeTransformedLine(transform, line, cancel, opts, flusher, activityTimeout, ra); stop {
 						capture.reportIfConversionError(transform)
 						return err
 					}
@@ -1370,7 +1534,7 @@ func finishTransformedStream(transform converter.StreamTransformer, err error, t
 	return resultErr
 }
 
-func writeTransformedLine(transform converter.StreamTransformer, line string, cancel context.CancelFunc, opts *Options, flusher http.Flusher, writeTimeout time.Duration) (bool, error) {
+func writeTransformedLine(transform converter.StreamTransformer, line string, cancel context.CancelFunc, opts *Options, flusher http.Flusher, writeTimeout time.Duration, ra *streamRedaction) (bool, error) {
 	out := transform.Transform(line)
 	if err := converter.StreamError(transform); err != nil {
 		cancel()
@@ -1396,6 +1560,12 @@ func writeTransformedLine(transform converter.StreamTransformer, line string, ca
 	}
 	for _, event := range out {
 		if event == "" {
+			continue
+		}
+		if ra != nil {
+			if err := ra.write([]byte(event), opts, flusher, writeTimeout); err != nil {
+				return true, finishStreamWrite(err, cancel, opts)
+			}
 			continue
 		}
 		if err := writeAndFlushStream(opts.ClientRes, flusher, []byte(event), writeTimeout); err != nil {
@@ -1481,7 +1651,10 @@ func writeAndFlushStream(w http.ResponseWriter, flusher http.Flusher, payload []
 		if !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}
-		flusher.Flush()
+		// 部分自定义 ResponseWriter 未实现 Flusher 时容忍跳过，不再假设 flusher 非 nil。
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 	return nil
 }

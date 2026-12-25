@@ -543,3 +543,166 @@ func TestTransferSizeAndSelections(t *testing.T) {
 		})
 	}
 }
+
+func TestTransferRedactionBindingsRoundTrip(t *testing.T) {
+	current := transferTestConfig(t)
+	current.Routes = []Route{{
+		Match: "two-*",
+		Targets: []Target{
+			{Provider: "primary", Model: "m1", Redaction: &RedactionBinding{Mode: RedactionModePolicy, Policy: "standard"}},
+			{Provider: "secondary", Model: "m2", Redaction: &RedactionBinding{Mode: RedactionModeOff}},
+		},
+		Redaction: &RedactionBinding{Mode: RedactionModePolicy, Policy: "standard"},
+	}}
+	current.Providers["secondary"] = transferTestProvider("fake-secondary")
+	current.Providers["primary"].Redaction = &RedactionBinding{Mode: RedactionModePolicy, Policy: "standard"}
+	current.Redaction = RedactionConfig{
+		Enabled:       true,
+		DefaultPolicy: "standard",
+		Policies:      map[string]*RedactionPolicy{"standard": {}},
+	}
+	data, err := ExportTransfer(current, TransferExportRequest{Scope: "all"})
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	document, err := decodeTransfer(data)
+	if err != nil {
+		t.Fatalf("导出内容无法导入解码: %v", err)
+	}
+	if len(document.config.Providers) != 2 || len(document.config.Routes) != 1 {
+		t.Fatalf("导出依赖闭包不完整: %#v", document.config)
+	}
+	if got := document.config.Providers["primary"].Redaction; got == nil || got.Mode != RedactionModePolicy || got.Policy != "standard" {
+		t.Fatalf("导出丢失 Provider 脱敏绑定: %#v", got)
+	}
+	route := document.config.Routes[0]
+	if route.Redaction == nil || route.Redaction.Mode != RedactionModePolicy || route.Redaction.Policy != "standard" {
+		t.Fatalf("导出丢失 Route 脱敏绑定: %#v", route.Redaction)
+	}
+	if len(route.Targets) != 2 ||
+		route.Targets[0].Redaction == nil || route.Targets[0].Redaction.Mode != RedactionModePolicy || route.Targets[0].Redaction.Policy != "standard" ||
+		route.Targets[1].Redaction == nil || route.Targets[1].Redaction.Mode != RedactionModeOff || route.Targets[1].Redaction.Policy != "" {
+		t.Fatalf("导出丢失 Target 脱敏绑定: %#v", route.Targets)
+	}
+
+	target := transferTestConfig(t)
+	target.Routes = []Route{{Match: "*", Provider: "primary", Model: "upstream-model"}}
+	target.Redaction = RedactionConfig{
+		Enabled:       true,
+		DefaultPolicy: "standard",
+		Policies:      map[string]*RedactionPolicy{"standard": {}},
+	}
+	plan, err := PlanTransfer(target, data, TransferOptions{Conflicts: &TransferConflicts{Providers: map[string]string{"primary": "overwrite"}}}, nil)
+	if err != nil {
+		t.Fatalf("导入规划失败: %v", err)
+	}
+	if !plan.CanApply {
+		t.Fatalf("合法脱敏绑定导入被阻断: warnings=%#v blockers=%#v", plan.Warnings, plan.Blockers)
+	}
+	if plan.SourceFormat != "transfer-v1" {
+		t.Fatalf("迁移包格式不正确: %s", plan.SourceFormat)
+	}
+	imported := plan.Config.Routes[1]
+	if imported.Redaction == nil || imported.Redaction.Mode != RedactionModePolicy || imported.Redaction.Policy != "standard" {
+		t.Fatalf("导入丢失 Route 脱敏绑定: %#v", imported.Redaction)
+	}
+	if imported.Targets[0].Redaction == nil || imported.Targets[0].Redaction.Policy != "standard" ||
+		imported.Targets[1].Redaction == nil || imported.Targets[1].Redaction.Mode != RedactionModeOff {
+		t.Fatalf("导入丢失 Target 脱敏绑定: %#v", imported.Targets)
+	}
+	if got := plan.Config.Providers["primary"].Redaction; got == nil || got.Mode != RedactionModePolicy || got.Policy != "standard" {
+		t.Fatalf("导入丢失 Provider 脱敏绑定: %#v", got)
+	}
+	// 目标全局脱敏策略保持目标实例原值，不随迁移包覆盖。
+	if plan.Config.Redaction.DefaultPolicy != "standard" || plan.Config.Redaction.Policies["standard"] == nil {
+		t.Fatalf("目标全局脱敏配置被改写: %#v", plan.Config.Redaction)
+	}
+}
+
+func TestTransferWarnsMissingRedactionPolicyReferences(t *testing.T) {
+	source := transferTestProvider("fake-source")
+	source.Redaction = &RedactionBinding{Mode: RedactionModePolicy, Policy: "provider_policy"}
+	content := transferTestBundle(t, map[string]*Provider{"new": source}, []Route{{
+		Match:     "new-*",
+		Targets:   []Target{{Provider: "new", Model: "m2", Redaction: &RedactionBinding{Mode: RedactionModePolicy, Policy: "target_policy"}}},
+		Redaction: &RedactionBinding{Mode: RedactionModePolicy, Policy: "route_policy"},
+	}})
+
+	target := transferTestConfig(t)
+	plan, err := PlanTransfer(target, content, TransferOptions{}, nil)
+	if err != nil {
+		t.Fatalf("规划失败: %v", err)
+	}
+	missing := 0
+	for _, issue := range plan.Warnings {
+		if issue.Code == "missing_redaction_policy" {
+			missing++
+			if issue.Message == "" || issue.Field == "" {
+				t.Fatalf("缺失策略告警信息不完整: %#v", issue)
+			}
+		}
+	}
+	if missing != 3 {
+		t.Fatalf("期望 3 条缺失策略告警，得到 %d 条: %#v", missing, plan.Warnings)
+	}
+	if plan.CanApply {
+		t.Fatal("引用缺失脱敏策略的配置不应允许直接应用")
+	}
+	if !transferHasIssue(plan.Blockers, "final_config_invalid") {
+		t.Fatalf("缺失策略应导致最终配置校验阻断: %#v", plan.Blockers)
+	}
+
+	// 目标实例预先创建同名策略后，告警消失且可以正常应用。
+	target.Redaction = RedactionConfig{
+		Enabled:  true,
+		Policies: map[string]*RedactionPolicy{"provider_policy": {}, "route_policy": {}, "target_policy": {}},
+	}
+	plan, err = PlanTransfer(target, content, TransferOptions{}, nil)
+	if err != nil {
+		t.Fatalf("补充策略后规划失败: %v", err)
+	}
+	if transferHasIssue(plan.Warnings, "missing_redaction_policy") {
+		t.Fatalf("策略已存在仍提示缺失: %#v", plan.Warnings)
+	}
+	if !plan.CanApply {
+		t.Fatalf("引用有效策略的导入应可应用: warnings=%#v blockers=%#v", plan.Warnings, plan.Blockers)
+	}
+	imported := plan.Config.Routes[1]
+	if imported.Match != "new-*" || imported.Redaction == nil || imported.Redaction.Policy != "route_policy" ||
+		imported.Targets[0].Redaction == nil || imported.Targets[0].Redaction.Policy != "target_policy" ||
+		plan.Config.Providers["new"].Redaction == nil || plan.Config.Providers["new"].Redaction.Policy != "provider_policy" {
+		t.Fatalf("合法策略引用未保留: %#v", imported)
+	}
+}
+
+func TestTransferIgnoresRedactionGlobalWithFloatConfig(t *testing.T) {
+	current := transferTestConfig(t)
+	raw := `redaction:
+  enabled: true
+  defaultPolicy: standard
+  policies:
+    standard:
+      semantic:
+        enabled: false
+        minScore: 0.75
+providers:
+  imported:
+    baseUrl: https://example.invalid
+    format: openai
+    apiKey: ""
+routes: []
+`
+	plan, err := PlanTransfer(current, []byte(raw), TransferOptions{}, nil)
+	if err != nil {
+		t.Fatalf("含 redaction 全局字段的配置导入失败: %v", err)
+	}
+	if !plan.CanApply {
+		t.Fatalf("合法配置导入被阻断: %#v", plan)
+	}
+	if !reflect.DeepEqual(plan.IgnoredGlobalFields, []string{"redaction"}) {
+		t.Fatalf("redaction 未按全局字段忽略: %#v", plan.IgnoredGlobalFields)
+	}
+	if plan.Config.Redaction.Policies["standard"] != nil {
+		t.Fatal("源全局脱敏策略覆盖了目标实例")
+	}
+}

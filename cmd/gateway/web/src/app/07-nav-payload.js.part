@@ -17,7 +17,7 @@
                         this._navFadeAnimation = null;
                     }
                     this.activeTab = tab;
-                    if (tab === 'providers' || tab === 'routes') this.editMode = 'visual';
+                    if (tab === 'providers' || tab === 'routes' || tab === 'redaction') this.editMode = 'visual';
                     if (closeMobile) this.mobileNavOpen = false;
                     if (!fromHistory && window.location.hash !== '#' + tab) {
                         window.history.pushState(null, '', '#' + tab);
@@ -57,6 +57,7 @@
                 pageTitle() {
                     if (this.activeTab === 'providers') return '提供商';
                     if (this.activeTab === 'routes') return '路由';
+                    if (this.activeTab === 'redaction') return '隐私脱敏';
                     if (this.activeTab === 'settings') return '全局设置';
                     if (this.activeTab === 'monitor') return '监控仪表盘';
                     if (this.activeTab === 'logs') return '请求日志';
@@ -67,6 +68,7 @@
                 pageSubtitle() {
                     if (this.activeTab === 'providers') return '配置上游地址、协议格式、并发和限速';
                     if (this.activeTab === 'routes') return '按顺序匹配路由，命中后转发到指定 Provider 和目标模型';
+                    if (this.activeTab === 'redaction') return '管理请求敏感信息脱敏策略、试跑沙箱与还原缓存';
                     if (this.activeTab === 'settings') return '管理监听、超时、缓存、直通模式和 YAML 原文';
                     if (this.activeTab === 'monitor') return '查看运行状态和 Provider 指标';
                     if (this.activeTab === 'logs') return '查看最近请求记录和转发结果';
@@ -75,7 +77,7 @@
                 },
 
                 isConfigTab() {
-                    return ['providers', 'routes', 'settings'].includes(this.activeTab);
+                    return ['providers', 'routes', 'redaction', 'settings'].includes(this.activeTab);
                 },
 
                 // 专用全局 User-Agent 按实际上游格式分别保存；空值不写入配置。
@@ -185,7 +187,9 @@
                             // enabled 必须带上：PUT 是全量替换，漏掉会让每次保存都把所有 provider
                             // 的禁用状态悄悄抹回启用。true 发 undefined 走 omitempty（保持老配置
                             // 不扩散该字段），false 显式写入。
-                            enabled: provider.enabled === false ? false : undefined
+                            enabled: provider.enabled === false ? false : undefined,
+                            // 脱敏策略绑定：继承时 undefined 不下发，关闭/指定策略原样写回。
+                            redaction: this.redactionBindingPayload(provider.redaction)
                         };
                     });
                     return {
@@ -213,8 +217,112 @@
                         breaker: this.breakerPayload(),
                         providerHealth: this.providerHealthPayload(),
                         chatgptAccountLimits: this.chatGPTAccountLimitsPayload(),
-                        chatgptBackground: this.chatGPTBackgroundPayload()
+                        chatgptBackground: this.chatGPTBackgroundPayload(),
+                        // 请求脱敏全量写回：PUT 是全量替换，漏掉会抹掉所有策略与绑定。
+                        redaction: this.redactionPayload()
                     };
+                },
+
+                // ── 请求脱敏保存载荷 ───────────────────────────────────────
+                // 继承（空 mode）不下发，避免给未绑定层写空 redaction 对象。
+                redactionBindingPayload(binding) {
+                    return this.normalizeRedactionBinding(binding);
+                },
+
+                // redactionPolicyPayload 把策略表单折回后端结构：默认动作/默认值按 omitempty
+                // 省略，空白自定义行丢弃，其余字段原样保留供后端严格校验。
+                redactionPolicyPayload(form) {
+                    const policy = form || this.defaultRedactionPolicy();
+                    const defaults = this.redactionCategoryDefaults();
+                    const categories = {};
+                    this.redactionCategoryKeys().forEach((key) => {
+                        const action = policy.categories?.[key] || defaults[key];
+                        if (action && action !== defaults[key]) categories[key] = action;
+                    });
+                    const payload = {};
+                    if (policy.description) payload.description = String(policy.description);
+                    if (policy.skipSystem === true) payload.skipSystem = true;
+                    if (policy.injectPreserveHint === false) payload.injectPreserveHint = false;
+                    const orphan = policy.orphanToolAction || 'block';
+                    if (orphan !== 'block') payload.orphanToolAction = orphan;
+                    const failMode = policy.failMode || 'closed';
+                    if (failMode !== 'closed') payload.failMode = failMode;
+                    if (Object.keys(categories).length) payload.categories = categories;
+                    const customWords = (policy.customWords || [])
+                        .filter((word) => String(word?.value || '').trim() !== '')
+                        .map((word) => {
+                            const out = { value: String(word.value) };
+                            if (word.ignoreCase === true) out.ignoreCase = true;
+                            if (word.wholeWord === true) out.wholeWord = true;
+                            if (word.action && word.action !== 'mask') out.action = word.action;
+                            return out;
+                        });
+                    if (customWords.length) payload.customWords = customWords;
+                    const customRules = (policy.customRules || [])
+                        .filter((rule) => [rule?.name, rule?.prefix, rule?.pattern].some((v) => String(v || '').trim() !== ''))
+                        .map((rule) => {
+                            const out = { name: String(rule.name || '') };
+                            if (String(rule.prefix || '') !== '') out.prefix = String(rule.prefix);
+                            if (String(rule.pattern || '') !== '') out.pattern = String(rule.pattern);
+                            if (rule.action && rule.action !== 'mask') out.action = rule.action;
+                            return out;
+                        });
+                    if (customRules.length) payload.customRules = customRules;
+                    const neverMask = (policy.neverMask || [])
+                        .filter((entry) => String(entry?.value || '').trim() !== '')
+                        .map((entry) => {
+                            const out = { value: String(entry.value) };
+                            if (entry.isRegex === true) out.isRegex = true;
+                            return out;
+                        });
+                    if (neverMask.length) payload.neverMask = neverMask;
+                    const semantic = policy.semantic;
+                    if (semantic) {
+                        const sem = { enabled: semantic.enabled === true };
+                        const mode = semantic.mode || '';
+                        if (mode) sem.mode = mode;
+                        if (semantic.endpoint) sem.endpoint = String(semantic.endpoint);
+                        if (semantic.provider) sem.provider = String(semantic.provider);
+                        if (semantic.model) sem.model = String(semantic.model);
+                        const timeoutMs = this.numOrNull(semantic.timeoutMs);
+                        if (timeoutMs !== null) sem.timeoutMs = timeoutMs;
+                        const minScore = this.numOrNull(semantic.minScore);
+                        if (minScore !== null) sem.minScore = minScore;
+                        if (semantic.allowRemoteEndpoint === true) sem.allowRemoteEndpoint = true;
+                        if (semantic.fallbackToRules === true) sem.fallbackToRules = true;
+                        // 未启用且除默认 mode 外没有任何实际配置时整体省略，避免每个策略都带空 semantic。
+                        const meaningful = sem.endpoint || sem.provider || sem.model || sem.timeoutMs !== undefined
+                            || sem.minScore !== undefined || sem.allowRemoteEndpoint || sem.fallbackToRules;
+                        if (sem.enabled || meaningful) payload.semantic = sem;
+                    }
+                    const reroute = policy.reroute;
+                    if (reroute) {
+                        const rr = { enabled: reroute.enabled === true };
+                        if (reroute.provider) rr.provider = String(reroute.provider);
+                        if (reroute.model) rr.model = String(reroute.model);
+                        if (reroute.allowRemoteProvider === true) rr.allowRemoteProvider = true;
+                        const meaningful = rr.provider || rr.model || rr.allowRemoteProvider;
+                        if (rr.enabled || meaningful) payload.reroute = rr;
+                    }
+                    return payload;
+                },
+
+                redactionPayload() {
+                    const raw = this.config.redaction || {};
+                    const policies = {};
+                    Object.entries(raw.policies || {}).forEach(([name, policy]) => {
+                        const trimmed = String(name || '').trim();
+                        if (!trimmed) return;
+                        policies[trimmed] = this.redactionPolicyPayload(policy);
+                    });
+                    const out = { enabled: raw.enabled === true };
+                    if (raw.defaultPolicy) out.defaultPolicy = String(raw.defaultPolicy);
+                    const maxEntries = this.numOrNull(raw.vaultMaxEntries);
+                    if (maxEntries !== null) out.vaultMaxEntries = maxEntries;
+                    const ttl = this.numOrNull(raw.vaultTTLSeconds);
+                    if (ttl !== null) out.vaultTTLSeconds = ttl;
+                    if (Object.keys(policies).length) out.policies = policies;
+                    return out;
                 },
 
                 // 后台刷新：false 与留空的周期不下发，0 也不下发（后端按默认值处理）。

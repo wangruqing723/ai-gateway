@@ -140,6 +140,12 @@ func (walker *transferShapeWalker) check(node *yaml.Node, target reflect.Type, f
 		if node.Kind != yaml.ScalarNode || node.Tag != "!!int" {
 			return invalid()
 		}
+	case reflect.Float32, reflect.Float64:
+		// 浮点配置项（如 redaction 语义置信度阈值）允许 YAML 整数与小数，
+		// 但仍拒绝字符串等会被隐式转换的类型。
+		if node.Kind != yaml.ScalarNode || (node.Tag != "!!float" && node.Tag != "!!int") {
+			return invalid()
+		}
 	case reflect.Interface:
 		return walker.checkJSON(node, field, depth)
 	default:
