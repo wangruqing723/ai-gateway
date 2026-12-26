@@ -223,22 +223,32 @@ type RequestLog struct {
 // RedactionSummary 是单次请求的脱敏摘要，遵循零明文原则：
 // 只包含策略名、命中计数、类别计数与动作枚举，不保存任何敏感原值或占位符原文。
 type RedactionSummary struct {
-	Policy        string         `json:"policy,omitempty"`
-	Applied       bool           `json:"applied"`
-	HitCount      int            `json:"hitCount"`
-	KindCounts    map[string]int `json:"kindCounts,omitempty"`
-	RestoredCount int            `json:"restoredCount"`
-	OrphanCount   int            `json:"orphanCount"`
-	OrphanAction  string         `json:"orphanAction,omitempty"`
-	Blocked       bool           `json:"blocked,omitempty"`
-	ReroutedTo    string         `json:"reroutedTo,omitempty"`
-	Layer2Used    bool           `json:"layer2Used,omitempty"`
-	FailClosed    bool           `json:"failClosed,omitempty"`
-	DurationMs    int64          `json:"durationMs,omitempty"`
+	Policy            string               `json:"policy,omitempty"`
+	Applied           bool                 `json:"applied"`
+	HitCount          int                  `json:"hitCount"`
+	KindCounts        map[string]int       `json:"kindCounts,omitempty"`
+	HitDetails        []RedactionHitDetail `json:"hitDetails,omitempty"`
+	HitDetailsOmitted int                  `json:"hitDetailsOmitted,omitempty"`
+	RestoredCount     int                  `json:"restoredCount"`
+	OrphanCount       int                  `json:"orphanCount"`
+	OrphanAction      string               `json:"orphanAction,omitempty"`
+	OrphanBlocked     bool                 `json:"orphanBlocked"`
+	Blocked           bool                 `json:"blocked,omitempty"`
+	ReroutedTo        string               `json:"reroutedTo,omitempty"`
+	Layer2Used        bool                 `json:"layer2Used,omitempty"`
+	FailClosed        bool                 `json:"failClosed,omitempty"`
+	DurationMs        int64                `json:"durationMs,omitempty"`
 }
 
-// Clone 返回深拷贝，隔离 KindCounts map。
-// 日志写入方与读取方可能各自持有同一个摘要，共享 map 会触发并发读写 panic。
+// RedactionHitDetail 是单次请求中有限数量的脱敏命中详情，只保存引擎生成的安全预览。
+type RedactionHitDetail struct {
+	Kind        string `json:"kind"`
+	Action      string `json:"action"`
+	Preview     string `json:"preview"`
+	Placeholder string `json:"placeholder,omitempty"`
+}
+
+// Clone 返回深拷贝，隔离摘要内的可变 map 与切片。
 func (s *RedactionSummary) Clone() *RedactionSummary {
 	if s == nil {
 		return nil
@@ -250,6 +260,9 @@ func (s *RedactionSummary) Clone() *RedactionSummary {
 			kinds[kind] = count
 		}
 		out.KindCounts = kinds
+	}
+	if s.HitDetails != nil {
+		out.HitDetails = append([]RedactionHitDetail(nil), s.HitDetails...)
 	}
 	return &out
 }
@@ -504,11 +517,11 @@ func (c *Collector) addRedactionLocked(summary *RedactionSummary) {
 		c.redaction.TotalRestored += int64(summary.RestoredCount)
 	}
 	if summary.OrphanCount > 0 {
-		// 孤儿占位符按数量累计，并按策略动作区分「阻断」与「告警放行」。
-		if summary.OrphanAction == "warn" {
-			c.redaction.OrphanWarned += int64(summary.OrphanCount)
-		} else {
+		// 按实际结果区分：工具参数被阻断计入 OrphanBlocked，其余发现计入 OrphanWarned。
+		if summary.OrphanBlocked {
 			c.redaction.OrphanBlocked += int64(summary.OrphanCount)
+		} else {
+			c.redaction.OrphanWarned += int64(summary.OrphanCount)
 		}
 	}
 	if summary.Blocked {

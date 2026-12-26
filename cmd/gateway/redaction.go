@@ -471,6 +471,18 @@ func (s *server) prepareCandidateRedaction(st *candidateRedactionState, r *http.
 		summary.DurationMs = st.totalDuration.Milliseconds()
 	}()
 
+	// 在分流干跑与正式脱敏前清理历史标记。查询真实 Vault，不能用干跑的临时表，
+	// 也不能在本轮脱敏后清理，否则会误删刚生成的不可逆掩码。
+	upstreamBody, _, err := redaction.SanitizeOrphanPlaceholdersJSON(upstreamFormat, upstreamBody, pol.compiled.SkipSystem(), nil, st.vault)
+	if err != nil {
+		if pol.compiled.FailMode() == "open" {
+			logf(reqID, "清理历史脱敏占位符异常，按 fail-open 策略放行原请求: %s", err.Error())
+			return
+		}
+		s.markRedactionFailure(st, err, reqID)
+		return
+	}
+
 	rerouteCfg := pol.cfg.Reroute
 	if rerouteCfg != nil && rerouteCfg.Enabled {
 		// 干跑使用独立临时 Engine / Vault，绝不污染全局还原表。
@@ -544,7 +556,7 @@ func (s *server) prepareCandidateRedaction(st *candidateRedactionState, r *http.
 		}
 	}
 
-	table := redaction.NewRequestTable(mgr.vaultRef())
+	table := redaction.NewRequestTable(st.vault)
 	res, err := redaction.MaskRequestJSON(r.Context(), upstreamFormat, upstreamBody, pol.engine, table, pol.semantic)
 	if err != nil {
 		var blockedErr *redaction.BlockedError
@@ -619,6 +631,20 @@ func mergeMaskResult(summary *metrics.RedactionSummary, res redaction.RequestMas
 		return
 	}
 	summary.HitCount += res.HitCount
+	const maxRedactionHitDetails = 50
+	for _, hit := range res.Matches {
+		if len(summary.HitDetails) < maxRedactionHitDetails {
+			preview := hit.LogPreview
+			if preview == "" {
+				preview = hit.Preview
+			}
+			summary.HitDetails = append(summary.HitDetails, metrics.RedactionHitDetail{
+				Kind: hit.Kind, Action: string(hit.Action), Preview: preview, Placeholder: hit.Placeholder,
+			})
+		} else {
+			summary.HitDetailsOmitted++
+		}
+	}
 	for kind, count := range res.KindCounts {
 		if count <= 0 {
 			continue
@@ -792,6 +818,11 @@ func (s *server) buildRerouteUpstreamBody(in *forwardAttemptInput, st *candidate
 		}
 	}
 	body, err := json.Marshal(upstreamMap)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	// 本地分流从原始请求按目标协议重建，保留明文但不能重新带入历史孤儿标记。
+	body, _, err = redaction.SanitizeOrphanPlaceholdersJSON(p.Format, body, st.policy.compiled.SkipSystem(), nil, st.vault)
 	if err != nil {
 		return nil, nil, "", err
 	}

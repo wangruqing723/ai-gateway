@@ -830,6 +830,53 @@ func TestMaskRequestJSONExistingPlaceholderNotDoubleCounted(t *testing.T) {
 	}
 }
 
+func TestSanitizeOrphanPlaceholdersJSONKeepsResolvableTokens(t *testing.T) {
+	vault, table, entries := newRestoreFixture(t)
+	valid := entries[KindIP].placeholder
+	body, err := json.Marshal(map[string]any{
+		"model": "m",
+		"messages": []any{map[string]any{
+			"role":    "user",
+			"content": valid + " __AIGW_API_KEY_deadbeef__ __AIGW_REDACTED_PASSWORD__",
+		}},
+		"tools": []any{map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "run_" + valid,
+				"description": "__AIGW_API_KEY_deadbeef__",
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("编码请求失败: %v", err)
+	}
+	out, removed, err := SanitizeOrphanPlaceholdersJSON("openai-chat", body, false, table, vault)
+	if err != nil {
+		t.Fatalf("清理请求失败: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("清理数量 = %d，期望 2", removed)
+	}
+	if bytes.Equal(out, body) {
+		t.Fatal("发生清理时应重序列化请求")
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("解析清理结果失败: %v", err)
+	}
+	content := got["messages"].([]any)[0].(map[string]any)["content"].(string)
+	if !strings.Contains(content, valid) || strings.Contains(content, "__AIGW_API_KEY_deadbeef__") || strings.Contains(content, "__AIGW_REDACTED_PASSWORD__") {
+		t.Fatalf("正文应只保留可还原占位符: %q", content)
+	}
+	if strings.Count(content, removedOrphanText) != 2 || strings.Contains(content, PlaceholderPrefix+"REDACTED") {
+		t.Fatalf("正文中性替换不符: %q", content)
+	}
+	tool := got["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if !strings.Contains(tool["name"].(string), valid) || tool["description"] != "__AIGW_API_KEY_deadbeef__" {
+		t.Fatalf("工具定义不应被清理: %#v", tool)
+	}
+}
+
 // --- 语义检测集成 ---
 
 type fakeSemanticDetector struct {

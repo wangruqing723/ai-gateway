@@ -168,9 +168,14 @@ type RedactionBinding struct {
     "applied": true,
     "hitCount": 3,
     "kindCounts": { "API_KEY": 1, "IP": 2 },
+    "hitDetails": [
+      { "kind": "API_KEY", "action": "mask", "preview": "sk-p…1234", "placeholder": "（网关生成的可逆占位符）" }
+    ],
+    "hitDetailsOmitted": 0,
     "restoredCount": 3,
     "orphanCount": 0,
     "orphanAction": "",
+    "orphanBlocked": false,
     "blocked": false,
     "reroutedTo": "",
     "layer2Used": false,
@@ -178,6 +183,12 @@ type RedactionBinding struct {
   }
 }
 ```
+
+`hitDetails` 按命中顺序记录类别、动作、安全预览和替换占位符，每条请求最多保留 50 条；超出部分计入 `hitDetailsOmitted`。详情不保存原始敏感值。私钥、API Key、JWT、连接串、密码和高熵密钥仅显示前两个字符，后续统一显示为 `••••`；长度不超过两个字符时显示 `****`。其他类别沿用通用安全预览。`redact` 等不可逆动作没有可逆占位符时，`placeholder` 省略。
+
+`redaction` 新增 `orphanBlocked` 运行结果字段：仅当工具参数中的孤儿占位符实际触发阻断时为 `true`；普通回复文本中发现孤儿占位符会替换为固定提示“[无法还原的脱敏内容]”并放行，不标记为已阻断；工具参数按策略继续阻断或告警。
+
+网关返回 `redaction_orphan_placeholder` 时，错误文案只包含工具名称、调用 ID 和数量，**不回显 `__AIGW_*__` token 原文**，避免客户端把错误 token 带回下一轮并诱导模型重复生成。普通响应文本中的孤儿占位符也会被替换为固定提示；工具参数仍按策略执行阻断/告警。后续请求进入脱敏流程时，会在白名单文本节点中清理无法从当前 RequestTable/Vault 还原的完整占位符和不可逆掩码；仍能查到映射的可逆占位符保持原样。工具定义、协议 ID 等非白名单字段不参与清理。
 
 ---
 

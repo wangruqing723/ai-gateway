@@ -261,6 +261,26 @@ func TestRestoreResponseJSONOpenAIResponses(t *testing.T) {
 	}
 }
 
+func TestOrphanPlaceholderErrorDoesNotEchoTokens(t *testing.T) {
+	tokens := []string{"__AIGW_API_KEY_deadbeef__", "__AIGW_REDACTED_PASSWORD__"}
+	err := newOrphanPlaceholderError(tokens, "run", "call_1", "openai-chat", "orphan_placeholder")
+	msg := err.Error()
+	for _, want := range []string{"tool=run", "id=call_1", "共 2 个"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("错误缺少 %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, PlaceholderPrefix) || strings.Contains(msg, "tokens=") {
+		t.Fatalf("错误不应回显占位符: %s", msg)
+	}
+	// 模型生成的工具元信息也可能夹带占位符。
+	err.ToolName = "run_" + tokens[0]
+	err.ToolID = strings.ToLower(tokens[1])
+	if msg := err.Error(); strings.Contains(strings.ToUpper(msg), PlaceholderPrefix) {
+		t.Fatalf("工具元信息不应回显占位符: %s", msg)
+	}
+}
+
 func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 	vault, table, entries := newRestoreFixture(t)
 	ip, pw := entries[KindIP], entries[KindPassword]
@@ -299,8 +319,11 @@ func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 	if stats.OrphanCount != 2 || stats.OrphanBlocked {
 		t.Fatalf("stats = %+v", stats)
 	}
-	if !strings.Contains(string(out), unknownPlaceholder) || !strings.Contains(string(out), mask) {
-		t.Fatalf("普通文本孤儿应原样保留: %s", out)
+	if strings.Contains(string(out), unknownPlaceholder) || strings.Contains(string(out), mask) {
+		t.Fatalf("普通文本孤儿不应原样保留: %s", out)
+	}
+	if strings.Count(string(out), orphanTextReplacement) != 2 {
+		t.Fatalf("普通文本孤儿应替换为安全提示: %s", out)
 	}
 
 	// 工具参数孤儿：block 默认阻断。
@@ -359,7 +382,7 @@ func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 		t.Fatalf("stats = %+v", stats)
 	}
 	if !strings.Contains(string(out), unknownPlaceholder) {
-		t.Fatalf("warn 模式应保留孤儿占位符")
+		t.Fatalf("工具参数 warn 模式应保持原参数并记录告警")
 	}
 	var got map[string]any
 	if err := json.Unmarshal(out, &got); err != nil {

@@ -173,6 +173,9 @@ func (r *textStreamReplacer) Push(s string) textPushResult {
 		}
 		if cls.placeholderShape {
 			orphans = append(orphans, token)
+			b.WriteString(buf[last:idx])
+			b.WriteString(orphanTextReplacement)
+			last = end
 		}
 		i = end
 	}
@@ -579,7 +582,7 @@ func (s *StreamRestorer) addTextPush(res textPushResult) {
 }
 
 func (s *StreamRestorer) restorePlainText(str string) string {
-	out, n, orphans := RestoreText(str, s.table, s.vault)
+	out, n, orphans := restoreResponseText(str, s.table, s.vault)
 	s.stats.RestoredCount += n
 	s.stats.OrphanCount += len(orphans)
 	return out

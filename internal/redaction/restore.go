@@ -28,17 +28,18 @@ type OrphanPlaceholderError struct {
 // ErrOrphanPlaceholder 是 OrphanPlaceholderError 的兼容别名。
 type ErrOrphanPlaceholder = OrphanPlaceholderError
 
-// Error 实现 error 接口。仅拼接 token 与工具元信息，绝不输出工具参数原文。
+// Error 同时用于客户端错误和日志。只展示数量和安全的工具元信息，避免客户端把
+// 出错的占位符原文带回下一轮上下文，导致模型反复生成同一条无效工具调用。
 func (e *OrphanPlaceholderError) Error() string {
 	if e == nil {
 		return "redaction: 工具调用参数包含孤儿占位符或不可逆掩码"
 	}
 	var b strings.Builder
 	b.WriteString("redaction: 工具调用参数包含不可还原的占位符/掩码")
-	if e.ToolName != "" {
+	if e.ToolName != "" && indexFoldASCII(e.ToolName, PlaceholderPrefix, 0) < 0 {
 		b.WriteString("（tool=")
 		b.WriteString(e.ToolName)
-		if e.ToolID != "" {
+		if e.ToolID != "" && indexFoldASCII(e.ToolID, PlaceholderPrefix, 0) < 0 {
 			b.WriteString(", id=")
 			b.WriteString(e.ToolID)
 		}
@@ -48,16 +49,7 @@ func (e *OrphanPlaceholderError) Error() string {
 		b.WriteString("：参数超过单次工具调用缓冲上限")
 	}
 	if len(e.Tokens) > 0 {
-		b.WriteString("：tokens=")
-		// tokens 均为占位符自身文本，不含原始敏感值；最多展示前若干个避免日志过长。
-		limit := len(e.Tokens)
-		if limit > 8 {
-			limit = 8
-		}
-		b.WriteString(strings.Join(e.Tokens[:limit], ", "))
-		if len(e.Tokens) > limit {
-			b.WriteString(fmt.Sprintf(" 等共 %d 个", len(e.Tokens)))
-		}
+		fmt.Fprintf(&b, "，共 %d 个", len(e.Tokens))
 	}
 	return b.String()
 }
@@ -200,9 +192,21 @@ func classifyPlaceholderToken(token string) parsedPlaceholderToken {
 // 行为：
 //   - 精确匹配 __AIGW_<KIND>_<HASH8>__ 与宽容形态（大小写走样、边界多余空格）；
 //   - 先查请求级 table，再回退查 vault，仅哈希精确命中才还原；
-//   - 未命中的占位符形态与不可逆掩码 __AIGW_REDACTED_<KIND>__ 记入 orphans 并原样保留；
+//   - 未命中的占位符形态与不可逆掩码记入 orphans；调用方可选择替换或原样保留；
 //   - 文本中没有任何潜在前缀时零拷贝直接返回原字符串。
 func RestoreText(text string, table *RequestTable, vault *Vault) (restored string, restoredCount int, orphans []string) {
+	return restoreText(text, table, vault, false)
+}
+
+const orphanTextReplacement = "[无法还原的脱敏内容]"
+
+// restoreResponseText 还原普通响应文本，并把不可还原的占位符替换为安全提示。
+// 工具参数继续使用 RestoreText，由结构化路径对孤儿占位符执行阻断策略。
+func restoreResponseText(text string, table *RequestTable, vault *Vault) (restored string, restoredCount int, orphans []string) {
+	return restoreText(text, table, vault, true)
+}
+
+func restoreText(text string, table *RequestTable, vault *Vault, replaceOrphans bool) (restored string, restoredCount int, orphans []string) {
 	if len(text) < len(PlaceholderPrefix) || indexFoldASCII(text, PlaceholderPrefix, 0) < 0 {
 		return text, 0, nil
 	}
@@ -235,10 +239,18 @@ func RestoreText(text string, table *RequestTable, vault *Vault) (restored strin
 		}
 		if cls.placeholderShape {
 			orphans = append(orphans, token)
+			if replaceOrphans {
+				if b.Len() == 0 {
+					b.Grow(len(text) + len(orphanTextReplacement))
+				}
+				b.WriteString(text[last:idx])
+				b.WriteString(orphanTextReplacement)
+				last = end
+			}
 		}
 		search = end
 	}
-	if restoredCount == 0 {
+	if restoredCount == 0 && (!replaceOrphans || len(orphans) == 0) {
 		return text, 0, orphans
 	}
 	b.WriteString(text[last:])
@@ -388,7 +400,7 @@ type restoreContext struct {
 }
 
 func (c *restoreContext) restoreTextField(s string) (string, bool) {
-	out, n, orphans := RestoreText(s, c.table, c.vault)
+	out, n, orphans := restoreResponseText(s, c.table, c.vault)
 	c.stats.RestoredCount += n
 	c.stats.OrphanCount += len(orphans)
 	if out != s {

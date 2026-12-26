@@ -3425,8 +3425,8 @@
                          时间 8%：只渲染时分秒（logClock），常见桌面宽度下仍宽于 HH:MM:SS。
                          流式 4%（只放一枚标签）、耗时 8%，紧邻摆放：首字耗时只在流式下存在，
                          两列相邻才能互相解释——看到「非流式」标签就知道旁边为什么只有一个数。
-                         尝试轨迹 16%、错误 15%，空的时候也不会变成沙漠。
-                         九列相加必须等于 100，改任一列都要在别处等量补回。 -->
+                         脱敏 10%（原 7% + 3%），Provider 增加 5%，其余列宽不变。
+                         原列宽合计 100%，加宽 Provider 与脱敏列后总宽度为 115%，可横向滚动。 -->
                     <div x-ref="logScroll" class="min-h-0 overflow-x-auto lg:flex-1 lg:overflow-y-auto">
                         <table class="w-full min-w-[930px] table-fixed border-collapse text-left">
                             <colgroup>
@@ -3434,9 +3434,10 @@
                                 <col style="width:6%">
                                 <col style="width:8%">
                                 <col style="width:24%">
-                                <col style="width:11%">
+                                <col style="width:16%">
                                 <col style="width:4%">
                                 <col style="width:8%">
+                                <col style="width:10%">
                                 <col style="width:16%">
                                 <col style="width:15%">
                             </colgroup>
@@ -3449,6 +3450,7 @@
                                     <th scope="col" class="whitespace-nowrap px-4 py-2.5 font-bold">Provider</th>
                                     <th scope="col" class="whitespace-nowrap px-3 py-2.5 font-bold">流式</th>
                                     <th scope="col" class="whitespace-nowrap px-4 py-2.5 text-right font-bold" title="流式显示「首字 / 总计」，非流式只有总计">首字/耗时</th>
+                                    <th scope="col" class="whitespace-nowrap px-2 py-2.5 font-bold">脱敏</th>
                                     <th scope="col" class="whitespace-nowrap px-4 py-2.5 font-bold">尝试轨迹</th>
                                     <th scope="col" class="whitespace-nowrap px-4 py-2.5 font-bold">错误</th>
                                 </tr>
@@ -3539,11 +3541,6 @@
                                                   :title="log.visionModel ? '视觉模型: ' + log.visionModel : ''"></span>
                                             <span x-show="log.debug" x-cloak class="tag mt-1 w-fit bg-cyan2/10 text-cyan"
                                                   x-text="'调试' + (log.debugMode ? ' · ' + debugModeLabel(log.debugMode) : '')"></span>
-                                            <!-- 脱敏徽标只显示枚举与计数，零明文；完整摘要展开详情查看。 -->
-                                            <span x-show="log.redaction" x-cloak class="tag mt-1 w-fit"
-                                                  :class="logRedactionBadgeClass(log)"
-                                                  :title="logRedactionSummaryText(log)"
-                                                  x-text="logRedactionBadge(log)"></span>
                                         </td>
                                         <!-- Provider 列只留 provider 名：上游目标模型已并入模型列的 modelTrail，
                                              避免把同一次映射拆到两列去拼。该 provider 把请求打到了 modelTrail
@@ -3565,6 +3562,13 @@
                                             <span :class="slowClass(log.durationMs || log.latencyMs)"
                                                   x-text="durationText(log.durationMs ?? log.latencyMs)"></span>
                                         </td>
+                                        <td class="min-w-0 px-2 py-2.5">
+                                            <!-- 脱敏徽标只显示枚举与计数，零明文；完整摘要展开详情查看。 -->
+                                            <span x-show="log.redaction" x-cloak class="tag max-w-full whitespace-normal break-words leading-tight"
+                                                  :class="logRedactionBadgeClass(log)"
+                                                  :title="logRedactionSummaryText(log)"
+                                                  x-text="logRedactionBadge(log)"></span>
+                                        </td>
                                         <td class="truncate px-4 py-2.5 font-mono text-[11px]"
                                             :class="hasAttemptTrail(log) ? 'text-warn' : 'text-muted'"
                                             @mouseenter="showTip(hasAttemptTrail(log) ? (log.attemptTrail || '') : '', $event)"
@@ -3581,7 +3585,7 @@
                                         </td>
                                     </tr>
                                     <tr x-show="isLogExpanded(log)" x-transition x-cloak class="bg-ink/70">
-                                        <td colspan="9" class="px-3 py-4 sm:px-4">
+                                        <td colspan="10" class="px-3 py-4 sm:px-4">
                                             <div class="mb-3 flex items-center justify-between gap-3">
                                                 <span class="text-sm font-bold text-cyan">请求详情</span>
                                                 <span class="text-xs text-muted">再次点击日志行收起</span>
@@ -3788,7 +3792,7 @@
                                                     </div>
                                                     <div x-show="Number(log.redaction?.orphanCount || 0) > 0">
                                                         <dt class="text-muted">孤儿占位符</dt>
-                                                        <dd class="mt-0.5 font-mono text-warn" x-text="(log.redaction?.orphanCount || 0) + ' · ' + (log.redaction?.orphanAction === 'warn' ? '告警放行' : '阻断')"></dd>
+                                                        <dd class="mt-0.5 font-mono" :class="log.redaction?.orphanBlocked ? 'text-rose-100' : 'text-warn'" x-text="(log.redaction?.orphanCount || 0) + ' · ' + (log.redaction?.orphanBlocked ? '已阻断' : '未阻断')"></dd>
                                                     </div>
                                                     <div x-show="log.redaction?.blocked">
                                                         <dt class="text-muted">请求阻断</dt>
@@ -3807,6 +3811,19 @@
                                                         <dd class="mt-0.5 text-rose-100">Fail-Closed 阻断</dd>
                                                     </div>
                                                 </dl>
+                                                <div x-show="(log.redaction?.hitDetails || []).length > 0" class="mt-3 border-t border-white/10 pt-3">
+                                                    <div class="mb-2 text-xs font-semibold text-text">本次命中明细</div>
+                                                    <div class="space-y-1.5">
+                                                        <template x-for="(hit, index) in (log.redaction?.hitDetails || [])" :key="index">
+                                                            <div class="grid grid-cols-1 gap-x-3 gap-y-0.5 rounded bg-black/10 px-2 py-1.5 text-xs sm:grid-cols-[5rem_7rem_minmax(0,1fr)]">
+                                                                <span class="font-mono text-cyan" x-text="hit.kind"></span>
+                                                                <span class="text-muted" x-text="logRedactionHitAction(hit.action)"></span>
+                                                                <span class="min-w-0 break-all font-mono text-text" x-text="hit.preview + (hit.placeholder ? ' → ' + hit.placeholder : '')"></span>
+                                                            </div>
+                                                        </template>
+                                                    </div>
+                                                    <p x-show="Number(log.redaction?.hitDetailsOmitted || 0) > 0" class="mt-2 text-[11px] text-muted" x-text="'另有 ' + log.redaction.hitDetailsOmitted + ' 条命中明细未记录（每条日志最多 50 条）'"></p>
+                                                </div>
                                             </div>
                                             <div x-show="hasLogValue(log.error)" class="mt-3 rounded-lg border border-danger/25 bg-danger/5 px-3 py-2">
                                                 <div class="text-xs text-muted">错误全文</div>
@@ -3831,12 +3848,12 @@
                                         <td class="px-4 py-2.5"><div class="gw-skeleton ml-auto h-4 w-20"></div></td>
                                         <td class="px-4 py-2.5"><div class="gw-skeleton h-4 w-8"></div></td>
                                         <td class="px-4 py-2.5"><div class="gw-skeleton h-4 w-8"></div></td>
+                                        <td class="px-2 py-2.5"><div class="gw-skeleton h-4 w-12"></div></td>
                                     </tr>
                                 </template>
-                                <!-- colspan 从 8 改成 9：表头是 9 列（上面展开详情行也用的 9），
-                                     写 8 会让这条空态文案只横跨前 8 列、居中位置整体偏左。 -->
+                                <!-- 空态与展开详情行都横跨完整的十列。 -->
                                 <tr x-show="_firstLoadDone && requestLogs.length === 0">
-                                    <td colspan="9" class="px-3 py-12 text-center text-sm text-muted">暂无请求明细</td>
+                                    <td colspan="10" class="px-3 py-12 text-center text-sm text-muted">暂无请求明细</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -9966,9 +9983,8 @@
                     if (r.reroutedTo) return '本地分流';
                     if (r.failClosed) return '脱敏失败';
                     if (Number(r.orphanCount || 0) > 0) {
-                        return r.orphanAction === 'warn'
-                            ? `脱敏告警 ${r.orphanCount}`
-                            : `脱敏孤儿 ${r.orphanCount}`;
+                        if (r.orphanBlocked) return `孤儿占位符已阻断 ${r.orphanCount}`;
+                        return `发现孤儿 ${r.orphanCount}`;
                     }
                     if (Number(r.hitCount || 0) > 0) return `脱敏 ${r.hitCount} 命中`;
                     return r.applied ? '已脱敏' : '脱敏零命中';
@@ -9979,7 +9995,10 @@
                     if (!r) return 'bg-white/[.05] text-muted';
                     if (r.blocked || r.failClosed) return 'border-danger/30 bg-danger/10 text-rose-100';
                     if (r.reroutedTo) return 'border-violet/30 bg-violet/10 text-violet';
-                    if (Number(r.orphanCount || 0) > 0) return 'border-warn/30 bg-warn/10 text-amber-100';
+                    if (Number(r.orphanCount || 0) > 0) {
+                        if (r.orphanBlocked) return 'border-danger/30 bg-danger/10 text-rose-100';
+                        return 'border-warn/30 bg-warn/10 text-amber-100';
+                    }
                     if (Number(r.hitCount || 0) > 0) return 'border-cyan2/30 bg-cyan2/10 text-cyan';
                     return 'bg-white/[.05] text-muted';
                 },
@@ -9993,6 +10012,11 @@
                     return parts.length ? parts.join('、') : '无';
                 },
 
+                logRedactionHitAction(action) {
+                    const labels = { mask: '可逆替换', redact: '不可逆掩码', warn: '告警保留', block: '阻断' };
+                    return labels[action] || action || '—';
+                },
+
                 logRedactionStateText(log) {
                     const r = log?.redaction;
                     if (!r) return '—';
@@ -10000,7 +10024,9 @@
                     if (r.failClosed) return 'Fail-Closed 阻断';
                     if (r.reroutedTo) return `已分流到 ${r.reroutedTo}`;
                     if (Number(r.orphanCount || 0) > 0) {
-                        return `孤儿占位符 ${r.orphanCount}（${r.orphanAction === 'warn' ? '告警放行' : '阻断'}）`;
+                        return r.orphanBlocked
+                            ? `发现孤儿占位符 ${r.orphanCount}（工具参数已阻断）`
+                            : `发现孤儿占位符 ${r.orphanCount}（未触发孤儿阻断）`;
                     }
                     return r.applied ? '已脱敏并正常转发' : '未发生替换';
                 },

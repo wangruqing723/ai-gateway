@@ -525,6 +525,70 @@ func collectGeminiParts(parts []any, c *walkCollector) {
 	}
 }
 
+// 使用键值检测器已识别的模板形式，避免 password=... 中的说明再次被当成密码。
+const removedOrphanText = "<已移除无效脱敏占位符>"
+
+// sanitizeOrphanText 只查映射是否存在，绝不把明文写回发给模型的请求。
+func sanitizeOrphanText(text string, table *RequestTable, vault *Vault) (string, int) {
+	var b strings.Builder
+	last, removed := 0, 0
+	for _, span := range scanExistingPlaceholders(text) {
+		token := text[span.start:span.end]
+		cls := classifyPlaceholderToken(token)
+		if cls.parsed && !cls.isMask {
+			if _, ok := LookupRestore(token, table, vault); ok {
+				continue
+			}
+		}
+		b.WriteString(text[last:span.start])
+		b.WriteString(removedOrphanText)
+		last = span.end
+		removed++
+	}
+	if removed == 0 {
+		return text, 0
+	}
+	b.WriteString(text[last:])
+	return b.String(), removed
+}
+
+// SanitizeOrphanPlaceholdersJSON 在新一轮脱敏前清理历史孤儿占位符和不可逆掩码。
+// 与脱敏共用协议白名单和嵌套工具参数写回逻辑，未替换时返回原始切片。
+func SanitizeOrphanPlaceholdersJSON(upstreamFormat string, body []byte, skipSystem bool, table *RequestTable, vault *Vault) ([]byte, int, error) {
+	// 大多数请求不含标记，避免额外解码。嵌套 JSON 中的下划线也可能被转义。
+	if !bytes.Contains(body, []byte("__")) && !bytes.Contains(body, []byte(`\u00`)) {
+		return body, 0, nil
+	}
+	format, ok := normalizeUpstreamFormat(upstreamFormat)
+	if !ok {
+		return body, 0, fmt.Errorf("redaction: 不支持的上游协议 %q", upstreamFormat)
+	}
+	root, err := decodeJSONObject(body)
+	if err != nil {
+		return body, 0, fmt.Errorf("redaction: %w", err)
+	}
+	var collector walkCollector
+	collectForFormat(format, root, skipSystem, &collector)
+	removed := 0
+	for _, target := range collector.targets {
+		if text, n := sanitizeOrphanText(target.text, table, vault); n > 0 {
+			target.set(text)
+			removed += n
+		}
+	}
+	if removed == 0 {
+		return body, 0, nil
+	}
+	for _, finish := range collector.finishes {
+		finish()
+	}
+	out, err := marshalCompactJSON(root)
+	if err != nil {
+		return body, 0, fmt.Errorf("redaction: 重序列化清理后的请求 JSON 失败: %w", err)
+	}
+	return out, removed, nil
+}
+
 // MaskRequestJSON 按四种上游协议的白名单文本节点结构化脱敏请求 JSON。
 //
 //   - 无命中、无提示词注入时直接返回原始 body 切片，Changed=false；

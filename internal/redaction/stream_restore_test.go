@@ -172,11 +172,11 @@ func TestTextStreamReplacerZeroBufferSplitAndWindow(t *testing.T) {
 		t.Fatalf("边界空格宽容还原失败: %+v", res)
 	}
 
-	// 孤儿占位符与掩码：原样保留并计数。
+	// 普通文本孤儿占位符与掩码：替换为安全提示并计数。
 	unk, _ := vault.Placeholder(KindIP, "never-recorded")
 	mask := FormatRedactedMask(KindAPIKey)
 	res = r.Push("v=" + unk + " m=" + mask)
-	if res.out != "v="+unk+" m="+mask || len(res.orphans) != 2 {
+	if res.out != "v="+orphanTextReplacement+" m="+orphanTextReplacement || len(res.orphans) != 2 {
 		t.Fatalf("孤儿检测失败: %+v", res)
 	}
 
@@ -205,6 +205,23 @@ func TestTextStreamReplacerZeroBufferSplitAndWindow(t *testing.T) {
 	res = r3.Push(more)
 	if r3.remain != "" || res.out != head+more {
 		t.Fatalf("超窗后应整体释放: outLen=%d remain=%q", len(res.out), r3.remain)
+	}
+}
+
+func TestStreamRestorerPlainTextOrphanReplacementAcrossChunks(t *testing.T) {
+	vault, table, _ := newRestoreFixture(t)
+	orphan := "__AIGW_PASSWORD_deadbeef__"
+	replacer := &textStreamReplacer{table: table, vault: vault}
+	cut := len(orphan) / 2
+	first := replacer.Push("before " + orphan[:cut])
+	second := replacer.Push(orphan[cut:] + " after")
+	flush, _ := replacer.Flush()
+	got := first.out + second.out + flush
+	if strings.Contains(got, orphan) || got != "before "+orphanTextReplacement+" after" {
+		t.Fatalf("跨 chunk 孤儿占位符未安全替换: %q", got)
+	}
+	if len(first.orphans)+len(second.orphans) != 1 {
+		t.Fatalf("孤儿计数不符: first=%v second=%v", first.orphans, second.orphans)
 	}
 }
 

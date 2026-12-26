@@ -190,59 +190,27 @@ func (p *CompiledPolicy) collectLayer1Spans(text string) []Span {
 }
 
 // scanExistingPlaceholders 扫描文本中已经存在的 __AIGW_*__ 占位符/掩码区间。
-// 这些区间内的文本不再重复替换、不重复计数。
+// 与响应还原器共用大小写宽容的匹配规则。区间按出现顺序排列且互不重叠，
+// 不合并相邻标记，便于逐个判断是否仍可还原。
 func scanExistingPlaceholders(text string) []interval {
-	if len(text) == 0 || !strings.Contains(text, PlaceholderPrefix) {
+	if !strings.Contains(text, "__") {
 		return nil
 	}
 	var out []interval
-	search := 0
-	for search < len(text) {
-		i := strings.Index(text[search:], PlaceholderPrefix)
-		if i < 0 {
+	for search := 0; search < len(text); {
+		start := indexFoldASCII(text, PlaceholderPrefix, search)
+		if start < 0 {
 			break
 		}
-		start := search + i
-		innerStart := start + len(PlaceholderPrefix)
-		if innerStart >= len(text) {
-			break
-		}
-		limit := innerStart + PlaceholderMaxLen
-		if limit > len(text) {
-			limit = len(text)
-		}
-		j := strings.Index(text[innerStart:limit], PlaceholderSuffix)
-		if j <= 0 {
-			search = innerStart
+		end, _, ok := matchPlaceholderTokenAt(text, start)
+		if !ok {
+			search = start + len(PlaceholderPrefix)
 			continue
 		}
-		inner := text[innerStart : innerStart+j]
-		end := innerStart + j + len(PlaceholderSuffix)
-		if isValidExistingPlaceholderInner(inner) {
-			out = append(out, interval{start: start, end: end})
-			search = end
-			continue
-		}
-		search = innerStart
+		out = append(out, interval{start: start, end: end})
+		search = end
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return normalizeIntervals(out)
-}
-
-func isValidExistingPlaceholderInner(inner string) bool {
-	if len(inner) == 0 || len(inner) > PlaceholderMaxLen {
-		return false
-	}
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if isASCIIAlnum(c) || c == '_' || c == ' ' {
-			continue
-		}
-		return false
-	}
-	return true
+	return out
 }
 
 // normalizeExternalSpan 清洗外部注入的 Layer 2 区间。
@@ -435,13 +403,14 @@ func (e *Engine) RedactText(text string, table *RequestTable, extraSpans []Span)
 			}
 			preview := PreviewSecret(raw)
 			match := Match{
-				Kind:    kind,
-				Action:  sp.Action,
-				Start:   sp.Start,
-				End:     sp.End,
-				Length:  sp.End - sp.Start,
-				Preview: preview,
-				Source:  sp.Source,
+				Kind:       kind,
+				Action:     sp.Action,
+				Start:      sp.Start,
+				End:        sp.End,
+				Length:     sp.End - sp.Start,
+				Preview:    preview,
+				LogPreview: PreviewSecretForLog(kind, raw),
+				Source:     sp.Source,
 			}
 			switch sp.Action {
 			case ActionMask:
@@ -506,13 +475,14 @@ func (e *Engine) RedactText(text string, table *RequestTable, extraSpans []Span)
 		for _, sp := range spans {
 			raw := text[sp.Start:sp.End]
 			result.Hits = append(result.Hits, Match{
-				Kind:    sp.Kind,
-				Action:  sp.Action,
-				Start:   sp.Start,
-				End:     sp.End,
-				Length:  sp.End - sp.Start,
-				Preview: PreviewSecret(raw),
-				Source:  sp.Source,
+				Kind:       sp.Kind,
+				Action:     sp.Action,
+				Start:      sp.Start,
+				End:        sp.End,
+				Length:     sp.End - sp.Start,
+				Preview:    PreviewSecret(raw),
+				LogPreview: PreviewSecretForLog(sp.Kind, raw),
+				Source:     sp.Source,
 			})
 		}
 	}

@@ -338,6 +338,24 @@ func TestRequestTable(t *testing.T) {
 
 // --- 预览 ---
 
+func TestPreviewSecretForLog(t *testing.T) {
+	cases := []struct {
+		kind string
+		raw  string
+		want string
+	}{
+		{KindPassword, "correct-horse", "co••••"},
+		{KindAPIKey, "sk-abcdefghijkl", "sk••••"},
+		{KindPrivateKey, "ab", "****"},
+		{KindEmail, "alice@example.com", "alic….com"},
+	}
+	for _, tc := range cases {
+		if got := PreviewSecretForLog(tc.kind, tc.raw); got != tc.want {
+			t.Errorf("PreviewSecretForLog(%q, %q) = %q, want %q", tc.kind, tc.raw, got, tc.want)
+		}
+	}
+}
+
 func TestPreviewSecret(t *testing.T) {
 	cases := []struct {
 		raw  string

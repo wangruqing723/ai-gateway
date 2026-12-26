@@ -3068,6 +3068,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 				}
 				st.summary.RestoredCount += stats.RestoredCount
 				st.summary.OrphanCount += stats.OrphanCount
+				st.summary.OrphanBlocked = st.summary.OrphanBlocked || stats.OrphanBlocked
 				if st.orphanAction != "" {
 					st.summary.OrphanAction = st.orphanAction
 				}

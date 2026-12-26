@@ -16,6 +16,7 @@ import (
 	"ai-gateway/internal/metrics"
 	"ai-gateway/internal/providerhealth"
 	"ai-gateway/internal/queue"
+	"ai-gateway/internal/redaction"
 )
 
 var redactionPlaceholderRE = regexp.MustCompile(`__AIGW_[A-Z0-9_]+_[0-9a-f]{8}__`)
@@ -258,6 +259,20 @@ func TestRedactionMaskRestoreNonStreamAndVaultFallback(t *testing.T) {
 	if len(logs2) != 1 || logs2[0].Redaction == nil || logs2[0].Redaction.RestoredCount < 1 {
 		t.Fatalf("第二轮应记录 Vault 还原计数: %#v", logs2)
 	}
+
+	// 历史消息同时携带有效和无效占位符：只移除后者，不能还原明文发给上游。
+	valid := redactionPlaceholderRE.FindString(body1)
+	rec3 := redactionPostInference(srv, "/v1/chat/completions",
+		`{"model":"client-model","messages":[{"role":"assistant","content":"`+valid+` __AIGW_API_KEY_deadbeef__"},{"role":"user","content":"password=__AIGW_REDACTED_PASSWORD__"}]}`)
+	mu.Lock()
+	body3 := lastRequest
+	mu.Unlock()
+	if !strings.Contains(body3, valid) || strings.Contains(body3, secret) || strings.Count(body3, "__AIGW_") != 1 || strings.Count(body3, "已移除无效脱敏占位符") != 2 {
+		t.Fatalf("历史消息应只保留有效占位符: %s", body3)
+	}
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), secret) || rec3.Header().Get("x-ai-gateway-redaction-hits") != "" {
+		t.Fatalf("清理历史标记不应计入新命中或影响还原: %d/%s", rec3.Code, rec3.Body.String())
+	}
 }
 
 func TestRedactionMaskRestoreStream(t *testing.T) {
@@ -309,6 +324,33 @@ func TestRedactionMaskRestoreStream(t *testing.T) {
 }
 
 func TestRedactionOrphanToolPlaceholderBlocked(t *testing.T) {
+	t.Run("普通回复只记录发现不阻断", func(t *testing.T) {
+		const orphanPlaceholder = "__AIGW_PASSWORD_deadbeef__"
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("content-type", "application/json")
+			_, _ = io.WriteString(w, openAIChatOKResponse(orphanPlaceholder))
+		}))
+		defer upstream.Close()
+		cfg := redactionBaseConfig(
+			map[string]*config.Provider{"public": {Name: "public", BaseURL: upstream.URL, Format: "openai", MaxConcurrent: 1, MaxQueueWait: 1000}},
+			[]config.Target{{Provider: "public", Model: "upstream"}},
+			"standard", redactionStandardPolicy(),
+		)
+		srv := newRedactionTestServer(t, cfg)
+		rec := redactionPostInference(srv, "/v1/chat/completions",
+			`{"model":"client-model","messages":[{"role":"user","content":"key sk-proj-1234567890abcdef"}]}`)
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), orphanPlaceholder) || !strings.Contains(rec.Body.String(), "[无法还原的脱敏内容]") {
+			t.Fatalf("普通文本孤儿应替换后放行，status/body = %d/%s", rec.Code, rec.Body.String())
+		}
+		logs := srv.metrics.Logs(metrics.LogFilter{Limit: 1})
+		if len(logs) != 1 || logs[0].Redaction == nil {
+			t.Fatalf("缺少请求日志: %#v", logs)
+		}
+		if logs[0].Redaction.OrphanCount != 1 || logs[0].Redaction.OrphanAction != "block" || logs[0].Redaction.OrphanBlocked {
+			t.Fatalf("普通文本孤儿摘要应仅记录发现、不应标记阻断: %#v", logs[0].Redaction)
+		}
+	})
+
 	const orphanResponse = `{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"upstream","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"content\":\"__AIGW_API_KEY_deadbeef__\"}"}}]},"finish_reason":"tool_calls"}]}`
 
 	t.Run("非流式502", func(t *testing.T) {
@@ -332,11 +374,14 @@ func TestRedactionOrphanToolPlaceholderBlocked(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "redaction_orphan_placeholder") {
 			t.Fatalf("响应缺少 redaction_orphan_placeholder: %s", rec.Body.String())
 		}
+		if strings.Contains(rec.Body.String(), "__AIGW_") {
+			t.Fatalf("502 错误不应回显占位符: %s", rec.Body.String())
+		}
 		logs := srv.metrics.Logs(metrics.LogFilter{Limit: 1})
 		if len(logs) != 1 || logs[0].Redaction == nil {
 			t.Fatalf("缺少请求日志: %#v", logs)
 		}
-		if logs[0].Redaction.OrphanCount < 1 || logs[0].Redaction.OrphanAction != "block" {
+		if logs[0].Redaction.OrphanCount < 1 || logs[0].Redaction.OrphanAction != "block" || !logs[0].Redaction.OrphanBlocked {
 			t.Fatalf("孤儿摘要异常: %#v", logs[0].Redaction)
 		}
 		if state, ok := srv.breaker.Snapshot()["public"]; ok && state.State == breaker.StateOpen {
@@ -373,8 +418,11 @@ func TestRedactionOrphanToolPlaceholderBlocked(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "redaction_orphan_placeholder") {
 			t.Fatalf("流式响应应包含 redaction_orphan_placeholder，实际: %s", rec.Body.String())
 		}
+		if strings.Contains(rec.Body.String(), "__AIGW_") {
+			t.Fatalf("SSE 错误不应回显占位符: %s", rec.Body.String())
+		}
 		logs := srv.metrics.Logs(metrics.LogFilter{Limit: 1})
-		if len(logs) != 1 || logs[0].Redaction == nil || logs[0].Redaction.OrphanCount < 1 {
+		if len(logs) != 1 || logs[0].Redaction == nil || logs[0].Redaction.OrphanCount < 1 || !logs[0].Redaction.OrphanBlocked {
 			t.Fatalf("流式孤儿摘要异常: %#v", logs)
 		}
 	})
@@ -539,7 +587,7 @@ func TestRedactionRerouteLocalPlaintextAndFailClosed(t *testing.T) {
 		)
 		srv := newRedactionTestServer(t, cfg)
 		rec := redactionPostInference(srv, "/v1/chat/completions",
-			`{"model":"client-model","messages":[{"role":"user","content":"host is 10.0.1.24"}]}`)
+			`{"model":"client-model","messages":[{"role":"user","content":"host is 10.0.1.24, old __AIGW_IP_deadbeef__"}]}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status/body = %d/%s", rec.Code, rec.Body.String())
 		}
@@ -553,8 +601,8 @@ func TestRedactionRerouteLocalPlaintextAndFailClosed(t *testing.T) {
 		if !strings.Contains(body, "10.0.1.24") || !strings.Contains(body, "local-model") {
 			t.Fatalf("本地目标应收到原始明文与分流模型，实际: %s", body)
 		}
-		if strings.Contains(body, "__AIGW_") {
-			t.Fatalf("本地分流不应发送占位符: %s", body)
+		if strings.Contains(body, "__AIGW_") || !strings.Contains(body, "已移除无效脱敏占位符") {
+			t.Fatalf("本地分流重建请求后仍应清理孤儿占位符: %s", body)
 		}
 		if h := rec.Header().Get("x-ai-gateway-redaction"); h != "rerouted" {
 			t.Fatalf("x-ai-gateway-redaction = %q, 期望 rerouted", h)
@@ -888,5 +936,20 @@ func TestRedactionDebugConsoleRouteModeCarriesSummary(t *testing.T) {
 	body, _ := gotBody.Load().(string)
 	if strings.Contains(body, "sk-proj-1234567890abcdef") {
 		t.Fatalf("debug 上游请求应已脱敏: %s", body)
+	}
+}
+
+func TestMergeMaskResultLimitsRedactionHitDetails(t *testing.T) {
+	summary := &metrics.RedactionSummary{}
+	matches := make([]redaction.Match, 57)
+	for i := range matches {
+		matches[i] = redaction.Match{Kind: "API_KEY", Action: redaction.ActionMask, Preview: "safe-preview", Placeholder: "masked"}
+	}
+	mergeMaskResult(summary, redaction.RequestMaskResult{HitCount: len(matches), Matches: matches})
+	if len(summary.HitDetails) != 50 || summary.HitDetailsOmitted != 7 {
+		t.Fatalf("明细上限/省略数错误: kept=%d omitted=%d", len(summary.HitDetails), summary.HitDetailsOmitted)
+	}
+	if summary.HitDetails[0].Kind != "API_KEY" || summary.HitDetails[0].Action != "mask" || summary.HitDetails[0].Preview != "safe-preview" || summary.HitDetails[0].Placeholder != "masked" {
+		t.Fatalf("命中字段未正确保存: %#v", summary.HitDetails[0])
 	}
 }

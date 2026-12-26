@@ -211,7 +211,22 @@ type Match struct {
 	End         int    `json:"end"`
 	Length      int    `json:"length"`
 	Preview     string `json:"preview"`
+	LogPreview  string `json:"-"`
 	Source      string `json:"source"`
+}
+
+// PreviewSecretForLog 为高敏类别提供仅含前两个字符的日志预览；其余内容统一遮蔽。
+func PreviewSecretForLog(kind, raw string) string {
+	switch normalizeKind(kind) {
+	case KindPrivateKey, KindAPIKey, KindJWT, KindConnStr, KindPassword, KindHighEntropy:
+		runes := []rune(raw)
+		if len(runes) <= 2 {
+			return "****"
+		}
+		return string(runes[:2]) + "••••"
+	default:
+		return PreviewSecret(raw)
+	}
 }
 
 // RedactTextResult 是单次文本脱敏的结果。

@@ -827,9 +827,8 @@
                     if (r.reroutedTo) return '本地分流';
                     if (r.failClosed) return '脱敏失败';
                     if (Number(r.orphanCount || 0) > 0) {
-                        return r.orphanAction === 'warn'
-                            ? `脱敏告警 ${r.orphanCount}`
-                            : `脱敏孤儿 ${r.orphanCount}`;
+                        if (r.orphanBlocked) return `孤儿占位符已阻断 ${r.orphanCount}`;
+                        return `发现孤儿 ${r.orphanCount}`;
                     }
                     if (Number(r.hitCount || 0) > 0) return `脱敏 ${r.hitCount} 命中`;
                     return r.applied ? '已脱敏' : '脱敏零命中';
@@ -840,7 +839,10 @@
                     if (!r) return 'bg-white/[.05] text-muted';
                     if (r.blocked || r.failClosed) return 'border-danger/30 bg-danger/10 text-rose-100';
                     if (r.reroutedTo) return 'border-violet/30 bg-violet/10 text-violet';
-                    if (Number(r.orphanCount || 0) > 0) return 'border-warn/30 bg-warn/10 text-amber-100';
+                    if (Number(r.orphanCount || 0) > 0) {
+                        if (r.orphanBlocked) return 'border-danger/30 bg-danger/10 text-rose-100';
+                        return 'border-warn/30 bg-warn/10 text-amber-100';
+                    }
                     if (Number(r.hitCount || 0) > 0) return 'border-cyan2/30 bg-cyan2/10 text-cyan';
                     return 'bg-white/[.05] text-muted';
                 },
@@ -854,6 +856,11 @@
                     return parts.length ? parts.join('、') : '无';
                 },
 
+                logRedactionHitAction(action) {
+                    const labels = { mask: '可逆替换', redact: '不可逆掩码', warn: '告警保留', block: '阻断' };
+                    return labels[action] || action || '—';
+                },
+
                 logRedactionStateText(log) {
                     const r = log?.redaction;
                     if (!r) return '—';
@@ -861,7 +868,9 @@
                     if (r.failClosed) return 'Fail-Closed 阻断';
                     if (r.reroutedTo) return `已分流到 ${r.reroutedTo}`;
                     if (Number(r.orphanCount || 0) > 0) {
-                        return `孤儿占位符 ${r.orphanCount}（${r.orphanAction === 'warn' ? '告警放行' : '阻断'}）`;
+                        return r.orphanBlocked
+                            ? `发现孤儿占位符 ${r.orphanCount}（工具参数已阻断）`
+                            : `发现孤儿占位符 ${r.orphanCount}（未触发孤儿阻断）`;
                     }
                     return r.applied ? '已脱敏并正常转发' : '未发生替换';
                 },
