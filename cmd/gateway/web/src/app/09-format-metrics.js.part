@@ -831,7 +831,7 @@
                         return `发现孤儿 ${r.orphanCount}`;
                     }
                     if (Number(r.hitCount || 0) > 0) return `脱敏 ${r.hitCount} 命中`;
-                    return r.applied ? '已脱敏' : '脱敏零命中';
+                    return r.applied ? '未命中' : '脱敏零命中';
                 },
 
                 logRedactionBadgeClass(log) {
@@ -872,6 +872,8 @@
                             ? `发现孤儿占位符 ${r.orphanCount}（响应已阻断）`
                             : `发现孤儿占位符 ${r.orphanCount}（未触发孤儿阻断）`;
                     }
+                    // applied 表示策略已执行，不代表实际命中或替换。
+                    if (r.applied && Number(r.hitCount || 0) === 0) return '已扫描，未命中敏感信息';
                     return r.applied ? '已脱敏并正常转发' : '未发生替换';
                 },
 
