@@ -31,6 +31,7 @@
                     document.addEventListener('visibilitychange', this._monitorVisibilityHandler);
                     this.$watch('activeTab', (tab, oldTab) => {
                         if (tab === oldTab) return;
+                        if (oldTab === 'logs') this.closeLogDetails();
                         if (oldTab === 'providers') {
                             this._providerBalancesSequence++;
                             this._providerBalancesReadController?.abort();

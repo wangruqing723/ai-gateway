@@ -13,6 +13,10 @@ const (
 	// maxToolCallBufferBytes 是单个工具调用参数的缓冲上限（4 MiB），
 	// 超过后按 orphanToolAction 处理（block 阻断 / warn 放行），防止恶意大包 OOM。
 	maxToolCallBufferBytes = 4 << 20
+	// SSE 事件包含对 JSON 文本二次转义以及元信息；限制无边界事件的累计大小。
+	maxStructuredSSEEventBytes = 8 << 20
+	// 限制同时打开的选项/内容块，避免大量极短增量绕过字节上限。
+	maxStructuredTextParts = 256
 	// streamTextWindowMax 是普通文本前缀滑动窗口暂存尾部的最长字节数。
 	streamTextWindowMax = 64
 )
@@ -57,9 +61,10 @@ func maxInt(a, b int) int {
 //     待下一个 chunk 拼齐后还原再吐出；
 //   - 还原结果直接作为文本返回，由调用方用 JSON 编解码写回事件字段，保证转义安全。
 type textStreamReplacer struct {
-	table  *RequestTable
-	vault  *Vault
-	remain string
+	table      *RequestTable
+	vault      *Vault
+	remain     string
+	structured strings.Builder
 }
 
 type textPushResult struct {
@@ -354,6 +359,7 @@ type responsesTextMeta struct {
 	hasOutputIndex  bool
 	contentIndex    int
 	hasContentIndex bool
+	hasLogProbs     bool
 }
 
 // StreamRestorer 是响应 SSE 字节流的还原器。
@@ -362,15 +368,17 @@ type responsesTextMeta struct {
 //
 //   - 每读到上游/转换器产出的一段 SSE 字节，调用 Feed(chunk) 并把返回的 out 写出并 Flush；
 //   - 流结束时调用 Flush() 处理残留前缀窗口与未闭合事件；
-//   - 若 Feed/Flush 返回 *OrphanPlaceholderError，说明工具参数中出现孤儿占位符或
-//     不可逆掩码且策略为 block：污染工具调用字节已被丢弃，调用方应写出协议合规的
-//     SSE error 事件并中止流；
+//   - 若 Feed/Flush 返回 *OrphanPlaceholderError，未通过校验的工具参数或结构化文本
+//     会被丢弃，调用方应写出协议合规的 SSE error 事件并中止流；
 //   - 原子文本 delta 在无潜在前缀时零缓冲原样透传，跨 chunk 切碎的占位符会被无缝还原。
 type StreamRestorer struct {
-	clientFormat string
-	table        *RequestTable
-	vault        *Vault
-	block        bool
+	clientFormat            string
+	table                   *RequestTable
+	vault                   *Vault
+	block                   bool
+	structured              bool
+	structuredBytes         int
+	structuredRestoredBytes int
 
 	pending []byte
 	stats   RestoreStats
@@ -396,13 +404,14 @@ type StreamRestorer struct {
 
 // NewStreamRestorer 创建流式响应还原器。
 // clientFormat 取 anthropic / openai-chat / openai-responses；
-// orphanToolAction 默认（空/未知）为 block，显式 "warn" 时放行告警。
-func NewStreamRestorer(clientFormat string, table *RequestTable, vault *Vault, orphanToolAction string) *StreamRestorer {
+// 工具参数按策略处理，显式结构化文本始终先缓冲校验。
+func NewStreamRestorer(clientFormat string, table *RequestTable, vault *Vault, policy ResponseRestorePolicy) *StreamRestorer {
 	return &StreamRestorer{
 		clientFormat:  normalizeRestoreClientFormat(clientFormat),
 		table:         table,
 		vault:         vault,
-		block:         orphanActionBlocks(orphanToolAction),
+		block:         orphanActionBlocks(policy.OrphanToolAction),
+		structured:    policy.StructuredOutput,
 		textReplacers: make(map[string]*textStreamReplacer),
 		textMeta:      make(map[string]textStreamMeta),
 		respTextMeta:  make(map[string]responsesTextMeta),
@@ -448,7 +457,7 @@ func (s *StreamRestorer) Flush() ([]byte, error) {
 	case "openai-responses":
 		more, err = s.finalizeResponses()
 	default:
-		more = s.flushAllText()
+		more, err = s.flushAllText()
 	}
 	if len(more) > 0 {
 		out = append(out, more...)
@@ -461,6 +470,9 @@ func (s *StreamRestorer) drain(final bool) ([]byte, error) {
 	for {
 		idx, delimLen := findSSEEventBoundary(s.pending)
 		if idx < 0 {
+			if s.structured && len(s.pending) > maxStructuredSSEEventBytes {
+				return out, structuredRestoreError(&s.stats, nil, structuredTooLarge)
+			}
 			if !final || len(s.pending) == 0 {
 				break
 			}
@@ -491,6 +503,9 @@ func (s *StreamRestorer) drain(final bool) ([]byte, error) {
 }
 
 func (s *StreamRestorer) processEvent(raw []byte) ([]byte, error) {
+	if s.structured && len(raw) > maxStructuredSSEEventBytes {
+		return nil, structuredRestoreError(&s.stats, nil, structuredTooLarge)
+	}
 	e := parseSSEEvent(raw)
 	if len(e.dataLines) == 0 {
 		return raw, nil
@@ -513,6 +528,9 @@ func (s *StreamRestorer) processEvent(raw []byte) ([]byte, error) {
 	dec.UseNumber()
 	var data map[string]any
 	if err := dec.Decode(&data); err != nil || data == nil {
+		if s.structured {
+			return nil, structuredRestoreError(&s.stats, nil, structuredUncertain)
+		}
 		return raw, nil
 	}
 	var (
@@ -548,7 +566,7 @@ func chatTextKey(ci int) string       { return fmt.Sprintf("c:%d", ci) }
 
 func responsesTextKey(itemID string, outIdx int, contentIdx int) string {
 	if itemID != "" {
-		return "r:item:" + itemID
+		return fmt.Sprintf("r:item:%s:%d", itemID, contentIdx)
 	}
 	return fmt.Sprintf("r:idx:%d:%d", outIdx, contentIdx)
 }
@@ -571,21 +589,69 @@ func (s *StreamRestorer) getTextReplacer(key string) *textStreamReplacer {
 	if r == nil {
 		r = &textStreamReplacer{table: s.table, vault: s.vault}
 		s.textReplacers[key] = r
+		if len(s.textOrder) > 2*len(s.textReplacers)+32 {
+			order := s.textOrder[:0]
+			for _, oldKey := range s.textOrder {
+				if oldKey != key && s.textReplacers[oldKey] != nil {
+					order = append(order, oldKey)
+				}
+			}
+			clear(s.textOrder[len(order):])
+			s.textOrder = order
+		}
 		s.textOrder = append(s.textOrder, key)
 	}
 	return r
 }
 
-func (s *StreamRestorer) addTextPush(res textPushResult) {
+func (s *StreamRestorer) pushText(key, text string) (string, error) {
+	if s.structured {
+		if len(text) > maxStructuredTextBytes-s.structuredBytes ||
+			(s.textReplacers[key] == nil && len(s.textReplacers) >= maxStructuredTextParts) {
+			return "", structuredRestoreError(&s.stats, nil, structuredTooLarge)
+		}
+		s.getTextReplacer(key).structured.WriteString(text)
+		s.structuredBytes += len(text)
+		return "", nil
+	}
+	res := s.getTextReplacer(key).Push(text)
 	s.stats.RestoredCount += res.restored
 	s.stats.OrphanCount += len(res.orphans)
+	return res.out, nil
 }
 
-func (s *StreamRestorer) restorePlainText(str string) string {
-	out, n, orphans := restoreResponseText(str, s.table, s.vault)
-	s.stats.RestoredCount += n
-	s.stats.OrphanCount += len(orphans)
-	return out
+func (s *StreamRestorer) restoreSnapshot(restore func(*restoreContext) (bool, error)) (bool, error) {
+	ctx := restoreContext{
+		table: s.table, vault: s.vault, structured: s.structured, stats: s.stats,
+		structuredRestoredBytes: s.structuredRestoredBytes,
+	}
+	changed, err := restore(&ctx)
+	s.stats = ctx.stats
+	s.structuredRestoredBytes = ctx.structuredRestoredBytes
+	return changed, err
+}
+
+func (s *StreamRestorer) flushText(key string) (string, error) {
+	r := s.textReplacers[key]
+	if r == nil {
+		return "", nil
+	}
+	delete(s.textReplacers, key)
+	delete(s.textMeta, key)
+	delete(s.respTextMeta, key)
+	if !s.structured {
+		rem, _ := r.Flush()
+		return rem, nil
+	}
+	text := r.structured.String()
+	s.structuredBytes -= len(text)
+	var out string
+	_, err := s.restoreSnapshot(func(ctx *restoreContext) (bool, error) {
+		var restoreErr error
+		out, restoreErr = ctx.restoreStructuredText(text)
+		return out != text, restoreErr
+	})
+	return out, err
 }
 
 func (s *StreamRestorer) restoreToolArgs(raw, toolName, toolID string) (string, error) {
@@ -611,23 +677,19 @@ func (s *StreamRestorer) handleBufferOverflow(toolName, toolID string) error {
 	return nil
 }
 
-func (s *StreamRestorer) flushAllText() []byte {
+func (s *StreamRestorer) flushAllText() ([]byte, error) {
 	if len(s.textReplacers) == 0 {
-		return nil
+		return nil, nil
 	}
 	var out []byte
 	for _, key := range s.textOrder {
-		r, ok := s.textReplacers[key]
-		if !ok {
-			continue
-		}
-		rem, has := r.Flush()
 		meta := s.textMeta[key]
 		respMeta, hasRespMeta := s.respTextMeta[key]
-		delete(s.textReplacers, key)
-		delete(s.textMeta, key)
-		delete(s.respTextMeta, key)
-		if !has || rem == "" {
+		rem, err := s.flushText(key)
+		if err != nil {
+			return nil, err
+		}
+		if rem == "" {
 			continue
 		}
 		switch s.clientFormat {
@@ -644,7 +706,7 @@ func (s *StreamRestorer) flushAllText() []byte {
 		}
 	}
 	s.textOrder = s.textOrder[:0]
-	return out
+	return out, nil
 }
 
 func contentsMetaFromText(meta textStreamMeta) responsesTextMeta {
@@ -678,6 +740,9 @@ func renderResponsesTextDelta(meta responsesTextMeta, text string) []byte {
 	}
 	if meta.hasContentIndex {
 		data["content_index"] = meta.contentIndex
+	}
+	if meta.hasLogProbs {
+		data["logprobs"] = []any{}
 	}
 	return renderSSEEvent("response.output_text.delta", data)
 }
@@ -734,7 +799,11 @@ func (s *StreamRestorer) handleAnthropicEvent(e *parsedSSEEvent, data map[string
 			return more, true, err
 		}
 		out = append(out, more...)
-		out = append(out, s.flushAnthropicTextAll()...)
+		text, err := s.flushAllText()
+		if err != nil {
+			return nil, true, err
+		}
+		out = append(out, text...)
 		if len(out) == 0 {
 			return nil, false, nil
 		}
@@ -779,11 +848,12 @@ func (s *StreamRestorer) handleAnthropicBlockStart(e *parsedSSEEvent, data map[s
 		if txt, ok := block["text"].(string); ok && txt != "" {
 			key := anthropicTextKey(idx)
 			s.setTextMeta(key, textStreamMeta{anthropicIndex: idx})
-			r := s.getTextReplacer(key)
-			res := r.Push(txt)
-			s.addTextPush(res)
-			if res.out != txt {
-				block["text"] = res.out
+			out, err := s.pushText(key, txt)
+			if err != nil {
+				return nil, true, err
+			}
+			if out != txt {
+				block["text"] = out
 				return e.render(data), true, nil
 			}
 		}
@@ -802,16 +872,20 @@ func (s *StreamRestorer) handleAnthropicBlockDelta(e *parsedSSEEvent, data map[s
 	switch jsonMapString(delta, "type") {
 	case "text_delta":
 		txt, ok := delta["text"].(string)
-		if !ok {
+		if !ok || (s.structured && txt == "") {
 			return nil, false, nil
 		}
 		key := anthropicTextKey(idx)
 		s.setTextMeta(key, textStreamMeta{anthropicIndex: idx})
-		r := s.getTextReplacer(key)
-		res := r.Push(txt)
-		s.addTextPush(res)
-		if res.out != txt {
-			delta["text"] = res.out
+		out, err := s.pushText(key, txt)
+		if err != nil {
+			return nil, true, err
+		}
+		if s.structured {
+			return nil, true, nil
+		}
+		if out != txt {
+			delta["text"] = out
 			return e.render(data), true, nil
 		}
 		return nil, false, nil
@@ -862,7 +936,11 @@ func (s *StreamRestorer) handleAnthropicBlockStop(e *parsedSSEEvent, data map[st
 		}
 		return out, true, nil
 	}
-	if rem, ok := s.flushAnthropicText(idx); ok {
+	rem, err := s.flushText(anthropicTextKey(idx))
+	if err != nil {
+		return nil, true, err
+	}
+	if rem != "" {
 		var out []byte
 		out = append(out, renderAnthropicTextDelta(idx, rem)...)
 		out = append(out, e.raw...)
@@ -934,37 +1012,13 @@ func (s *StreamRestorer) finishAnthropicTool(buf *anthropicToolBuffer, e *parsed
 	return out, nil
 }
 
-func (s *StreamRestorer) flushAnthropicText(idx int) (string, bool) {
-	key := anthropicTextKey(idx)
-	r := s.textReplacers[key]
-	if r == nil {
-		return "", false
-	}
-	rem, has := r.Flush()
-	delete(s.textReplacers, key)
-	delete(s.textMeta, key)
-	if !has || rem == "" {
-		return "", false
-	}
-	return rem, true
-}
-
-func (s *StreamRestorer) flushAnthropicTextAll() []byte {
-	if len(s.textReplacers) == 0 {
-		return nil
-	}
-	return s.flushAllText()
-}
-
 func (s *StreamRestorer) finalizeAnthropic() ([]byte, error) {
-	var out []byte
-	more, err := s.finalizeAnthropicTools()
-	out = append(out, more...)
+	out, err := s.finalizeAnthropicTools()
 	if err != nil {
 		return out, err
 	}
-	out = append(out, s.flushAnthropicTextAll()...)
-	return out, nil
+	text, err := s.flushAllText()
+	return append(out, text...), err
 }
 
 func (s *StreamRestorer) finalizeAnthropicTools() ([]byte, error) {
@@ -1154,21 +1208,31 @@ func (s *StreamRestorer) handleChatEvent(e *parsedSSEEvent, data map[string]any)
 			state = nil
 		}
 
-		// 普通文本增量走前缀滑动窗口。
+		// 普通文本走前缀窗口；结构化文本待选项结束后校验再输出。
 		if contentStr, ok := delta["content"].(string); ok && contentStr != "" {
 			key := chatTextKey(ci)
 			s.setTextMeta(key, textStreamMeta{chatChoice: ci})
-			r := s.getTextReplacer(key)
-			res := r.Push(contentStr)
-			s.addTextPush(res)
-			if res.out != contentStr {
-				delta["content"] = res.out
+			out, err := s.pushText(key, contentStr)
+			if err != nil {
+				return pre, true, err
+			}
+			if s.structured {
+				delete(delta, "content")
+				// 原始 token 的 logprobs 与缓冲后的文本不再对应，也可能带有占位符。
+				delete(cm, "logprobs")
+				modified = true
+			} else if out != contentStr {
+				delta["content"] = out
 				modified = true
 			}
 		}
 
 		if hasFinish {
-			if rem, ok := s.flushChatText(ci); ok {
+			rem, err := s.flushText(chatTextKey(ci))
+			if err != nil {
+				return nil, true, err
+			}
+			if rem != "" {
 				pre = append(pre, s.renderChatContentChunk(ci, rem)...)
 			}
 			if st := s.chatStates[ci]; st != nil {
@@ -1270,21 +1334,6 @@ func (s *StreamRestorer) flushChatState(ci int, state *chatChoiceState) ([]byte,
 	return renderSSEEvent("", chunk), nil
 }
 
-func (s *StreamRestorer) flushChatText(ci int) (string, bool) {
-	key := chatTextKey(ci)
-	r := s.textReplacers[key]
-	if r == nil {
-		return "", false
-	}
-	rem, has := r.Flush()
-	delete(s.textReplacers, key)
-	delete(s.textMeta, key)
-	if !has || rem == "" {
-		return "", false
-	}
-	return rem, true
-}
-
 func (s *StreamRestorer) finalizeChat() ([]byte, error) {
 	var out []byte
 	if len(s.chatStates) > 0 {
@@ -1304,8 +1353,8 @@ func (s *StreamRestorer) finalizeChat() ([]byte, error) {
 			out = append(out, chunk...)
 		}
 	}
-	out = append(out, s.flushAllText()...)
-	return out, nil
+	text, err := s.flushAllText()
+	return append(out, text...), err
 }
 
 // ── OpenAI Responses 流式处理 ────────────────────
@@ -1449,6 +1498,10 @@ func (s *StreamRestorer) responsesTextMetaFromEvent(data map[string]any, prior r
 }
 
 func (s *StreamRestorer) handleResponsesTextDelta(e *parsedSSEEvent, data map[string]any) ([]byte, bool, error) {
+	orig, _ := data["delta"].(string)
+	if s.structured && orig == "" {
+		return nil, true, nil
+	}
 	itemID := jsonMapString(data, "item_id")
 	outIdx, _ := jsonMapInt(data, "output_index")
 	contentIdx, _ := jsonMapInt(data, "content_index")
@@ -1465,6 +1518,9 @@ func (s *StreamRestorer) handleResponsesTextDelta(e *parsedSSEEvent, data map[st
 		meta = prior
 	}
 	meta = s.responsesTextMetaFromEvent(data, meta)
+	if _, exists := data["logprobs"]; s.structured && exists {
+		meta.hasLogProbs = true
+	}
 	s.respTextMeta[key] = meta
 	s.setTextMeta(key, textStreamMeta{
 		respItemID:     meta.itemID,
@@ -1472,32 +1528,37 @@ func (s *StreamRestorer) handleResponsesTextDelta(e *parsedSSEEvent, data map[st
 		respContentIdx: meta.contentIndex,
 	})
 
-	orig, _ := data["delta"].(string)
-	r := s.getTextReplacer(key)
-	res := r.Push(orig)
-	s.addTextPush(res)
-	if res.out != orig {
-		data["delta"] = res.out
+	out, err := s.pushText(key, orig)
+	if err != nil {
+		return nil, true, err
+	}
+	if s.structured {
+		return nil, true, nil
+	}
+	if out != orig {
+		data["delta"] = out
 		return e.render(data), true, nil
 	}
 	return nil, false, nil
-}
-
-func (s *StreamRestorer) collectResponsesTextMetaFromEvent(data map[string]any) responsesTextMeta {
-	return s.responsesTextMetaFromEvent(data, responsesTextMeta{})
 }
 
 func (s *StreamRestorer) handleResponsesTextDone(e *parsedSSEEvent, data map[string]any) ([]byte, bool, error) {
 	itemID := jsonMapString(data, "item_id")
 	outIdx, hasOut := jsonMapInt(data, "output_index")
 	contentIdx, hasContent := jsonMapInt(data, "content_index")
-	prefix := s.flushResponsesTextMatching(itemID, outIdx, hasOut, contentIdx, hasContent)
-
-	modified := false
-	if str, ok := data["text"].(string); ok {
-		out := s.restorePlainText(str)
-		if out != str {
-			data["text"] = out
+	prefix, err := s.flushResponsesTextMatching(itemID, outIdx, hasOut, contentIdx, hasContent)
+	if err != nil {
+		return nil, true, err
+	}
+	modified, err := s.restoreSnapshot(func(ctx *restoreContext) (bool, error) {
+		return ctx.restoreTextKey(data, "text", true)
+	})
+	if err != nil {
+		return nil, true, err
+	}
+	if s.structured {
+		if _, exists := data["logprobs"]; exists {
+			data["logprobs"] = []any{}
 			modified = true
 		}
 	}
@@ -1519,20 +1580,21 @@ func (s *StreamRestorer) handleResponsesContentPart(e *parsedSSEEvent, data map[
 	outIdx, hasOut := jsonMapInt(data, "output_index")
 	contentIdx, hasContent := jsonMapInt(data, "content_index")
 	var prefix []byte
-	if jsonMapString(data, "type") == "response.content_part.done" {
-		prefix = s.flushResponsesTextMatching(itemID, outIdx, hasOut, contentIdx, hasContent)
-	}
-	modified := false
-	if part, ok := data["part"].(map[string]any); ok {
-		for _, key := range []string{"text", "refusal"} {
-			if str, ok := part[key].(string); ok {
-				out := s.restorePlainText(str)
-				if out != str {
-					part[key] = out
-					modified = true
-				}
-			}
+	if jsonMapString(data, "type") == "response.content_part.done" || e.eventName == "response.content_part.done" {
+		var err error
+		prefix, err = s.flushResponsesTextMatching(itemID, outIdx, hasOut, contentIdx, hasContent)
+		if err != nil {
+			return nil, true, err
 		}
+	}
+	part, _ := data["part"].(map[string]any)
+	modified, err := s.restoreSnapshot(func(ctx *restoreContext) (bool, error) {
+		changed, err := ctx.restoreTextKey(part, "text", jsonMapString(part, "type") != "refusal")
+		refusalChanged, _ := ctx.restoreTextKey(part, "refusal", false)
+		return changed || refusalChanged, err
+	})
+	if err != nil {
+		return nil, true, err
 	}
 	if len(prefix) == 0 && !modified {
 		return nil, false, nil
@@ -1549,7 +1611,19 @@ func (s *StreamRestorer) handleResponsesContentPart(e *parsedSSEEvent, data map[
 
 func (s *StreamRestorer) handleResponsesItemAdded(e *parsedSSEEvent, data map[string]any) ([]byte, bool, error) {
 	item, ok := data["item"].(map[string]any)
-	if !ok || jsonMapString(item, "type") != "function_call" {
+	if !ok {
+		return nil, false, nil
+	}
+	if itemType := jsonMapString(item, "type"); itemType != "function_call" {
+		if s.structured && itemType == "message" {
+			modified, err := s.restoreSnapshot(func(ctx *restoreContext) (bool, error) { return ctx.restoreMessageText(item) })
+			if err != nil {
+				return nil, true, err
+			}
+			if modified {
+				return e.render(data), true, nil
+			}
+		}
 		return nil, false, nil
 	}
 	itemID := jsonMapString(item, "id")
@@ -1712,39 +1786,6 @@ func (s *StreamRestorer) handleResponsesArgsDone(e *parsedSSEEvent, data map[str
 	return out, true, nil
 }
 
-func (s *StreamRestorer) restoreResponsesMessageItemStream(item map[string]any) bool {
-	modified := false
-	switch content := item["content"].(type) {
-	case string:
-		if out := s.restorePlainText(content); out != content {
-			item["content"] = out
-			modified = true
-		}
-	case []any:
-		for _, part := range content {
-			pm, ok := part.(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, key := range []string{"text", "refusal"} {
-				if str, ok := pm[key].(string); ok {
-					if out := s.restorePlainText(str); out != str {
-						pm[key] = out
-						modified = true
-					}
-				}
-			}
-		}
-	}
-	if refusal, ok := item["refusal"].(string); ok {
-		if out := s.restorePlainText(refusal); out != refusal {
-			item["refusal"] = out
-			modified = true
-		}
-	}
-	return modified
-}
-
 func (s *StreamRestorer) handleResponsesItemDone(e *parsedSSEEvent, data map[string]any) ([]byte, bool, error) {
 	item, ok := data["item"].(map[string]any)
 	if !ok {
@@ -1754,8 +1795,14 @@ func (s *StreamRestorer) handleResponsesItemDone(e *parsedSSEEvent, data map[str
 	case "message":
 		itemID := jsonMapString(item, "id")
 		outIdx, hasOut := jsonMapInt(data, "output_index")
-		prefix := s.flushResponsesTextMatching(itemID, outIdx, hasOut, 0, false)
-		modified := s.restoreResponsesMessageItemStream(item)
+		prefix, err := s.flushResponsesTextMatching(itemID, outIdx, hasOut, 0, false)
+		if err != nil {
+			return nil, true, err
+		}
+		modified, err := s.restoreSnapshot(func(ctx *restoreContext) (bool, error) { return ctx.restoreMessageText(item) })
+		if err != nil {
+			return nil, true, err
+		}
 		if len(prefix) == 0 && !modified {
 			return nil, false, nil
 		}
@@ -1857,7 +1904,11 @@ func (s *StreamRestorer) handleResponsesCompleted(e *parsedSSEEvent, data map[st
 	if err != nil {
 		return prefix, true, err
 	}
-	prefix = append(prefix, s.flushAllText()...)
+	text, err := s.flushAllText()
+	if err != nil {
+		return nil, true, err
+	}
+	prefix = append(prefix, text...)
 	modified := false
 	if respMap, ok := data["response"].(map[string]any); ok {
 		if output, ok := respMap["output"].([]any); ok {
@@ -1868,9 +1919,11 @@ func (s *StreamRestorer) handleResponsesCompleted(e *parsedSSEEvent, data map[st
 				}
 				switch jsonMapString(item, "type") {
 				case "message":
-					if s.restoreResponsesMessageItemStream(item) {
-						modified = true
+					changed, err := s.restoreSnapshot(func(ctx *restoreContext) (bool, error) { return ctx.restoreMessageText(item) })
+					if err != nil {
+						return nil, true, err
 					}
+					modified = modified || changed
 				case "function_call":
 					itemID := jsonMapString(item, "id")
 					outIdx, hasOut := jsonMapInt(item, "output_index")
@@ -1924,16 +1977,12 @@ func (s *StreamRestorer) handleResponsesCompleted(e *parsedSSEEvent, data map[st
 }
 
 // flushResponsesTextMatching 冲刷匹配指定 item/output_index 的所有普通文本窗口。
-func (s *StreamRestorer) flushResponsesTextMatching(itemID string, outIdx int, hasOut bool, contentIdx int, hasContent bool) []byte {
+func (s *StreamRestorer) flushResponsesTextMatching(itemID string, outIdx int, hasOut bool, contentIdx int, hasContent bool) ([]byte, error) {
 	if len(s.textReplacers) == 0 {
-		return nil
+		return nil, nil
 	}
 	var out []byte
 	for _, key := range s.textOrder {
-		r, ok := s.textReplacers[key]
-		if !ok {
-			continue
-		}
 		meta, ok := s.respTextMeta[key]
 		if !ok {
 			continue
@@ -1941,26 +1990,23 @@ func (s *StreamRestorer) flushResponsesTextMatching(itemID string, outIdx int, h
 		match := false
 		if itemID != "" && meta.itemID != "" {
 			match = meta.itemID == itemID
-			if match && hasContent && meta.hasContentIndex && meta.contentIndex != contentIdx {
-				match = false
-			}
 		} else if hasOut && meta.hasOutputIndex {
 			match = meta.outputIndex == outIdx
 		} else if itemID != "" {
 			match = meta.itemID == itemID
 		}
-		if !match {
+		if !match || (hasContent && meta.hasContentIndex && meta.contentIndex != contentIdx) {
 			continue
 		}
-		rem, has := r.Flush()
-		delete(s.textReplacers, key)
-		delete(s.respTextMeta, key)
-		delete(s.textMeta, key)
-		if has && rem != "" {
+		rem, err := s.flushText(key)
+		if err != nil {
+			return nil, err
+		}
+		if rem != "" {
 			out = append(out, renderResponsesTextDelta(meta, rem)...)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *StreamRestorer) finalizeOpenResponsesTools(includeItemDone bool) ([]byte, error) {
@@ -2045,11 +2091,11 @@ func (s *StreamRestorer) finalizeResponses() ([]byte, error) {
 	if err != nil {
 		return out, err
 	}
-	out = append(out, s.flushAllText()...)
-	return out, nil
+	text, err := s.flushAllText()
+	return append(out, text...), err
 }
 
-// dropOpenState 在收到终止性错误事件时丢弃尚未闭合的缓冲（不写出半截工具调用）。
+// dropOpenState 在终止性错误之后丢弃未校验的输出，不在 Flush 时补发。
 func (s *StreamRestorer) dropOpenState() {
 	if s.anthTools != nil {
 		s.anthTools = make(map[int]*anthropicToolBuffer)
@@ -2070,4 +2116,5 @@ func (s *StreamRestorer) dropOpenState() {
 		s.respTextMeta = make(map[string]responsesTextMeta)
 	}
 	s.textOrder = nil
+	s.structuredBytes = 0
 }

@@ -162,9 +162,9 @@
                     // 首帧回落默认色、下一帧才变色的闪烁。
                     this.assignClientModelColors(logs);
                     this.requestLogs = logs;
-                    // 轮询刷新时同一请求 ID 保持展开；筛选后该行消失则收起，避免状态指向不可见日志。
+                    // 同一请求（ID + 开始时间）保持展开；该行消失时清除已加载的明细。
                     if (this.expandedLogId && !logs.some((log) => this.logKey(log) === this.expandedLogId)) {
-                        this.expandedLogId = null;
+                        this.closeLogDetails();
                     }
                 },
 

@@ -215,18 +215,22 @@ type Match struct {
 	Source      string `json:"source"`
 }
 
-// PreviewSecretForLog 为高敏类别提供仅含前两个字符的日志预览；其余内容统一遮蔽。
+// PreviewSecretForLog 仅让已知的普通 PII 类别使用通用预览；高敏和自定义类别
+// 只显示前两个字符（短于或等于两个字符则完全遮蔽）。
 func PreviewSecretForLog(kind, raw string) string {
 	switch normalizeKind(kind) {
-	case KindPrivateKey, KindAPIKey, KindJWT, KindConnStr, KindPassword, KindHighEntropy:
-		runes := []rune(raw)
-		if len(runes) <= 2 {
-			return "****"
-		}
-		return string(runes[:2]) + "••••"
-	default:
+	case KindIP, KindEmail, KindPhone, KindIDCard, KindBankCard, KindHomePath, KindMAC:
 		return PreviewSecret(raw)
 	}
+	end := 0
+	for i := 0; i < 2; i++ {
+		_, n := utf8.DecodeRuneInString(raw[end:])
+		end += n
+	}
+	if end >= len(raw) {
+		return "****"
+	}
+	return raw[:end] + "••••"
 }
 
 // RedactTextResult 是单次文本脱敏的结果。

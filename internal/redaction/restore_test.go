@@ -129,7 +129,7 @@ func TestRestoreResponseJSONAnthropic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, stats, err := RestoreResponseJSON("anthropic", rawBody, table, vault, "block")
+	out, stats, err := RestoreResponseJSON("anthropic", rawBody, table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	if err != nil {
 		t.Fatalf("RestoreResponseJSON: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestRestoreResponseJSONOpenAIChat(t *testing.T) {
 		}},
 	}
 	rawBody, _ := json.Marshal(body)
-	out, stats, err := RestoreResponseJSON("openai-chat", rawBody, table, vault, "")
+	out, stats, err := RestoreResponseJSON("openai-chat", rawBody, table, vault, ResponseRestorePolicy{})
 	if err != nil {
 		t.Fatalf("RestoreResponseJSON: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestRestoreResponseJSONOpenAIResponses(t *testing.T) {
 		},
 	}
 	rawBody, _ := json.Marshal(body)
-	out, stats, err := RestoreResponseJSON("openai-responses", rawBody, table, vault, "block")
+	out, stats, err := RestoreResponseJSON("openai-responses", rawBody, table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	if err != nil {
 		t.Fatalf("RestoreResponseJSON: %v", err)
 	}
@@ -312,7 +312,7 @@ func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 	// 普通文本孤儿：仅计数告警，不阻断。
 	argsOK := mustRestoreJSONString(t, map[string]any{"ok": ip.placeholder})
 	body := buildChat("text has "+unknownPlaceholder+" and "+mask, argsOK)
-	out, stats, err := RestoreResponseJSON("openai-chat", body, table, vault, "block")
+	out, stats, err := RestoreResponseJSON("openai-chat", body, table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	if err != nil {
 		t.Fatalf("普通文本孤儿不应阻断: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 	// 工具参数孤儿：block 默认阻断。
 	argsOrphan := mustRestoreJSONString(t, map[string]any{"host": unknownPlaceholder, "pw": pw.placeholder})
 	body = buildChat("ok", argsOrphan)
-	out, stats, err = RestoreResponseJSON("openai-chat", body, table, vault, "")
+	out, stats, err = RestoreResponseJSON("openai-chat", body, table, vault, ResponseRestorePolicy{})
 	if err == nil {
 		t.Fatalf("工具参数孤儿应阻断")
 	}
@@ -356,7 +356,7 @@ func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 	// 工具参数不可逆掩码：block 阻断并标记 Masks。
 	argsMask := mustRestoreJSONString(t, map[string]any{"key": mask})
 	body = buildChat("ok", argsMask)
-	_, stats, err = RestoreResponseJSON("openai-chat", body, table, vault, "block")
+	_, stats, err = RestoreResponseJSON("openai-chat", body, table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	if err == nil {
 		t.Fatalf("工具参数不可逆掩码应阻断")
 	}
@@ -374,7 +374,7 @@ func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 	// warn 模式：放行并累计 OrphanCount，可还原占位符仍被还原。
 	argsMixed := mustRestoreJSONString(t, map[string]any{"host": ip.placeholder, "bad": unknownPlaceholder, "pw": pw.placeholder})
 	body = buildChat("ok", argsMixed)
-	out, stats, err = RestoreResponseJSON("openai-chat", body, table, vault, "warn")
+	out, stats, err = RestoreResponseJSON("openai-chat", body, table, vault, ResponseRestorePolicy{OrphanToolAction: "warn"})
 	if err != nil {
 		t.Fatalf("warn 模式不应阻断: %v", err)
 	}
@@ -400,13 +400,13 @@ func TestRestoreResponseJSONOrphanHandling(t *testing.T) {
 
 func TestRestoreResponseJSONUnknownFormatAndMalformed(t *testing.T) {
 	vault, table, _ := newRestoreFixture(t)
-	if _, _, err := RestoreResponseJSON("anthropic", []byte("not json"), table, vault, "block"); err == nil {
+	if _, _, err := RestoreResponseJSON("anthropic", []byte("not json"), table, vault, ResponseRestorePolicy{OrphanToolAction: "block"}); err == nil {
 		t.Fatalf("非法 JSON 应报错")
 	}
-	if _, _, err := RestoreResponseJSON("unknown-format", []byte(`{}`), table, vault, "block"); err == nil {
+	if _, _, err := RestoreResponseJSON("unknown-format", []byte(`{}`), table, vault, ResponseRestorePolicy{OrphanToolAction: "block"}); err == nil {
 		t.Fatalf("未知格式应报错")
 	}
-	if _, _, err := RestoreResponseJSON("anthropic", nil, table, vault, "block"); err == nil {
+	if _, _, err := RestoreResponseJSON("anthropic", nil, table, vault, ResponseRestorePolicy{OrphanToolAction: "block"}); err == nil {
 		t.Fatalf("空响应体应报错")
 	}
 }
@@ -418,4 +418,48 @@ func mustRestoreJSONString(t *testing.T, v any) string {
 		t.Fatalf("json.Marshal: %v", err)
 	}
 	return string(b)
+}
+
+func TestRestoreExplicitStructuredJSON(t *testing.T) {
+	vault, table, entries := newRestoreFixture(t)
+	pw := entries[KindPassword]
+	const orphan = "__AIGW_PASSWORD_deadbeef__"
+	for _, tc := range []struct {
+		name, text string
+		wantOrphan bool
+	}{
+		{"clean pattern", `{"value":"hello\nworld"}`, false},
+		{"restoration with JSON escaping", `{"value":"` + pw.placeholder + `","n":9007199254740993}`, false},
+		{"orphan", `{"value":"` + orphan + `"}`, true},
+		{"escaped orphan", `{"value":"\u005f` + orphan[1:] + `"}`, true},
+		{"orphan before duplicate key", `{"value":"` + orphan + `","value":"safe"}`, true},
+		{"orphan key", `{"` + orphan + `":"safe"}`, true},
+		{"irreversible mask", `{"value":"` + FormatRedactedMask(KindPassword) + `"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{"content": []any{map[string]any{"type": "text", "text": tc.text}}})
+			out, stats, err := RestoreResponseJSON("anthropic", body, table, vault, ResponseRestorePolicy{OrphanToolAction: "warn", StructuredOutput: true})
+			if tc.wantOrphan {
+				var orphanErr *OrphanPlaceholderError
+				if !errors.As(err, &orphanErr) || orphanErr.Code() != "redaction_orphan_placeholder" || !stats.OrphanBlocked || stats.OrphanCount != 1 || len(out) != 0 || strings.Contains(err.Error(), orphan) {
+					t.Fatalf("结构化输出应阻断且不回显占位符: %s %+v %v", out, stats, err)
+				}
+				return
+			}
+			var envelope struct{ Content []struct{ Text string } }
+			if err != nil || stats.OrphanCount != 0 || json.Unmarshal(out, &envelope) != nil || len(envelope.Content) != 1 {
+				t.Fatalf("合法占位符或普通 JSON 应放行: %s %+v %v", out, stats, err)
+			}
+			text := envelope.Content[0].Text
+			if strings.Contains(tc.text, pw.placeholder) {
+				value, ok := decodeJSONValue(text)
+				obj, _ := value.(map[string]any)
+				if !ok || obj["value"] != pw.raw || obj["n"] != json.Number("9007199254740993") || stats.RestoredCount != 1 {
+					t.Fatalf("还原改变了 JSON 结构、原始值或数值精度: %q %+v", text, stats)
+				}
+			} else if text != tc.text {
+				t.Fatalf("无命中的结构化文本不应改动: %q", text)
+			}
+		})
+	}
 }

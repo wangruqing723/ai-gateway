@@ -943,13 +943,170 @@ func TestMergeMaskResultLimitsRedactionHitDetails(t *testing.T) {
 	summary := &metrics.RedactionSummary{}
 	matches := make([]redaction.Match, 57)
 	for i := range matches {
-		matches[i] = redaction.Match{Kind: "API_KEY", Action: redaction.ActionMask, Preview: "safe-preview", Placeholder: "masked"}
+		matches[i] = redaction.Match{Kind: "API_KEY", Action: redaction.ActionMask, Preview: "old-preview", LogPreview: "safe-preview", Placeholder: "masked"}
 	}
+	matches[1].LogPreview = ""
 	mergeMaskResult(summary, redaction.RequestMaskResult{HitCount: len(matches), Matches: matches})
 	if len(summary.HitDetails) != 50 || summary.HitDetailsOmitted != 7 {
 		t.Fatalf("明细上限/省略数错误: kept=%d omitted=%d", len(summary.HitDetails), summary.HitDetailsOmitted)
 	}
 	if summary.HitDetails[0].Kind != "API_KEY" || summary.HitDetails[0].Action != "mask" || summary.HitDetails[0].Preview != "safe-preview" || summary.HitDetails[0].Placeholder != "masked" {
 		t.Fatalf("命中字段未正确保存: %#v", summary.HitDetails[0])
+	}
+	if summary.HitDetails[1].Preview != "****" {
+		t.Fatalf("没有专用日志预览时必须完全遮蔽: %#v", summary.HitDetails[1])
+	}
+}
+
+func TestRedactionBlocksOrphanInExplicitStructuredOutput(t *testing.T) {
+	const orphan = "__AIGW_PASSWORD_deadbeef__"
+	const chatRequest = `{"model":"client-model","messages":[{"role":"user","content":"Return JSON"}],"response_format":{"type":"json_object"}`
+	const responsesRequest = `{"model":"client-model","input":"Return JSON","text":{"format":{"type":"json_schema","name":"result","schema":{"type":"object"}}}`
+	content := `{"value":"` + orphan + `"}`
+	for _, tc := range []struct {
+		name, path, request, reply string
+		stream, synth, extraFormat bool
+	}{
+		{name: "Chat JSON mode", path: "/v1/chat/completions", request: chatRequest + `}`, reply: openAIChatOKResponse(content)},
+		{name: "Chat upstream with Responses schema", path: "/v1/responses", request: responsesRequest + `}`, reply: openAIChatOKResponse(content)},
+		{name: "upstream ExtraBody only", path: "/v1/chat/completions", request: `{"model":"client-model","messages":[{"role":"user","content":"Return JSON"}]}`, reply: openAIChatOKResponse(content), extraFormat: true},
+		{name: "Chat SSE", path: "/v1/chat/completions", request: chatRequest + `,"stream":true}`, stream: true},
+		{name: "Chat SSE converted to Responses", path: "/v1/responses", request: responsesRequest + `,"stream":true}`, stream: true},
+		{name: "from non-stream to SSE", path: "/v1/chat/completions", request: chatRequest + `,"stream":true}`, reply: openAIChatOKResponse(content), synth: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if !tc.stream {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.reply)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				// 让占位符跨事件，完成前不得泄出半截 JSON 字段。
+				cut := len(content) / 2
+				for _, delta := range []string{content[:cut], content[cut:]} {
+					quoted, _ := json.Marshal(delta)
+					_, _ = io.WriteString(w, `data: {"id":"cmpl-test","object":"chat.completion.chunk","created":1,"model":"upstream","choices":[{"index":0,"delta":{"content":`+string(quoted)+`},"finish_reason":null}]}`+"\n\n")
+					w.(http.Flusher).Flush()
+				}
+				_, _ = io.WriteString(w, "data: {\"id\":\"cmpl-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer upstream.Close()
+			target := config.Target{Provider: "public", Model: "upstream", DisableStream: tc.synth}
+			if tc.extraFormat {
+				target.ExtraBody = map[string]any{"response_format": map[string]any{"type": "json_object"}}
+			}
+			policy := redactionStandardPolicy()
+			policy.OrphanToolAction = "warn" // 工具 warn 不得放宽结构化输出的阻断。
+			srv := newRedactionTestServer(t, redactionBaseConfig(
+				map[string]*config.Provider{"public": {Name: "public", BaseURL: upstream.URL, Format: "openai", MaxConcurrent: 1, MaxQueueWait: 1000}},
+				[]config.Target{target}, "standard", policy,
+			))
+			rec := redactionPostInference(srv, tc.path, tc.request)
+			body := rec.Body.String()
+			if !tc.stream && !tc.synth && rec.Code != http.StatusBadGateway {
+				t.Fatalf("非流式结构化响应应返回 502，实际 %d: %s", rec.Code, body)
+			}
+			if !strings.Contains(body, "redaction_orphan_placeholder") || !strings.Contains(body, "结构化输出") ||
+				strings.Contains(body, "value") || strings.Contains(body, orphan) || strings.Contains(body, "[DONE]") || strings.Contains(body, "response.completed") {
+				t.Fatalf("未正确阻断结构化输出: %s", body)
+			}
+			logs := srv.metrics.Logs(metrics.LogFilter{Limit: 1})
+			if len(logs) != 1 || logs[0].Redaction == nil || !logs[0].Redaction.OrphanBlocked || logs[0].Redaction.OrphanCount != 1 {
+				t.Fatalf("阻断未正确记日志: %#v", logs)
+			}
+		})
+	}
+}
+
+func TestRequestLogRedactionDetailsAPI(t *testing.T) {
+	srv := newRedactionTestServer(t, redactionBaseConfig(nil, nil, "standard", redactionStandardPolicy()))
+	srv.metrics = metrics.NewCollector(2)
+	const old = "2026-12-27T04:00:00.000000001Z"
+	const recent = "2026-12-27T04:00:00.000000002Z"
+	const id = "r00001"
+	add := func(id, startedAt, preview string) {
+		srv.metrics.Add(metrics.RequestLog{ID: id, StartedAt: startedAt, Status: 502, Redaction: &metrics.RedactionSummary{
+			HitCount: 2, HitDetailsOmitted: 1,
+			HitDetails: []metrics.RedactionHitDetail{{Kind: "API_KEY", Action: "mask", Preview: preview, Placeholder: "generated-placeholder"}},
+		}})
+	}
+	add(id, old, "ab••••")
+	add(id, recent, "cd••••")
+	get := func(method, path, header, value string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://127.0.0.1:7789"+path, nil)
+		if header == "Host" {
+			req.Host = value
+		} else if header != "" {
+			req.Header.Set(header, value)
+		}
+		rec := httptest.NewRecorder()
+		srv.handle(rec, req)
+		return rec
+	}
+	for _, path := range []string{"/api/logs", "/api/metrics"} {
+		rec := get(http.MethodGet, path, "", "")
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"hitDetails"`) || strings.Contains(rec.Body.String(), "generated-placeholder") {
+			t.Fatalf("%s 应只返回摘要，实际 %d: %s", path, rec.Code, rec.Body)
+		}
+	}
+	const path = "/api/logs/redaction-details"
+	query := func(at string) string { return path + "?id=" + id + "&startedAt=" + at }
+	for _, tc := range []struct{ at, preview string }{{old, "ab••••"}, {recent, "cd••••"}} {
+		rec := get(http.MethodGet, query(tc.at), "Origin", "http://127.0.0.1:7789")
+		var details metrics.RedactionLogDetails
+		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(rec.Body.Bytes(), &details) != nil ||
+			details.HitDetailsOmitted != 1 || len(details.HitDetails) != 1 || details.HitDetails[0] != (metrics.RedactionHitDetail{Kind: "API_KEY", Action: "mask", Preview: tc.preview, Placeholder: "generated-placeholder"}) {
+			t.Fatalf("查错日志明细或缺少禁止缓存: %d %v %s", rec.Code, rec.Header(), rec.Body)
+		}
+	}
+	for _, tc := range []struct {
+		method, path, header, value string
+		status                      int
+	}{
+		{http.MethodGet, path + "?id=" + id, "", "", http.StatusBadRequest},
+		{http.MethodGet, query("invalid"), "", "", http.StatusBadRequest},
+		{http.MethodGet, query("2026-12-27T04:00:00Z"), "", "", http.StatusNotFound},
+		{http.MethodGet, query(old), "Sec-Fetch-Site", "cross-site", http.StatusForbidden},
+		{http.MethodGet, query(old), "Origin", "http://evil.example", http.StatusForbidden},
+		{http.MethodGet, query(old), "Host", "evil.example", http.StatusForbidden},
+		{http.MethodPost, query(old), "", "", http.StatusMethodNotAllowed},
+	} {
+		if rec := get(tc.method, tc.path, tc.header, tc.value); rec.Code != tc.status || strings.Contains(rec.Body.String(), "generated-placeholder") {
+			t.Errorf("%s %s %s=%q: got %d %s; want %d", tc.method, tc.path, tc.header, tc.value, rec.Code, rec.Body, tc.status)
+		}
+	}
+	add("r00002", old, "ef••••")
+	if rec := get(http.MethodGet, query(old), "", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("已淘汰的旧记录不能匹配同 ID 的新记录: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestHasStructuredOutputUsesOnlyExplicitFormat(t *testing.T) {
+	for _, tc := range []struct {
+		format, body string
+		want         bool
+	}{
+		{"openai-chat", `{"response_format":{"type":"json_object"}}`, true},
+		{"openai", `{"response_format":{"type":"json_schema"}}`, true},
+		{"openai-responses", `{"text":{"format":{"type":"json_schema"}}}`, true},
+		{"anthropic", `{"output_config":{"effort":"high","format":{"type":"json_schema"}}}`, true},
+		{"anthropic", `{"output_format":{"type":"json_schema"}}`, true},
+		{"gemini", `{"generationConfig":{"responseMimeType":"application/json"}}`, true},
+		{"gemini", `{"generationConfig":{"responseSchema":{"type":"OBJECT"}}}`, true},
+		{"gemini", `{"generationConfig":{"responseJsonSchema":{"type":"object"}}}`, true},
+		{"openai-chat", `{"messages":[{"role":"user","content":"Return JSON"}]}`, false},
+		{"openai-responses", `{"text":{"format":{"type":"text"}}}`, false},
+		{"anthropic", `{"output_config":{"effort":"high"}}`, false},
+		{"gemini", `{"generationConfig":{"responseMimeType":"text/plain"}}`, false},
+	} {
+		var body map[string]any
+		if err := json.Unmarshal([]byte(tc.body), &body); err != nil {
+			t.Fatal(err)
+		}
+		if got := hasStructuredOutput(tc.format, body); got != tc.want {
+			t.Errorf("%s / %s: got %t, want %t", tc.format, tc.body, got, tc.want)
+		}
 	}
 }

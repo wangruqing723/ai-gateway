@@ -636,7 +636,7 @@ func mergeMaskResult(summary *metrics.RedactionSummary, res redaction.RequestMas
 		if len(summary.HitDetails) < maxRedactionHitDetails {
 			preview := hit.LogPreview
 			if preview == "" {
-				preview = hit.Preview
+				preview = "****"
 			}
 			summary.HitDetails = append(summary.HitDetails, metrics.RedactionHitDetail{
 				Kind: hit.Kind, Action: string(hit.Action), Preview: preview, Placeholder: hit.Placeholder,
@@ -1134,4 +1134,48 @@ func (s *server) handleRedactionVaultClear(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]int{"cleared": cleared})
+}
+
+// hasStructuredOutput 只读协议的显式格式参数，不按提示词或回复内容猜测。
+func hasStructuredOutput(format string, body map[string]any) bool {
+	object := func(value any) map[string]any {
+		m, _ := value.(map[string]any)
+		return m
+	}
+	jsonFormat := func(value any) bool {
+		switch object(value)["type"] {
+		case "json_object", "json_schema":
+			return true
+		}
+		return false
+	}
+	switch format {
+	case "openai", "openai-chat":
+		return jsonFormat(body["response_format"])
+	case "openai-responses":
+		return jsonFormat(object(body["text"])["format"])
+	case "anthropic":
+		return jsonFormat(object(body["output_config"])["format"]) || jsonFormat(body["output_format"])
+	case "gemini":
+		cfg := object(body["generationConfig"])
+		mime, _ := cfg["responseMimeType"].(string)
+		return strings.EqualFold(strings.TrimSpace(mime), "application/json") || cfg["responseSchema"] != nil || cfg["responseJsonSchema"] != nil
+	}
+	return false
+}
+
+func (s *server) handleLogRedactionDetails(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	id, startedAt := q.Get("id"), q.Get("startedAt")
+	if _, err := time.Parse(time.RFC3339Nano, startedAt); id == "" || err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_log_key", "必须提供请求 ID 和日志中的 startedAt")
+		return
+	}
+	details, found := s.metrics.LogRedactionDetails(id, startedAt)
+	if !found {
+		writeJSONError(w, http.StatusNotFound, "log_not_found", "找不到此条请求日志，可能已移出日志缓冲")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(details)
 }

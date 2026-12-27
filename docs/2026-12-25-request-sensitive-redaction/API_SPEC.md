@@ -168,10 +168,6 @@ type RedactionBinding struct {
     "applied": true,
     "hitCount": 3,
     "kindCounts": { "API_KEY": 1, "IP": 2 },
-    "hitDetails": [
-      { "kind": "API_KEY", "action": "mask", "preview": "sk-p…1234", "placeholder": "（网关生成的可逆占位符）" }
-    ],
-    "hitDetailsOmitted": 0,
     "restoredCount": 3,
     "orphanCount": 0,
     "orphanAction": "",
@@ -184,11 +180,22 @@ type RedactionBinding struct {
 }
 ```
 
-`hitDetails` 按命中顺序记录类别、动作、安全预览和替换占位符，每条请求最多保留 50 条；超出部分计入 `hitDetailsOmitted`。详情不保存原始敏感值。私钥、API Key、JWT、连接串、密码和高熵密钥仅显示前两个字符，后续统一显示为 `••••`；长度不超过两个字符时显示 `****`。其他类别沿用通用安全预览。`redact` 等不可逆动作没有可逆占位符时，`placeholder` 省略。
+日志列表和 `/api/metrics` 的最近错误只返回摘要，不携带 `hitDetails`。展开一条有命中的日志时，调用 `GET /api/logs/redaction-details?id=<id>&startedAt=<startedAt>`，两个参数均取自列表。请求 ID 会循环，必须同时匹配原始 `startedAt`；参数无效返回 `400`，记录已淘汰或不匹配返回 `404`。接口沿用网关 Host 和跨站校验，返回 `Cache-Control: no-store`。
 
-`redaction` 新增 `orphanBlocked` 运行结果字段：仅当工具参数中的孤儿占位符实际触发阻断时为 `true`；普通回复文本中发现孤儿占位符会替换为固定提示“[无法还原的脱敏内容]”并放行，不标记为已阻断；工具参数按策略继续阻断或告警。
+```json
+{
+  "hitDetails": [
+    { "kind": "API_KEY", "action": "mask", "preview": "sk••••", "placeholder": "（网关生成的可逆占位符）" }
+  ],
+  "hitDetailsOmitted": 0
+}
+```
 
-网关返回 `redaction_orphan_placeholder` 时，错误文案只包含工具名称、调用 ID 和数量，**不回显 `__AIGW_*__` token 原文**，避免客户端把错误 token 带回下一轮并诱导模型重复生成。普通响应文本中的孤儿占位符也会被替换为固定提示；工具参数仍按策略执行阻断/告警。后续请求进入脱敏流程时，会在白名单文本节点中清理无法从当前 RequestTable/Vault 还原的完整占位符和不可逆掩码；仍能查到映射的可逆占位符保持原样。工具定义、协议 ID 等非白名单字段不参与清理。
+明细按命中顺序记录类别、动作、安全预览和替换占位符，每条请求最多保留 50 条；超出部分计入 `hitDetailsOmitted`。详情不保存原始敏感值。私钥、API Key、JWT、连接串、密码、高熵密钥及自定义类别仅预览前两个字符，后续统一显示为 `••••`；长度不超过两个字符时显示 `****`。已知的普通 PII 类别沿用通用预览；缺少专用预览时完全遮蔽。没有可逆占位符时，`placeholder` 省略。
+
+`orphanBlocked` 记录实际触发的孤儿阻断：普通回复文本发现孤儿占位符会替换为“[无法还原的脱敏内容]”并放行；工具参数仍按工具策略处理；请求或上游最终请求体显式指定 JSON/Schema 时，结构化正文中的孤儿占位符与不可逆掩码始终阻断，与工具策略无关。只在脱敏启用且该候选参与脱敏时执行，不根据提示词或响应外观猜测结构化模式。流式结构化正文按选项或内容块缓冲，校验后才发送该段，故首段正文可能要等到该段结束。未闭合的结构化正文累计最多 4 MiB、256 个选项／内容块；超限或不能安全校验时阻断，不计作发现孤儿。
+
+孤儿阻断错误不回显占位符；工具参数错误可包含安全的工具上下文，结构化错误仅描述原因和数量。后续请求进入脱敏流程时，会在白名单文本节点中清理无法从当前 RequestTable/Vault 还原的完整占位符和不可逆掩码；仍能查到映射的可逆占位符保持原样。工具定义、协议 ID 等非白名单字段不参与清理。
 
 ---
 
@@ -205,4 +212,5 @@ type RedactionBinding struct {
 | `400` | `redaction_blocked` | 命中配置为 `block` 的高危类别 | 否 / 否 |
 | `503` | `redaction_failed` | 脱敏引擎或 Layer 2 模型异常且 Fail-Closed | 否 / 否 |
 | `503` | `redaction_reroute_failed` | 敏感请求本地分流目标失败（绝不回退公网） | 否 / 否 |
-| `502` / SSE `error` | `redaction_orphan_placeholder` | 工具参数检测到孤儿占位符或不可逆掩码且策略为 `block` | 不重试 / 否 |
+| `502` / SSE `error` | `redaction_orphan_placeholder` | 工具参数存在孤儿占位符或不可逆掩码且工具策略为 `block`，或显式结构化正文存在不可还原占位符/掩码 | 不重试 / 否 |
+| `502` / SSE 失败事件 | `redaction_failed` | 显式结构化正文超出脱敏校验上限或无法安全校验 | 不重试 / 否 |

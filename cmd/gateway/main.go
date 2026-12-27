@@ -652,6 +652,19 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if urlPath == "/api/logs/redaction-details" {
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		if isCrossSiteRequest(r) {
+			writeForbiddenOrigin(w)
+			return
+		}
+		s.handleLogRedactionDetails(w, r)
+		return
+	}
+
 	if urlPath == "/api/logs" {
 		if r.Method != http.MethodGet {
 			writeMethodNotAllowed(w, http.MethodGet)
@@ -3062,6 +3075,8 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			Table:            st.table,
 			Vault:            st.vault,
 			OrphanToolAction: st.orphanAction,
+			// 不能因跨协议转换删掉格式字段而降级，也要覆盖 ExtraBody 启用的 JSON 输出。
+			StructuredOutput: hasStructuredOutput(in.clientFormat, in.rawBody) || hasStructuredOutput(p.Format, upstreamMap),
 			OnStats: func(stats redaction.RestoreStats) {
 				if st.summary == nil {
 					return
@@ -3152,6 +3167,9 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	}
 	var orphanErr *redaction.OrphanPlaceholderError
 	orphanPlaceholder := errors.As(forwardErr, &orphanErr)
+	if orphanPlaceholder && orphanErr.Code() == "redaction_failed" && st.summary != nil {
+		st.summary.FailClosed = true
+	}
 	_, clientToken, _ := strings.Cut(r.Header.Get("Authorization"), " ")
 	// 诊断失败不能反馈到重试与熔断判据；同格式流显式错误只修正观测结果。
 	defer func() {
@@ -3358,7 +3376,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		switch {
 		case orphanPlaceholder:
 			in.detail.Outcome = "final_error"
-			in.detail.Reason = "redaction_orphan_placeholder"
+			in.detail.Reason = orphanErr.Code()
 		case reroutedOK || (baseBreakerOutcome == breaker.OutcomeSuccess && !st.rerouted):
 			in.detail.Outcome = "success"
 		case !st.rerouted:

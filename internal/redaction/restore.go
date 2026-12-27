@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// ErrOrphanPlaceholder 是工具调用参数中出现不可还原占位符或不可逆掩码时的
+// ErrOrphanPlaceholder 是工具调用参数或结构化输出无法安全还原时的
 // 类型化错误（与设计文档及 TASKS.md 中的命名保持一致）。
 //
 // 错误只携带占位符 token 本身、工具名称/ID 等安全上下文，绝不包含任何敏感明文。
@@ -21,18 +21,30 @@ type OrphanPlaceholderError struct {
 	ToolName     string
 	ToolID       string
 	ClientFormat string
-	// Reason 说明触发原因：orphan_placeholder 或 tool_arguments_too_large。
+	// Reason 说明是孤儿占位符还是无法安全完成校验（例如缓冲超限）。
 	Reason string
 }
 
 // ErrOrphanPlaceholder 是 OrphanPlaceholderError 的兼容别名。
 type ErrOrphanPlaceholder = OrphanPlaceholderError
 
+// Code 区分发现孤儿占位符与无法完成结构化校验，不把后者记为孤儿命中。
+func (e *OrphanPlaceholderError) Code() string {
+	if e != nil && (e.Reason == structuredTooLarge || e.Reason == structuredUncertain) {
+		return "redaction_failed"
+	}
+	return "redaction_orphan_placeholder"
+}
+
 // Error 同时用于客户端错误和日志。只展示数量和安全的工具元信息，避免客户端把
 // 出错的占位符原文带回下一轮上下文，导致模型反复生成同一条无效工具调用。
 func (e *OrphanPlaceholderError) Error() string {
 	if e == nil {
 		return "redaction: 工具调用参数包含孤儿占位符或不可逆掩码"
+	}
+	switch e.Reason {
+	case structuredOrphan, structuredTooLarge, structuredUncertain:
+		return structuredErrorMessage(e.Reason, len(e.Tokens))
 	}
 	var b strings.Builder
 	b.WriteString("redaction: 工具调用参数包含不可还原的占位符/掩码")
@@ -391,22 +403,46 @@ func orphanActionBlocks(action string) bool {
 	return !strings.EqualFold(strings.TrimSpace(action), "warn")
 }
 
-// restoreContext 是一次响应还原过程中的可变上下文。
-type restoreContext struct {
-	table *RequestTable
-	vault *Vault
-	block bool
-	stats RestoreStats
+// ResponseRestorePolicy 区分工具参数和显式结构化文本的响应还原策略。
+type ResponseRestorePolicy struct {
+	OrphanToolAction string
+	StructuredOutput bool
 }
 
-func (c *restoreContext) restoreTextField(s string) (string, bool) {
-	out, n, orphans := restoreResponseText(s, c.table, c.vault)
-	c.stats.RestoredCount += n
-	c.stats.OrphanCount += len(orphans)
-	if out != s {
-		return out, true
+// restoreContext 是一次响应还原过程中的可变上下文。
+type restoreContext struct {
+	table                   *RequestTable
+	vault                   *Vault
+	block                   bool
+	structured              bool
+	structuredRestoredBytes int
+	stats                   RestoreStats
+}
+
+func (c *restoreContext) restoreTextKey(obj map[string]any, key string, output bool) (bool, error) {
+	text, ok := obj[key].(string)
+	if !ok || text == "" {
+		return false, nil
 	}
-	return s, false
+	var out string
+	if c.structured && output {
+		var err error
+		out, err = c.restoreStructuredText(text)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		var n int
+		var orphans []string
+		out, n, orphans = restoreResponseText(text, c.table, c.vault)
+		c.stats.RestoredCount += n
+		c.stats.OrphanCount += len(orphans)
+	}
+	if out != text {
+		obj[key] = out
+		return true, nil
+	}
+	return false, nil
 }
 
 func (c *restoreContext) restoreToolArgString(raw, toolName, toolID string) (string, bool, error) {
@@ -477,14 +513,15 @@ func jsonMapString(m map[string]any, key string) string {
 //   - openai-chat：choices[].message.content（字符串或分片）、refusal 与 tool_calls[].function.arguments；
 //   - openai-responses：output[].type=="message" 的 content[].text 与 type=="function_call" 的 arguments。
 //
-// 普通文本字段中的孤儿占位符只计数告警；工具参数中出现孤儿占位符或不可逆掩码且
-// orphanToolAction 为 block（默认）时返回 *OrphanPlaceholderError。
+// 普通文本的孤儿替换放行；工具参数按策略处理；显式结构化文本始终校验。
+// 阻断时返回 *OrphanPlaceholderError。
 // 未发生任何还原改动时原样返回 body。
-func RestoreResponseJSON(clientFormat string, body []byte, table *RequestTable, vault *Vault, orphanToolAction string) ([]byte, RestoreStats, error) {
+func RestoreResponseJSON(clientFormat string, body []byte, table *RequestTable, vault *Vault, policy ResponseRestorePolicy) ([]byte, RestoreStats, error) {
 	ctx := &restoreContext{
-		table: table,
-		vault: vault,
-		block: orphanActionBlocks(orphanToolAction),
+		table:      table,
+		vault:      vault,
+		block:      orphanActionBlocks(policy.OrphanToolAction),
+		structured: policy.StructuredOutput,
 	}
 	format := normalizeRestoreClientFormat(clientFormat)
 	if len(bytes.TrimSpace(body)) == 0 {
@@ -538,12 +575,11 @@ func (c *restoreContext) restoreAnthropicResponse(obj map[string]any) (bool, err
 		}
 		switch jsonMapString(block, "type") {
 		case "text":
-			if s, ok := block["text"].(string); ok {
-				if out, changed := c.restoreTextField(s); changed {
-					block["text"] = out
-					modified = true
-				}
+			changed, err := c.restoreTextKey(block, "text", true)
+			if err != nil {
+				return false, err
 			}
+			modified = modified || changed
 		case "tool_use":
 			name := jsonMapString(block, "name")
 			id := jsonMapString(block, "id")
@@ -574,31 +610,14 @@ func (c *restoreContext) restoreOpenAIChatResponse(obj map[string]any) (bool, er
 		if !ok {
 			continue
 		}
-		switch content := message["content"].(type) {
-		case string:
-			if out, changed := c.restoreTextField(content); changed {
-				message["content"] = out
-				modified = true
-			}
-		case []any:
-			for _, part := range content {
-				pm, ok := part.(map[string]any)
-				if !ok {
-					continue
-				}
-				if s, ok := pm["text"].(string); ok {
-					if out, changed := c.restoreTextField(s); changed {
-						pm["text"] = out
-						modified = true
-					}
-				}
-			}
+		changed, err := c.restoreMessageText(message)
+		if err != nil {
+			return false, err
 		}
-		if refusal, ok := message["refusal"].(string); ok {
-			if out, changed := c.restoreTextField(refusal); changed {
-				message["refusal"] = out
-				modified = true
-			}
+		modified = modified || changed
+		if c.structured && changed && choice["logprobs"] != nil {
+			// 还原后 token 及其概率不再对应输出，也不应在副本里留下被替换的占位符。
+			choice["logprobs"] = nil
 		}
 		if toolCalls, ok := message["tool_calls"].([]any); ok {
 			for _, tc := range toolCalls {
@@ -649,9 +668,11 @@ func (c *restoreContext) restoreOpenAIResponsesResponse(obj map[string]any) (boo
 		}
 		switch jsonMapString(item, "type") {
 		case "message":
-			if c.restoreResponsesMessageItem(item) {
-				modified = true
+			changed, err := c.restoreMessageText(item)
+			if err != nil {
+				return false, err
 			}
+			modified = modified || changed
 		case "function_call":
 			raw, ok := item["arguments"].(string)
 			if !ok {
@@ -674,36 +695,26 @@ func (c *restoreContext) restoreOpenAIResponsesResponse(obj map[string]any) (boo
 	return modified, nil
 }
 
-// restoreResponsesMessageItem 还原 Responses message item 的文本内容。
-func (c *restoreContext) restoreResponsesMessageItem(item map[string]any) bool {
-	modified := false
+// restoreMessageText 还原 Chat/Responses 消息中的输出文本与普通拒答文本。
+func (c *restoreContext) restoreMessageText(item map[string]any) (bool, error) {
+	modified, _ := c.restoreTextKey(item, "refusal", false)
 	switch content := item["content"].(type) {
 	case string:
-		if out, changed := c.restoreTextField(content); changed {
-			item["content"] = out
-			modified = true
-		}
+		changed, err := c.restoreTextKey(item, "content", true)
+		return modified || changed, err
 	case []any:
 		for _, part := range content {
 			pm, ok := part.(map[string]any)
 			if !ok {
 				continue
 			}
-			for _, key := range []string{"text", "refusal"} {
-				if s, ok := pm[key].(string); ok {
-					if out, changed := c.restoreTextField(s); changed {
-						pm[key] = out
-						modified = true
-					}
-				}
+			changed, err := c.restoreTextKey(pm, "text", jsonMapString(pm, "type") != "refusal")
+			if err != nil {
+				return false, err
 			}
+			refusalChanged, _ := c.restoreTextKey(pm, "refusal", false)
+			modified = modified || changed || refusalChanged
 		}
 	}
-	if refusal, ok := item["refusal"].(string); ok {
-		if out, changed := c.restoreTextField(refusal); changed {
-			item["refusal"] = out
-			modified = true
-		}
-	}
-	return modified
+	return modified, nil
 }

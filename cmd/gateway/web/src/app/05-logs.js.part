@@ -1,14 +1,46 @@
                 logKey(log) {
-                    return log?.id || (log?.time || '') + (log?.model || '');
+                    return JSON.stringify([log?.id || '', log?.startedAt || log?.time || '']);
                 },
 
                 isLogExpanded(log) {
                     return this.expandedLogId === this.logKey(log);
                 },
 
+                closeLogDetails() {
+                    this._logRedactionDetailsController?.abort();
+                    this._logRedactionDetailsController = null;
+                    this.expandedLogId = null;
+                    this.logRedactionDetails = null;
+                    this.logRedactionDetailsError = '';
+                },
+
                 toggleLog(log) {
-                    const key = this.logKey(log);
-                    this.expandedLogId = this.expandedLogId === key ? null : key;
+                    const wasExpanded = this.isLogExpanded(log);
+                    this.closeLogDetails();
+                    if (wasExpanded) return;
+                    this.expandedLogId = this.logKey(log);
+                    if (Number(log.redaction?.hitCount) > 0) void this.loadLogRedactionDetails(log);
+                },
+
+                async loadLogRedactionDetails(log) {
+                    if (!this.isLogExpanded(log)) return;
+                    this._logRedactionDetailsController?.abort();
+                    const controller = new AbortController();
+                    this._logRedactionDetailsController = controller;
+                    this.logRedactionDetailsError = '';
+                    const params = new URLSearchParams({ id: log.id, startedAt: log.startedAt });
+                    try {
+                        const res = await fetch('/api/logs/redaction-details?' + params.toString(), {
+                            signal: controller.signal, cache: 'no-store'
+                        });
+                        if (!res.ok) throw new Error(res.status === 404 ? '这条日志已移出缓冲' : '加载命中明细失败');
+                        const data = await res.json();
+                        if (!controller.signal.aborted) this.logRedactionDetails = data;
+                    } catch (err) {
+                        if (!controller.signal.aborted) this.logRedactionDetailsError = err.message || '加载命中明细失败';
+                    } finally {
+                        if (!controller.signal.aborted) this._logRedactionDetailsController = null;
+                    }
                 },
 
                 hasLogValue(value) {

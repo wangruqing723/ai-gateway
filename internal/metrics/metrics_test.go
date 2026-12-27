@@ -657,17 +657,25 @@ func TestCollectorRedactionSummaryDeepCopy(t *testing.T) {
 	if len(logs) != 1 || logs[0].Redaction == nil {
 		t.Fatalf("日志缺少脱敏摘要: %#v", logs)
 	}
-	if logs[0].Redaction.HitCount != 1 || logs[0].Redaction.KindCounts["API_KEY"] != 1 || len(logs[0].Redaction.KindCounts) != 1 || logs[0].Redaction.HitDetails[0].Preview != "sk-p…1234" {
+	if logs[0].Redaction.HitCount != 1 || logs[0].Redaction.KindCounts["API_KEY"] != 1 || len(logs[0].Redaction.KindCounts) != 1 || len(logs[0].Redaction.HitDetails) != 0 {
 		t.Fatalf("写入时未深拷贝脱敏摘要: %#v", logs[0].Redaction)
 	}
 
 	// 修改查询返回的 map 不得污染内部记录。
 	logs[0].Redaction.KindCounts["API_KEY"] = 42
 	logs[0].Redaction.Policy = "mutated"
-	logs[0].Redaction.HitDetails[0].Preview = "mutated"
 	again := c.Logs(LogFilter{Limit: 10})
-	if again[0].Redaction.Policy != "standard" || again[0].Redaction.KindCounts["API_KEY"] != 1 || len(again[0].Redaction.KindCounts) != 1 || again[0].Redaction.HitDetails[0].Preview != "sk-p…1234" {
+	if again[0].Redaction.Policy != "standard" || again[0].Redaction.KindCounts["API_KEY"] != 1 || len(again[0].Redaction.KindCounts) != 1 || len(again[0].Redaction.HitDetails) != 0 {
 		t.Fatalf("Logs 返回未深拷贝: %#v", again[0].Redaction)
+	}
+
+	details, found := c.LogRedactionDetails("r1", logs[0].StartedAt)
+	if !found || len(details.HitDetails) != 1 || details.HitDetails[0].Preview != "sk-p…1234" {
+		t.Fatalf("写入时未深拷贝命中明细: %#v", details)
+	}
+	details.HitDetails[0].Preview = "mutated"
+	if next, _ := c.LogRedactionDetails("r1", logs[0].StartedAt); next.HitDetails[0].Preview != "sk-p…1234" {
+		t.Fatalf("读取时未深拷贝命中明细: %#v", next)
 	}
 
 	metrics := c.Metrics(now)
@@ -781,7 +789,7 @@ func TestRedactionJSONContract(t *testing.T) {
 	if err := json.Unmarshal(summaryRaw, &summary); err != nil {
 		t.Fatalf("unmarshal RedactionSummary: %v", err)
 	}
-	for _, key := range []string{"policy", "applied", "hitCount", "kindCounts", "hitDetails", "restoredCount", "orphanCount", "orphanBlocked", "durationMs"} {
+	for _, key := range []string{"policy", "applied", "hitCount", "kindCounts", "restoredCount", "orphanCount", "orphanBlocked", "durationMs"} {
 		if _, ok := summary[key]; !ok {
 			t.Errorf("RedactionSummary JSON 缺少字段 %q: %s", key, summaryRaw)
 		}
@@ -789,7 +797,7 @@ func TestRedactionJSONContract(t *testing.T) {
 	if summary["orphanBlocked"] != false {
 		t.Errorf("普通孤儿发现应显式序列化 orphanBlocked=false: %s", summaryRaw)
 	}
-	for _, key := range []string{"orphanAction", "blocked", "reroutedTo", "layer2Used", "failClosed"} {
+	for _, key := range []string{"hitDetails", "orphanAction", "blocked", "reroutedTo", "layer2Used", "failClosed"} {
 		if _, ok := summary[key]; ok {
 			t.Errorf("零值字段 %q 应被 omitempty 省略: %s", key, summaryRaw)
 		}

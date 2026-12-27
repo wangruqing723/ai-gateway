@@ -221,13 +221,13 @@ type RequestLog struct {
 }
 
 // RedactionSummary 是单次请求的脱敏摘要，遵循零明文原则：
-// 只包含策略名、命中计数、类别计数与动作枚举，不保存任何敏感原值或占位符原文。
+// 只保存统计和安全预览，不保存敏感原值；命中明细仅由专用接口序列化。
 type RedactionSummary struct {
 	Policy            string               `json:"policy,omitempty"`
 	Applied           bool                 `json:"applied"`
 	HitCount          int                  `json:"hitCount"`
 	KindCounts        map[string]int       `json:"kindCounts,omitempty"`
-	HitDetails        []RedactionHitDetail `json:"hitDetails,omitempty"`
+	HitDetails        []RedactionHitDetail `json:"-"`
 	HitDetailsOmitted int                  `json:"hitDetailsOmitted,omitempty"`
 	RestoredCount     int                  `json:"restoredCount"`
 	OrphanCount       int                  `json:"orphanCount"`
@@ -248,8 +248,23 @@ type RedactionHitDetail struct {
 	Placeholder string `json:"placeholder,omitempty"`
 }
 
-// Clone 返回深拷贝，隔离摘要内的可变 map 与切片。
+// RedactionLogDetails 仅通过按单条请求查询的接口返回。
+type RedactionLogDetails struct {
+	HitDetails        []RedactionHitDetail `json:"hitDetails"`
+	HitDetailsOmitted int                  `json:"hitDetailsOmitted"`
+}
+
+// Clone 返回写入日志需要的独立副本，隔离原始统计和明细。
 func (s *RedactionSummary) Clone() *RedactionSummary {
+	out := s.cloneOverview()
+	if out != nil {
+		out.HitDetails = append([]RedactionHitDetail(nil), s.HitDetails...)
+	}
+	return out
+}
+
+// cloneOverview 不复制明细切片，供轮询日志列表和最近错误使用。
+func (s *RedactionSummary) cloneOverview() *RedactionSummary {
 	if s == nil {
 		return nil
 	}
@@ -261,15 +276,13 @@ func (s *RedactionSummary) Clone() *RedactionSummary {
 		}
 		out.KindCounts = kinds
 	}
-	if s.HitDetails != nil {
-		out.HitDetails = append([]RedactionHitDetail(nil), s.HitDetails...)
-	}
+	out.HitDetails = nil
 	return &out
 }
 
-// cloneRequestLog 返回日志记录的深拷贝，至少隔离 Redaction 内的可变 map。
-func cloneRequestLog(record RequestLog) RequestLog {
-	record.Redaction = record.Redaction.Clone()
+// requestLogOverview 复制脱敏摘要供批量查询，不返回命中明细。
+func requestLogOverview(record RequestLog) RequestLog {
+	record.Redaction = record.Redaction.cloneOverview()
 	return record
 }
 
@@ -517,7 +530,7 @@ func (c *Collector) addRedactionLocked(summary *RedactionSummary) {
 		c.redaction.TotalRestored += int64(summary.RestoredCount)
 	}
 	if summary.OrphanCount > 0 {
-		// 按实际结果区分：工具参数被阻断计入 OrphanBlocked，其余发现计入 OrphanWarned。
+		// 按实际结果区分：响应中的孤儿被阻断计入 OrphanBlocked，其余发现计入 OrphanWarned。
 		if summary.OrphanBlocked {
 			c.redaction.OrphanBlocked += int64(summary.OrphanCount)
 		} else {
@@ -611,11 +624,33 @@ func (c *Collector) Logs(filter LogFilter) []RequestLog {
 			offset--
 			return true
 		}
-		out = append(out, cloneRequestLog(record))
+		out = append(out, requestLogOverview(record))
 		return len(out) < limit
 	})
 	c.mu.RUnlock()
 	return out
+}
+
+// LogRedactionDetails 用请求 ID 和原始 startedAt 精确查找环形缓冲中的记录。
+// 请求编号会循环，不能只按 ID 返回可能属于另一个请求的明细。
+func (c *Collector) LogRedactionDetails(id, startedAt string) (RedactionLogDetails, bool) {
+	var out RedactionLogDetails
+	found := false
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	c.forEachRecordNewestLocked(func(record RequestLog) bool {
+		if record.ID != id || record.StartedAt != startedAt {
+			return true
+		}
+		found = true
+		out.HitDetails = []RedactionHitDetail{}
+		if r := record.Redaction; r != nil {
+			out.HitDetails = append(out.HitDetails, r.HitDetails...)
+			out.HitDetailsOmitted = r.HitDetailsOmitted
+		}
+		return false
+	})
+	return out, found
 }
 
 // Metrics 聚合最近窗口内的请求指标，并保留历史 provider 排行和最近错误摘要。
@@ -829,7 +864,7 @@ func (c *Collector) recentErrorsLocked(limit int) []RequestLog {
 	}
 	c.forEachRecordNewestLocked(func(record RequestLog) bool {
 		if !record.Debug && !isSuccess(record) {
-			out = append(out, cloneRequestLog(record))
+			out = append(out, requestLogOverview(record))
 		}
 		return len(out) < limit
 	})

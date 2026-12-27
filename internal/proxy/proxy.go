@@ -114,8 +114,14 @@ type ResponseRedaction struct {
 	// OrphanToolAction 是工具参数出现孤儿占位符或不可逆掩码时的动作：
 	// "block"（默认/空值）阻断并返回错误，"warn" 放行并计数。
 	OrphanToolAction string
+	// StructuredOutput 是客户端或上游显式要求 JSON 文本输出，与工具参数策略无关。
+	StructuredOutput bool
 	// OnStats 在非流式还原结束或流式还原器退出时上报一次累计统计，可为 nil。
 	OnStats func(redaction.RestoreStats)
+}
+
+func (rr *ResponseRedaction) restorePolicy() redaction.ResponseRestorePolicy {
+	return redaction.ResponseRestorePolicy{OrphanToolAction: rr.OrphanToolAction, StructuredOutput: rr.StructuredOutput}
 }
 
 func reportResponseRedactionStats(rr *ResponseRedaction, stats redaction.RestoreStats) {
@@ -818,14 +824,14 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 	}
 	out, _ := json.Marshal(result)
 	if rr := opts.ResponseRedaction; rr != nil {
-		restored, stats, restoreErr := redaction.RestoreResponseJSON(opts.ClientFormat, out, rr.Table, rr.Vault, rr.OrphanToolAction)
+		restored, stats, restoreErr := redaction.RestoreResponseJSON(opts.ClientFormat, out, rr.Table, rr.Vault, rr.restorePolicy())
 		reportResponseRedactionStats(rr, stats)
 		if restoreErr != nil {
 			var orphan *redaction.OrphanPlaceholderError
 			if errors.As(restoreErr, &orphan) {
-				opts.Log("响应工具参数包含孤儿占位符/不可逆掩码，已阻断: %s", orphan.Error())
+				opts.Log("响应脱敏校验已阻断: %s", orphan.Error())
 				markResponseStarted(opts)
-				writeJSONError(opts.ClientRes, http.StatusBadGateway, "redaction_orphan_placeholder", orphan.Error())
+				writeJSONError(opts.ClientRes, http.StatusBadGateway, orphan.Code(), orphan.Error())
 				return orphan
 			}
 			opts.Log("响应脱敏还原失败: %s", restoreErr.Error())
@@ -855,7 +861,7 @@ func newStreamRedaction(opts *Options) *streamRedaction {
 	rr := opts.ResponseRedaction
 	return &streamRedaction{
 		rr: rr,
-		sr: redaction.NewStreamRestorer(opts.ClientFormat, rr.Table, rr.Vault, rr.OrphanToolAction),
+		sr: redaction.NewStreamRestorer(opts.ClientFormat, rr.Table, rr.Vault, rr.restorePolicy()),
 	}
 }
 
@@ -879,7 +885,7 @@ func (r *streamRedaction) flush(opts *Options, flusher http.Flusher, timeout tim
 }
 
 // emit 写出还原器产出的安全字节，再处理错误。命中孤儿阻断时污染的工具调用事件
-// 已被还原器丢弃，这里只补写协议合规的 SSE error 事件并返回类型化错误。
+// 或结构化文本已被还原器丢弃，这里只补写协议合规的失败事件并返回类型化错误。
 func (r *streamRedaction) emit(out []byte, err error, opts *Options, flusher http.Flusher, timeout time.Duration) error {
 	if len(out) > 0 {
 		if werr := writeAndFlushStream(opts.ClientRes, flusher, out, timeout); werr != nil {
@@ -894,7 +900,7 @@ func (r *streamRedaction) emit(out []byte, err error, opts *Options, flusher htt
 	}
 	var orphan *redaction.OrphanPlaceholderError
 	if errors.As(err, &orphan) {
-		if werr := writeStreamFailure(opts.ClientRes, flusher, timeout, opts.ClientFormat, "redaction_orphan_placeholder", orphan.Error()); werr != nil {
+		if werr := writeStreamFailure(opts.ClientRes, flusher, timeout, opts.ClientFormat, orphan.Code(), orphan.Error()); werr != nil {
 			return werr
 		}
 	}

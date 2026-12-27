@@ -869,7 +869,7 @@
                     if (r.reroutedTo) return `已分流到 ${r.reroutedTo}`;
                     if (Number(r.orphanCount || 0) > 0) {
                         return r.orphanBlocked
-                            ? `发现孤儿占位符 ${r.orphanCount}（工具参数已阻断）`
+                            ? `发现孤儿占位符 ${r.orphanCount}（响应已阻断）`
                             : `发现孤儿占位符 ${r.orphanCount}（未触发孤儿阻断）`;
                     }
                     return r.applied ? '已脱敏并正常转发' : '未发生替换';

@@ -340,6 +340,9 @@
                 // 上次把 clientModelColors 落盘的时间，用于节流只刷新 seen 的写入。
                 _clientModelColorsSavedAt: 0,
                 expandedLogId: null,
+                logRedactionDetails: null,
+                logRedactionDetailsError: '',
+                _logRedactionDetailsController: null,
                 // ChatGPT 账户列表一次只展开一行详情（同请求日志），存账户 id，'' 表示都收起。
                 expandedChatGPTAccountId: '',
                 // 账户调用统计按账户 ID 缓存 { data, loading, error, loadedAt }，展开详情时读取。

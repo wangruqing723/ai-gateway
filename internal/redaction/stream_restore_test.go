@@ -235,7 +235,7 @@ func TestStreamRestorerPlainTextZeroBuffer(t *testing.T) {
 			"delta": map[string]any{"type": "text_delta", "text": "hello plain world"},
 		}),
 	})
-	sr := NewStreamRestorer("anthropic", table, vault, "block")
+	sr := NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := sr.Feed(ev)
 	if err != nil {
 		t.Fatal(err)
@@ -351,7 +351,7 @@ func TestStreamRestorerAnthropicTextAndTool(t *testing.T) {
 	)
 	input := buildTestSSE(specs...)
 
-	sr := NewStreamRestorer("anthropic", table, vault, "block")
+	sr := NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, input, 7)
 	if err != nil {
 		t.Fatalf("Feed/Flush 失败: %v", err)
@@ -422,7 +422,7 @@ func TestStreamRestorerAnthropicToolOrphanBlockAndWarn(t *testing.T) {
 
 	// block：孤儿占位符。
 	args := mustRestoreJSONString(t, map[string]any{"cmd": "echo " + unk})
-	sr := NewStreamRestorer("anthropic", table, vault, "block")
+	sr := NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, buildAnthropicToolStream(t, args, true), 11)
 	if err == nil {
 		t.Fatalf("孤儿占位符应阻断")
@@ -440,7 +440,7 @@ func TestStreamRestorerAnthropicToolOrphanBlockAndWarn(t *testing.T) {
 
 	// block：不可逆掩码。
 	argsMask := mustRestoreJSONString(t, map[string]any{"key": mask})
-	sr = NewStreamRestorer("anthropic", table, vault, "block")
+	sr = NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err = feedTestChunks(t, sr, buildAnthropicToolStream(t, argsMask, false), 13)
 	if err == nil {
 		t.Fatalf("不可逆掩码应阻断")
@@ -458,7 +458,7 @@ func TestStreamRestorerAnthropicToolOrphanBlockAndWarn(t *testing.T) {
 
 	// warn：放行并累计孤儿计数，有效占位符仍被还原。
 	argsWarn := mustRestoreJSONString(t, map[string]any{"cmd": "echo " + unk, "host": ip.placeholder})
-	sr = NewStreamRestorer("anthropic", table, vault, "warn")
+	sr = NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "warn"})
 	out, err = feedTestChunks(t, sr, buildAnthropicToolStream(t, argsWarn, true), 17)
 	if err != nil {
 		t.Fatalf("warn 模式不应阻断: %v", err)
@@ -503,7 +503,7 @@ func TestStreamRestorerAnthropicFlushUnclosedTool(t *testing.T) {
 			"delta": map[string]any{"type": "input_json_delta", "partial_json": args[cuts[1]:cuts[2]]},
 		})},
 	}
-	sr := NewStreamRestorer("anthropic", table, vault, "block")
+	sr := NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, buildTestSSE(specs...), 9)
 	if err != nil {
 		t.Fatalf("Flush 未闭合工具不应报错: %v", err)
@@ -608,7 +608,7 @@ func TestStreamRestorerChatTextAndTool(t *testing.T) {
 	})
 	input := buildChatToolStream(t, content, argsJSON)
 
-	sr := NewStreamRestorer("openai-chat", table, vault, "block")
+	sr := NewStreamRestorer("openai-chat", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, input, 5)
 	if err != nil {
 		t.Fatalf("Feed/Flush 失败: %v", err)
@@ -681,7 +681,7 @@ func TestStreamRestorerChatToolOrphanBlockAndWarn(t *testing.T) {
 	unk, _ := vault.Placeholder(KindIP, "never-recorded")
 
 	argsOrphan := mustRestoreJSONString(t, map[string]any{"cmd": "echo " + unk})
-	sr := NewStreamRestorer("openai-chat", table, vault, "block")
+	sr := NewStreamRestorer("openai-chat", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, buildChatToolStream(t, "ok", argsOrphan), 7)
 	if err == nil {
 		t.Fatalf("工具参数孤儿应阻断")
@@ -699,7 +699,7 @@ func TestStreamRestorerChatToolOrphanBlockAndWarn(t *testing.T) {
 
 	// warn 模式放行。
 	argsWarn := mustRestoreJSONString(t, map[string]any{"cmd": "echo " + unk, "host": ip.placeholder})
-	sr = NewStreamRestorer("openai-chat", table, vault, "warn")
+	sr = NewStreamRestorer("openai-chat", table, vault, ResponseRestorePolicy{OrphanToolAction: "warn"})
 	out, err = feedTestChunks(t, sr, buildChatToolStream(t, "ok", argsWarn), 7)
 	if err != nil {
 		t.Fatalf("warn 模式不应阻断: %v", err)
@@ -830,7 +830,7 @@ func TestStreamRestorerResponsesTextAndTool(t *testing.T) {
 	})
 	input := buildResponsesCallStream(t, text, argsJSON, true)
 
-	sr := NewStreamRestorer("openai-responses", table, vault, "block")
+	sr := NewStreamRestorer("openai-responses", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, input, 13)
 	if err != nil {
 		t.Fatalf("Feed/Flush 失败: %v", err)
@@ -925,7 +925,7 @@ func TestStreamRestorerResponsesToolOrphanBlockAndWarn(t *testing.T) {
 
 	text := "plain"
 	argsOrphan := mustRestoreJSONString(t, map[string]any{"cmd": "echo " + unk})
-	sr := NewStreamRestorer("openai-responses", table, vault, "block")
+	sr := NewStreamRestorer("openai-responses", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, buildResponsesCallStream(t, text, argsOrphan, true), 11)
 	if err == nil {
 		t.Fatalf("工具参数孤儿应阻断")
@@ -943,7 +943,7 @@ func TestStreamRestorerResponsesToolOrphanBlockAndWarn(t *testing.T) {
 
 	// 不可逆掩码阻断。
 	argsMask := mustRestoreJSONString(t, map[string]any{"key": mask})
-	sr = NewStreamRestorer("openai-responses", table, vault, "block")
+	sr = NewStreamRestorer("openai-responses", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err = feedTestChunks(t, sr, buildResponsesCallStream(t, text, argsMask, false), 11)
 	if err == nil {
 		t.Fatalf("工具参数不可逆掩码应阻断")
@@ -961,7 +961,7 @@ func TestStreamRestorerResponsesToolOrphanBlockAndWarn(t *testing.T) {
 
 	// warn 模式放行。
 	argsWarn := mustRestoreJSONString(t, map[string]any{"cmd": "echo " + unk, "host": ip.placeholder})
-	sr = NewStreamRestorer("openai-responses", table, vault, "warn")
+	sr = NewStreamRestorer("openai-responses", table, vault, ResponseRestorePolicy{OrphanToolAction: "warn"})
 	out, err = feedTestChunks(t, sr, buildResponsesCallStream(t, text, argsWarn, true), 11)
 	if err != nil {
 		t.Fatalf("warn 模式不应阻断: %v", err)
@@ -1003,7 +1003,7 @@ func TestStreamRestorerResponsesFlushUnclosedTool(t *testing.T) {
 			"delta": args[len(args)/2:],
 		})},
 	}
-	sr := NewStreamRestorer("openai-responses", table, vault, "block")
+	sr := NewStreamRestorer("openai-responses", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, buildTestSSE(specs...), 9)
 	if err != nil {
 		t.Fatalf("Flush 未闭合工具不应报错: %v", err)
@@ -1072,7 +1072,7 @@ func TestStreamRestorerToolBufferOverflow(t *testing.T) {
 	input := buildTestSSE(specs...)
 
 	// block：超限阻断。
-	sr := NewStreamRestorer("anthropic", table, vault, "block")
+	sr := NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "block"})
 	out, err := feedTestChunks(t, sr, input, 256*1024)
 	if err == nil {
 		t.Fatalf("超限参数应阻断")
@@ -1092,7 +1092,7 @@ func TestStreamRestorerToolBufferOverflow(t *testing.T) {
 	}
 
 	// warn：放行直通；合成片段与后续原始增量拼接后仍等于完整参数。
-	sr = NewStreamRestorer("anthropic", table, vault, "warn")
+	sr = NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{OrphanToolAction: "warn"})
 	out, err = feedTestChunks(t, sr, input, 256*1024)
 	if err != nil {
 		t.Fatalf("warn 模式超限不应阻断: %v", err)
@@ -1113,5 +1113,100 @@ func TestStreamRestorerToolBufferOverflow(t *testing.T) {
 	}
 	if joined.String() != argsJSON {
 		t.Fatalf("warn 超限后的参数拼接不完整: gotLen=%d wantLen=%d", joined.Len(), len(argsJSON))
+	}
+}
+
+func TestStructuredStreamValidatesResponsesSnapshots(t *testing.T) {
+	text := `{"value":"\u005f_AIGW_PASSWORD_deadbeef__"}`
+	part := map[string]any{"type": "output_text", "text": text}
+	item := map[string]any{"id": "msg_test", "type": "message", "content": []any{part}}
+	for _, tc := range []struct {
+		event string
+		data  map[string]any
+	}{
+		{"response.output_text.done", map[string]any{"text": text}},
+		{"response.content_part.added", map[string]any{"part": part}},
+		{"response.content_part.done", map[string]any{"part": part}},
+		{"response.output_item.added", map[string]any{"item": item}},
+		{"response.output_item.done", map[string]any{"item": item}},
+		{"response.completed", map[string]any{"response": map[string]any{"output": []any{item}}}},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			sr := NewStreamRestorer("openai-responses", nil, nil, ResponseRestorePolicy{StructuredOutput: true})
+			out, err := sr.Feed(renderSSEEvent(tc.event, tc.data))
+			var orphan *OrphanPlaceholderError
+			if !errors.As(err, &orphan) || orphan.Code() != "redaction_orphan_placeholder" || !sr.Stats().OrphanBlocked || len(out) != 0 {
+				t.Fatalf("完整副本包含孤儿时不得透传: %s %+v %v", out, sr.Stats(), err)
+			}
+		})
+	}
+}
+
+func TestStructuredAnthropicStreamRestoresJSON(t *testing.T) {
+	vault, table, entries := newRestoreFixture(t)
+	pw := entries[KindPassword]
+	sr := NewStreamRestorer("anthropic", table, vault, ResponseRestorePolicy{StructuredOutput: true})
+	start := renderSSEEvent("content_block_start", map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
+	if out, err := sr.Feed(start); err != nil || !bytes.Equal(out, start) {
+		t.Fatalf("文本块元信息可以先返回: %s %v", out, err)
+	}
+	for _, delta := range []string{`{"value":"` + pw.placeholder[:7], pw.placeholder[7:] + `"}`} {
+		if out, err := sr.Feed(renderAnthropicTextDelta(0, delta)); err != nil || len(out) != 0 {
+			t.Fatalf("完整块校验前不应输出增量: %s %v", out, err)
+		}
+	}
+	out, err := sr.Feed(renderSSEEvent("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0}))
+	if err != nil || sr.Stats().RestoredCount != 1 {
+		t.Fatalf("已知占位符应还原放行: %s %+v %v", out, sr.Stats(), err)
+	}
+	events := parseTestSSEOutput(t, out)
+	if len(events) != 2 || events[0].event != "content_block_delta" || events[1].event != "content_block_stop" {
+		t.Fatalf("还原后的 SSE 顺序有误: %s", out)
+	}
+	delta, _ := events[0].data["delta"].(map[string]any)
+	var got struct{ Value string }
+	if err := json.Unmarshal([]byte(jsonMapString(delta, "text")), &got); err != nil || got.Value != pw.raw {
+		t.Fatalf("还原破坏了内层 JSON 的转义: %q %v", delta, err)
+	}
+}
+
+func TestStructuredStreamBufferLimit(t *testing.T) {
+	sr := NewStreamRestorer("anthropic", nil, nil, ResponseRestorePolicy{StructuredOutput: true})
+	chunk := strings.Repeat("a", maxStructuredTextBytes/2)
+	for i := 0; i < 2; i++ {
+		if out, err := sr.Feed(renderAnthropicTextDelta(i, chunk)); err != nil || len(out) != 0 {
+			t.Fatalf("上限内应暂存且不输出: len=%d %v", len(out), err)
+		}
+	}
+	out, err := sr.Feed(renderAnthropicTextDelta(2, "b"))
+	var blocked *OrphanPlaceholderError
+	if !errors.As(err, &blocked) || blocked.Code() != "redaction_failed" || len(out) != 0 || sr.Stats().OrphanCount != 0 {
+		t.Fatalf("超出累计上限应阻断，但不能记录为已发现孤儿: len=%d %+v %v", len(out), sr.Stats(), err)
+	}
+}
+
+func TestStructuredResponsesStreamKeepsContentPartsSeparate(t *testing.T) {
+	sr := NewStreamRestorer("openai-responses", nil, nil, ResponseRestorePolicy{StructuredOutput: true})
+	feed := func(kind string, index int, field, text string) []byte {
+		t.Helper()
+		out, err := sr.Feed(renderSSEEvent(kind, map[string]any{
+			"type": kind, "item_id": "msg_test", "output_index": 0, "content_index": index, field: text,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for i, text := range []string{`{"first":true}`, `{"second":false}`} {
+		if out := feed("response.output_text.delta", i, "delta", text); len(out) != 0 {
+			t.Fatalf("不应提前输出: %s", out)
+		}
+	}
+	for i, text := range []string{`{"first":true}`, `{"second":false}`} {
+		out := feed("response.output_text.done", i, "text", text)
+		events := parseTestSSEOutput(t, out)
+		if len(events) != 2 || events[0].event != "response.output_text.delta" || events[0].data["delta"] != text || events[0].data["content_index"] != float64(i) || events[1].event != "response.output_text.done" {
+			t.Fatalf("内容块 %d 未在对应的 done 前单独输出: %s", i, out)
+		}
 	}
 }

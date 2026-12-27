@@ -347,6 +347,8 @@ func TestPreviewSecretForLog(t *testing.T) {
 		{KindPassword, "correct-horse", "co••••"},
 		{KindAPIKey, "sk-abcdefghijkl", "sk••••"},
 		{KindPrivateKey, "ab", "****"},
+		{"CUSTOM_CREDENTIAL", "密钥示例值", "密钥••••"},
+		{KindTerm, "demo-term", "de••••"},
 		{KindEmail, "alice@example.com", "alic….com"},
 	}
 	for _, tc := range cases {
