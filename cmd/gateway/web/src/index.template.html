@@ -2479,7 +2479,7 @@
                             <span>路由 / 指定候选模式走真实链路，会消耗真实上游额度并影响熔断与密钥冷却。</span>
                         </div>
 
-                        <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                        <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2" :class="debugMode === 'target' ? 'lg:grid-cols-3' : ''">
                             <label class="min-w-0 text-xs font-bold text-muted">调试模式
                                 <select :value="debugMode" @change="debugChangeMode($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="调试模式">
                                     <option value="provider">Provider（隔离单发）</option>
@@ -2514,7 +2514,9 @@
                                     </template>
                                 </select>
                             </label>
+                        </div>
 
+                        <div class="mt-4 grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                             <label class="min-w-0 text-xs font-bold text-muted">客户端格式
                                 <select :value="debugClientFormat" @change="debugChangeClientFormat($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="客户端格式">
                                     <option value="anthropic">Anthropic</option>
@@ -2522,7 +2524,30 @@
                                     <option value="openai-responses">OpenAI Responses</option>
                                 </select>
                             </label>
+                            <label class="min-w-0 text-xs font-bold text-muted">上游请求协议
+                                <select :value="debugUpstreamFormat" @change="debugChangeUpstreamFormat($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="上游请求协议">
+                                    <option value="" x-text="debugUpstreamInfo().defaultLabel"></option>
+                                    <template x-for="(label, format) in debugUpstreamFormats" :key="format">
+                                        <option :value="format" :disabled="format !== 'openai-responses' && debugUpstreamInfo().oauth" x-text="label"></option>
+                                    </template>
+                                </select>
+                            </label>
+                            <label class="min-w-0 text-xs font-bold text-muted">上游思考强度
+                                <span class="ml-1 font-normal text-warn" x-text="debugUpstreamInfo().limit"></span>
+                                <select x-model="debugReasoningEffort" class="field mt-1.5 w-full text-sm" aria-label="上游思考强度">
+                                    <option value="">跟随请求与配置</option>
+                                    <template x-for="level in debugEfforts" :key="level">
+                                        <option :value="level" x-text="level === 'none' ? 'none（关闭思考）' : level"></option>
+                                    </template>
+                                </select>
+                            </label>
                         </div>
+                        <p class="mt-2 text-xs leading-5 text-muted">
+                            上游选项仅用于本次调试，切换调试对象后重置。
+                            <span x-show="debugMode === 'route'" x-cloak>选择协议会应用到该路由的所有候选。</span>
+                            <span x-show="debugUpstreamInfo().oauth" x-cloak>ChatGPT OAuth 仅支持 OpenAI Responses。</span>
+                            <span x-show="debugReasoningEffort" x-cloak>思考强度按上游协议映射，并受已保存的上限约束。</span>
+                        </p>
 
                         <div x-show="debugMode === 'provider'" x-cloak class="mt-4 grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
                             <div class="relative min-w-0" x-data="debugModelPicker()" @click.outside="close()" @focusout="if (!$el.contains($event.relatedTarget)) close()" x-effect="sync(debugProvider, debugMode, debugProviderModels)">
@@ -2583,7 +2608,7 @@
                                     <h3 class="text-sm font-bold text-white">请求编辑</h3>
                                     <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                         <span class="gw-tip-icon" aria-hidden="true">i</span>
-                                        <span class="gw-tip-body">简易表单支持 system、单条用户消息、stream 与 max tokens；原始 JSON 原样发送，不自动补入或覆盖字段。</span>
+                                        <span class="gw-tip-body">简易表单可设置消息、输出长度、采样参数和流式响应。原始 JSON 作为客户端请求体发送，两种视图都可单独指定上游协议和思考强度。</span>
                                     </span>
                                 </div>
                                 <div class="inline-flex rounded-lg border border-line bg-ink/60 p-0.5" role="group" aria-label="请求编辑视图">
@@ -2603,13 +2628,21 @@
                                 <label class="min-w-0 text-xs font-bold text-muted">用户消息
                                     <textarea autocomplete="off" x-model="debugSimple.message" rows="3" required aria-describedby="debug-message-hint" :aria-invalid="String(!String(debugSimple.message || '').trim())" class="field mt-1.5 w-full resize-y text-sm" placeholder="输入一条用户消息（必填）"></textarea>
                                 </label>
-                                <label class="min-w-0 text-xs font-bold text-muted">Max tokens
-                                    <input autocomplete="off" type="number" min="1" step="1" x-model="debugSimple.maxTokens" class="field mt-1.5 w-full font-mono text-sm" placeholder="留空跟随网关配置优先级">
-                                </label>
-                                <label class="flex min-h-11 min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink/50 px-3 text-sm text-text">
-                                    <input type="checkbox" x-model="debugSimple.stream" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
-                                    <span>流式响应</span>
-                                </label>
+                                <div class="grid min-w-0 grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:col-span-2 lg:grid-cols-4">
+                                    <label class="min-w-0 text-xs font-bold text-muted">Max tokens
+                                        <input autocomplete="off" type="number" min="1" step="1" x-model="debugSimple.maxTokens" class="field mt-1.5 w-full font-mono text-sm" placeholder="跟随网关配置">
+                                    </label>
+                                    <label class="min-w-0 text-xs font-bold text-muted">Temperature
+                                        <input autocomplete="off" type="number" min="0" max="2" step="any" x-model="debugSimple.temperature" class="field mt-1.5 w-full font-mono text-sm" placeholder="0 – 2（可选）">
+                                    </label>
+                                    <label class="min-w-0 text-xs font-bold text-muted">Top P
+                                        <input autocomplete="off" type="number" min="0" max="1" step="any" x-model="debugSimple.topP" class="field mt-1.5 w-full font-mono text-sm" placeholder="0 – 1（可选）">
+                                    </label>
+                                    <label class="flex min-h-11 min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink/50 px-3 text-sm text-text">
+                                        <input type="checkbox" x-model="debugSimple.stream" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                        <span>流式响应</span>
+                                    </label>
+                                </div>
                             </div>
 
                             <div x-show="debugRequestView === 'raw'" x-cloak class="min-w-0">
@@ -2698,6 +2731,7 @@
                                         <summary class="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5 text-xs">
                                             <span class="font-bold text-cyan" x-text="'尝试 #' + (request.sequence || index + 1)"></span>
                                             <span class="font-mono text-text" x-text="request.provider || '--'"></span>
+                                            <span class="text-cyan" x-text="debugUpstreamFormats[request.providerFormat] || request.providerFormat"></span>
                                             <span class="min-w-0 break-all font-mono text-muted" x-text="request.method + ' ' + request.url"></span>
                                         </summary>
                                         <div class="grid min-w-0 grid-cols-1 gap-3 border-t border-line p-3 lg:grid-cols-2">

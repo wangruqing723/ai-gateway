@@ -267,18 +267,7 @@ func ToAnthropicBody(in *Internal, targetModel string) map[string]any {
 			value, _ := responsesReasoningEffort(in.Extra["reasoning"])
 			effort, _ = value.(string)
 		}
-		switch effort {
-		case "none":
-			body["thinking"] = map[string]any{"type": "disabled"}
-		case "minimal", "low", "medium", "high", "xhigh", "max":
-			if effort == "minimal" {
-				effort = "low"
-			} else if effort == "xhigh" {
-				effort = "max"
-			}
-			body["thinking"] = map[string]any{"type": "adaptive"}
-			body["output_config"] = map[string]any{"effort": effort}
-		}
+		OverrideReasoningEffort(body, "anthropic", targetModel, effort)
 	}
 	return body
 }

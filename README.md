@@ -261,7 +261,12 @@ http://127.0.0.1:7789/
 
 ### 调试控制台
 
-调试页使用最近加载的已保存配置快照选择 Provider、路由和候选；页面中的未保存修改不会用于调试，新建 Provider 或路由保存后才可选择。支持 Anthropic、OpenAI Chat 和 OpenAI Responses 客户端格式，以及 system、单条用户消息、流式开关、max tokens 和原始 JSON 请求体。请求与响应只保留在当前页面内存，不写入浏览器存储。
+调试页从最近加载的已保存配置中选择 Provider、路由或指定候选。简易表单支持 system、单条用户消息、流式开关、Max tokens、Temperature 和 Top P。也可以直接编辑原始 JSON。客户端格式可选 Anthropic、OpenAI Chat 和 OpenAI Responses。请求与响应只保留在当前页面内存。
+
+两种编辑视图都支持以下临时选项。它们作为 `POST /api/debug/run` 的顶层字段发送，留空时省略，不改写客户端 `body` 或已保存配置。切换调试对象后选项重置。
+
+- **上游请求协议** `upstreamFormat` 可选 `anthropic`、`openai`（Chat）、`openai-responses` 或 `gemini`。路由模式下应用到全部候选，指定候选模式只作用于所选目标。ChatGPT OAuth 仅允许 `openai-responses`。Provider 模式的模型目录也会按所选协议查询。
+- **上游思考强度** `reasoningEffort` 可选 `none`、`minimal`、`low`、`medium`、`high` 或 `xhigh`。网关在合并请求体扩展后按上游协议写入，再应用候选或 Provider 的 `maxReasoningEffort` 上限。可在「上游请求」中查看每次实际发送的协议和请求体。
 
 Provider 模式隔离单发，不上报熔断、不更新密钥冷却，也不应用路由的持续重试；路由和指定候选模式按已保存配置执行，包括其超时与重试模式，会影响熔断与密钥冷却，并消耗真实上游额度。所有调试请求会出现在请求日志中并带「调试」标记，但不会计入网关监控聚合。调试接口为 `POST /api/debug/run`，以 SSE 发送执行过程；日志筛选支持全部、仅调试和排除调试记录。
 

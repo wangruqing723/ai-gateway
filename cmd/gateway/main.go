@@ -1671,17 +1671,12 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 				}
 
 				previousOutcome := outcome
-				var onBeforeRequest proxy.BeforeRequestFunc
-				if hooks.UpstreamRequest != nil {
-					onBeforeRequest = func(method, requestURL string, headers http.Header, requestBody []byte) {
-						hooks.UpstreamRequest(detail.Sequence, candidate, method, requestURL, headers, requestBody)
-					}
-				}
 				outcome = s.forwardAttempt(w, r, forwardAttemptInput{
 					cfg:                             cfg,
 					reqID:                           reqID,
 					start:                           start,
 					clientFormat:                    clientFormat,
+					debugReasoningEffort:            hooks.DebugReasoningEffort,
 					originalModel:                   model,
 					internal:                        internal,
 					targetCompatibilityPrevalidated: true,
@@ -1702,7 +1697,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					httpAttemptNo:                   nextHTTPAttemptNo + 1,
 					reqLog:                          &reqLog,
 					detail:                          &detail,
-					onBeforeRequest:                 onBeforeRequest,
+					onBeforeRequest:                 hooks.UpstreamRequest,
 					redactionState:                  redactionState,
 					routeMatch:                      matched.RouteMatch,
 				})
@@ -2328,7 +2323,7 @@ type forwardAttemptInput struct {
 	allowFailoverTransfer bool
 	allowLocalRetry       bool
 	continuousRetry       bool
-	onBeforeRequest       proxy.BeforeRequestFunc
+	onBeforeRequest       debugUpstreamHook
 	allowInactiveQueue    bool
 	reqLog                *metrics.RequestLog
 	detail                *metrics.AttemptDetail
@@ -2342,6 +2337,8 @@ type forwardAttemptInput struct {
 	routeMatch string
 	// providerOnlyDebug 表示调试控制台 Provider 模式：只按 Provider 绑定，不查找路由目标。
 	providerOnlyDebug bool
+	// debugReasoningEffort 仅对本次调试生效，在合并扩展后、应用候选上限前写入。
+	debugReasoningEffort string
 }
 
 // localRetryAllowedByStatus 将普通 4xx 的有限次本地重试与候选转移解耦。
@@ -2605,6 +2602,9 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	// 候选的 ExtraBody 已由 router 按 provider → route → target 叠加好，用于上游
 	// 要求而三种标准格式都不产出的私有字段，典型如 enable_thinking: true。
 	proxy.ApplyExtraBody(upstreamMap, in.candidate.ExtraBody)
+	if in.debugReasoningEffort != "" {
+		converter.OverrideReasoningEffort(upstreamMap, p.Format, targetModel, in.debugReasoningEffort)
+	}
 	if in.candidate.MaxReasoningEffort != "" {
 		converter.ClampReasoningEffort(upstreamMap, p.Format, in.candidate.MaxReasoningEffort)
 	}
@@ -3010,7 +3010,6 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		HTTPClient:                 client,
 		GlobalUserAgent:            globalUserAgent,
 		GlobalHeaders:              globalHeaders,
-		OnBeforeRequest:            in.onBeforeRequest,
 		// Codex 的 namespace 工具在请求侧被展平成顶层 function，响应侧要按这张映射
 		// 把扁平名改回 {name, namespace}，否则 Codex 报 unsupported call。
 		ToolNamespaces: in.internal.ToolNamespaces,
@@ -3069,6 +3068,18 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			firstByteDone = true
 			in.reqLog.FirstByteMs = time.Since(in.start).Milliseconds()
 		},
+	}
+	// 本地分流可能改变 Provider、模型与协议，调试事件使用最终选中的候选。
+	if in.onBeforeRequest != nil && in.detail != nil {
+		opts.OnBeforeRequest = func(method, requestURL string, headers http.Header, body []byte) {
+			candidate := in.candidate
+			if st.rerouted {
+				candidate = st.rerouteCandidate
+			}
+			if candidate.Provider != nil {
+				in.onBeforeRequest(in.detail.Sequence, candidate, method, requestURL, headers, body)
+			}
+		}
 	}
 	if st.active && !st.rerouted && st.table != nil {
 		opts.ResponseRedaction = &proxy.ResponseRedaction{

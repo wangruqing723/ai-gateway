@@ -217,6 +217,140 @@ func TestDebugConsoleProviderModeStreamsAndRedactsCredentials(t *testing.T) {
 	}
 }
 
+func TestDebugConsoleProviderUpstreamOverrides(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if hits.Add(1) == 1 {
+			if r.URL.Path != "/v1/chat/completions" || body["reasoning_effort"] != "high" || body["private"] != nil || r.Header.Get("X-Private") != "" {
+				t.Errorf("跨协议请求未正确隔离私有扩展或裁剪思考强度 %s %#v", r.URL.Path, body)
+			}
+			_, _ = io.WriteString(w, openaiOKBody)
+			return
+		}
+		if r.URL.Path != "/v1/messages" || body["private"] != true || r.Header.Get("X-Private") != "yes" || body["thinking"] != nil {
+			t.Errorf("后续请求受临时选项影响 %s %#v", r.URL.Path, body)
+		}
+		_, _ = io.WriteString(w, anthropicOKBody)
+	}))
+	defer upstream.Close()
+	p := &config.Provider{
+		Name: "p", BaseURL: upstream.URL, Format: "anthropic", MaxReasoningEffort: "high",
+		ExtraHeaders: map[string]string{"X-Private": "yes"}, ExtraBody: map[string]any{"private": true},
+	}
+	srv := newFailoverTestServer(map[string]*config.Provider{"p": p}, config.Route{Match: "*", Provider: "p"}, upstream.Client(), config.Failover{})
+	body := map[string]any{"model": "client", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+	response := debugConsoleRun(srv, map[string]any{
+		"mode": "provider", "provider": "p", "clientFormat": "anthropic", "body": body,
+		"upstreamFormat": "openai", "reasoningEffort": "xhigh",
+	})
+	events := debugConsoleReadEvents(t, response.Body.String())
+	log := debugConsoleDoneLog(t, events).Log
+	if log.Status != http.StatusOK || log.UpstreamFormat != "openai" || log.ClientFormat != "anthropic" {
+		t.Fatalf("调试协议或响应错误 %+v", log)
+	}
+	if real := postInference(srv, "/v1/messages", debugConsoleEncodeValue(body)); real.Code != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("普通请求失败 %d %s", real.Code, real.Body.String())
+	}
+}
+
+func TestDebugConsoleRouteOverridesApplyPerAttempt(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		reasoning, _ := body["reasoning"].(map[string]any)
+		if r.URL.Path != "/v1/responses" || reasoning["summary"] != "auto" || body["input"] == nil {
+			t.Errorf("路由协议覆盖丢失 %s %#v", r.URL.Path, body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if hits.Add(1) == 1 {
+			if reasoning["effort"] != "low" {
+				t.Errorf("未应用首候选上限 %#v", reasoning)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if reasoning["effort"] != "high" {
+			t.Errorf("次候选应使用调试强度 %#v", reasoning)
+		}
+		_, _ = io.WriteString(w, responsesOKBody)
+	}))
+	defer upstream.Close()
+	providers := map[string]*config.Provider{
+		"first":  {Name: "first", BaseURL: upstream.URL, Format: "anthropic"},
+		"second": {Name: "second", BaseURL: upstream.URL, Format: "openai"},
+	}
+	reasoning := map[string]any{"effort": "minimal", "summary": "auto"}
+	route := config.Route{Match: "*", ExtraBody: map[string]any{"reasoning": reasoning}, Targets: []config.Target{
+		{Provider: "first", Format: "gemini", MaxReasoningEffort: "low"}, {Provider: "second"},
+	}}
+	srv := newFailoverTestServer(providers, route, upstream.Client(), defaultTestFailover())
+	response := debugConsoleRun(srv, map[string]any{
+		"mode": "route", "routeIndex": 0, "routeMatch": "*", "clientFormat": "openai-responses",
+		"body": map[string]any{"model": "client", "input": "hi"}, "upstreamFormat": "openai-responses", "reasoningEffort": "high",
+	})
+	events := debugConsoleReadEvents(t, response.Body.String())
+	var meta debugMeta
+	if err := json.Unmarshal(events[0].Data, &meta); err != nil || len(meta.Candidates) != 2 {
+		t.Fatalf("候选元数据异常 %s", response.Body.String())
+	}
+	for _, candidate := range meta.Candidates {
+		if candidate.ProviderFormat != "openai-responses" {
+			t.Errorf("候选未回显覆盖的上游协议 %+v", candidate)
+		}
+	}
+	if log := debugConsoleDoneLog(t, events).Log; log.Status != 200 || hits.Load() != 2 || log.Attempts != 2 {
+		t.Fatalf("故障转移结果异常 %+v", log)
+	}
+	if reasoning["effort"] != "minimal" || route.Targets[0].Format != "gemini" || route.Targets[1].Format != "" {
+		t.Fatal("调试修改了已保存的路由")
+	}
+}
+
+func TestDebugConsoleUpstreamFormatOAuthScope(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		generation, _ := body["generationConfig"].(map[string]any)
+		thinking, _ := generation["thinkingConfig"].(map[string]any)
+		if r.URL.Path != "/v1beta/models/upstream:generateContent" || thinking["thinkingLevel"] != "medium" || generation["temperature"] != float64(0) {
+			t.Errorf("指定候选调试协议或参数错误 %s %#v", r.URL.Path, body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer upstream.Close()
+	providers := map[string]*config.Provider{
+		"oauth":   {Name: "oauth", Format: "openai-responses", AuthType: "chatgptOAuth"},
+		"regular": {Name: "regular", BaseURL: upstream.URL, Format: "openai"},
+	}
+	route := config.Route{Match: "*", Targets: []config.Target{{Provider: "oauth"}, {Provider: "regular", Model: "upstream"}}}
+	srv := newFailoverTestServer(providers, route, upstream.Client(), config.Failover{})
+	req := map[string]any{
+		"mode": "route", "routeIndex": 0, "routeMatch": "*", "clientFormat": "openai-chat",
+		"body": map[string]any{"model": "client", "messages": []any{}, "temperature": 0}, "upstreamFormat": "gemini", "reasoningEffort": "medium",
+	}
+	if response := debugConsoleRun(srv, req); response.Code != 400 || !strings.Contains(response.Body.String(), "OAuth") || hits.Load() != 0 {
+		t.Fatalf("包含 OAuth 候选的路由应在转发前拒绝不兼容协议 %s", response.Body.String())
+	}
+	req["mode"], req["targetIndex"], req["targetProvider"] = "target", 1, "regular"
+	response := debugConsoleRun(srv, req)
+	if response.Code != 200 || hits.Load() != 1 || debugConsoleDoneLog(t, debugConsoleReadEvents(t, response.Body.String())).Log.Status != 200 {
+		t.Fatalf("非 OAuth 候选应可独立选择协议 %s", response.Body.String())
+	}
+}
+
 func TestDebugConsoleChunksMatchRealRouteResponse(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/json")
@@ -891,6 +1025,8 @@ func TestDebugConsoleStrictRequestBoundaries(t *testing.T) {
 		{name: "跨站 Origin", method: http.MethodPost, body: valid, contentType: "application/json", origin: "https://evil.example", wantStatus: http.StatusForbidden},
 		{name: "错误 Content-Type", method: http.MethodPost, body: valid, contentType: "text/plain", wantStatus: http.StatusUnsupportedMediaType},
 		{name: "未知字段", method: http.MethodPost, body: strings.TrimSuffix(valid, "}") + `,"unexpected":true}`, contentType: "application/json", wantStatus: http.StatusBadRequest},
+		{name: "非法上游协议", method: http.MethodPost, body: strings.TrimSuffix(valid, "}") + `,"upstreamFormat":"openai-chat"}`, contentType: "application/json", wantStatus: http.StatusBadRequest},
+		{name: "非法思考强度", method: http.MethodPost, body: strings.TrimSuffix(valid, "}") + `,"reasoningEffort":"ultra"}`, contentType: "application/json", wantStatus: http.StatusBadRequest},
 		{name: "尾随第二个 JSON 值", method: http.MethodPost, body: valid + ` {}`, contentType: "application/json", wantStatus: http.StatusBadRequest},
 		{name: "缺少 model", method: http.MethodPost, body: `{"mode":"provider","clientFormat":"anthropic","provider":"primary","body":{"messages":[]}}`, contentType: "application/json", wantStatus: http.StatusBadRequest},
 		{name: "Provider 模式包含路由字段", method: http.MethodPost, body: `{"mode":"provider","clientFormat":"anthropic","provider":"primary","routeIndex":0,"body":{"model":"direct"}}`, contentType: "application/json", wantStatus: http.StatusBadRequest},

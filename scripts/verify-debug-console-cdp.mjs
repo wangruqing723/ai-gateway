@@ -115,7 +115,7 @@ const server = createServer(async (req, res) => {
     if (url.pathname === '/health') return sendJSON(res, 200, { status: 'ok', listenAddress: '127.0.0.1:7789', queues: {}, providerHealth: {}, providerKeys: {} });
     if (url.pathname === '/api/metrics') return sendJSON(res, 200, { summary: {}, providers: {}, events: [], vision: {} });
     if (url.pathname.startsWith('/api/providers/models')) {
-        modelQueries.push({ path: url.pathname, provider: url.searchParams.get('provider') || '' });
+        modelQueries.push({ path: url.pathname, provider: url.searchParams.get('provider') || '', format: url.searchParams.get('format') });
         return sendJSON(res, 200, { models: ['fixture-model', 'fixture-alt'], source: 'fixture', cached: true, queriedAt: '2026-11-25T00:00:00Z' });
     }
     if (url.pathname === '/api/logs') {
@@ -181,7 +181,7 @@ const server = createServer(async (req, res) => {
     } catch { res.writeHead(404); res.end(); }
 });
 
-const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const chromePath = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 let httpPort;
 let cdpPort;
 let chrome;
@@ -451,6 +451,20 @@ try {
     })()`);
 
     const anthropicBuild = await setupSimple('anthropic');
+    await evaluate(`(() => {
+        for (const [label, value] of [['上游请求协议', 'gemini'], ['上游思考强度', 'medium']]) {
+            const select = document.querySelector('select[aria-label="' + label + '"]');
+            select.value = value;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        window.Alpine.$data(document.body).debugRun();
+    })()`);
+    await waitFor(`window.Alpine.$data(document.body).debugStatus === 'success' && !window.Alpine.$data(document.body).debugProviderModelsLoading`, '上游协议和思考强度调试');
+    const override = debugRequests.at(-1);
+    check('临时上游选项与客户端格式独立发送，模型查询使用所选协议', override.clientFormat === 'anthropic'
+        && override.upstreamFormat === 'gemini' && override.reasoningEffort === 'medium' && modelQueries.at(-1).format === 'gemini');
+    await evaluate(`window.Alpine.$data(document.body).openDebugForProvider('saved')`);
+    await waitFor(`['上游请求协议', '上游思考强度'].every(label => document.querySelector('select[aria-label="' + label + '"]').value === '')`, '重新打开调试时重置上游选项');
     check('Anthropic body 使用 system/messages 且省略 max_tokens', anthropicBuild.valid && anthropicBuild.payload.body.system === 'fixture system' && anthropicBuild.payload.body.messages[0].content === 'fixture user' && !Object.hasOwn(anthropicBuild.payload.body, 'max_tokens'));
     const chatBuild = await setupSimple('openai-chat');
     check('OpenAI Chat body 注入流式 usage 选项', chatBuild.valid && chatBuild.payload.body.messages[0].role === 'system' && chatBuild.payload.body.stream_options.include_usage === true);

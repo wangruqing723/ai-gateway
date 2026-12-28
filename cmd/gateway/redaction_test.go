@@ -933,6 +933,17 @@ func TestRedactionDebugConsoleRouteModeCarriesSummary(t *testing.T) {
 	if done.Log.Redaction == nil || !done.Log.Redaction.Applied {
 		t.Fatalf("debug log 缺少脱敏摘要: %#v", done.Log.Redaction)
 	}
+	upstreamEvent, ok := debugConsoleEvent(events, debugUpstreamEvent, 0)
+	if !ok {
+		t.Fatal("缺少实际上游请求事件")
+	}
+	var upstreamRequest debugUpstreamRequest
+	if err := json.Unmarshal(upstreamEvent.Data, &upstreamRequest); err != nil {
+		t.Fatalf("解析上游请求事件失败: %v", err)
+	}
+	if upstreamRequest.ProviderFormat != "openai" || strings.Contains(upstreamRequest.Body, "__AIGW_API_KEY_e20500a7__") {
+		t.Fatalf("调试事件应显示脱敏后的实际上游请求: %+v", upstreamRequest)
+	}
 	body, _ := gotBody.Load().(string)
 	if strings.Contains(body, "sk-proj-1234567890abcdef") {
 		t.Fatalf("debug 上游请求应已脱敏: %s", body)

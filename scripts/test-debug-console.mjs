@@ -74,6 +74,88 @@ test('简易表单按三种客户端格式构造请求体，默认流式且不�
     });
 });
 
+test('上游协议和思考强度独立于客户端格式，保留原始 JSON 与已保存配置', () => {
+    const app = appFor();
+    app._debugConfigSnapshot.providers.saved = { format: 'openai', maxReasoningEffort: 'high' };
+    const snapshot = JSON.stringify(app._debugConfigSnapshot);
+    assert.match(app.debugUpstreamInfo().defaultLabel, /OpenAI Chat/);
+    assert.equal(app.debugUpstreamInfo().limit, '上限 high');
+    assert.equal(Object.hasOwn(app.debugBuildRequest().payload, 'upstreamFormat'), false);
+    assert.equal(Object.hasOwn(app.debugBuildRequest().payload, 'reasoningEffort'), false);
+    app.debugUpstreamFormat = 'gemini';
+    app.debugReasoningEffort = 'xhigh';
+    app.debugChangeRequestView('raw');
+    const raw = { model: 'raw', input: 'hi', reasoning: { effort: 'low', summary: 'auto' } };
+    app.debugRawJSON = JSON.stringify(raw);
+    app.debugRawEdited = true;
+    app.debugChangeClientFormat('openai-responses');
+    assert.deepEqual(app.debugBuildRequest().payload, {
+        mode: 'provider', provider: 'saved', clientFormat: 'openai-responses',
+        upstreamFormat: 'gemini', reasoningEffort: 'xhigh', body: raw
+    });
+    app.debugChangeMode('route');
+    assert.equal(app.debugUpstreamFormat, '');
+    assert.equal(app.debugReasoningEffort, '');
+    assert.equal(app.debugRawJSON, JSON.stringify(raw));
+    assert.equal(JSON.stringify(app._debugConfigSnapshot), snapshot);
+});
+
+test('路由协议覆盖检查全部候选，指定候选只检查自身，切换后重置', () => {
+    const app = appFor({ debugMode: 'route', debugRouteIndex: 0 });
+    app._debugConfigSnapshot.providers.saved = { format: 'openai', maxReasoningEffort: 'high' };
+    app._debugConfigSnapshot.providers.disabled = { format: 'openai-responses', authType: 'chatgptOAuth' };
+    Object.assign(app.debugSelectedTarget(), { format: 'anthropic', maxReasoningEffort: 'low' });
+    assert.equal(app.debugUpstreamInfo().defaultLabel, '跟随各候选协议');
+    app.debugUpstreamFormat = 'openai';
+    assert.match(app.debugBuildRequest().error, /OAuth/);
+    app.debugUpstreamFormat = 'openai-responses';
+    assert.equal(app.debugBuildRequest().payload.upstreamFormat, 'openai-responses');
+    app.debugChangeMode('target');
+    app.debugSimple.model = 'claude-test';
+    assert.match(app.debugUpstreamInfo().defaultLabel, /Anthropic/);
+    assert.equal(app.debugUpstreamInfo().limit, '上限 low');
+    app.debugChangeUpstreamFormat('openai');
+    app.debugReasoningEffort = 'none';
+    assert.equal(app.debugBuildRequest().payload.reasoningEffort, 'none');
+    assert.equal(app.debugBuildRequest().payload.upstreamFormat, 'openai');
+    app.debugChangeTarget(1);
+    assert.equal(app.debugUpstreamFormat, '');
+    assert.equal(app.debugReasoningEffort, '');
+    app.debugReasoningEffort = 'unknown';
+    assert.equal(app.debugCanRun(), false);
+});
+
+test('切换上游协议按保存快照重新查模型，保留已输入的模型', async () => {
+    const calls = [];
+    const app = appFor({ fetchModelsFor(name, refresh, signal, savedOnly, format) {
+        calls.push([name, savedOnly, format]);
+        return { models: [format || 'default'] };
+    } });
+    app.debugChangeUpstreamFormat('gemini');
+    app.debugChangeUpstreamFormat('');
+    await Promise.resolve();
+    assert.deepEqual(calls, [['saved', true, 'gemini'], ['saved', true, null]]);
+    assert.deepEqual(app.debugProviderModels, ['default']);
+    assert.equal(app.debugSimple.model, 'claude-test');
+});
+
+test('三种简易请求支持可选采样参数，保留 0 并拒绝越界或无效值', () => {
+    for (const format of ['anthropic', 'openai-chat', 'openai-responses']) {
+        const app = appFor({ debugClientFormat: format });
+        Object.assign(app.debugSimple, { temperature: 0, topP: '0.75' });
+        const { body } = app.debugBuildRequest().payload;
+        assert.equal(body.temperature, 0);
+        assert.equal(body.top_p, 0.75);
+        app.debugSimple.topP = '1.01';
+        assert.equal(app.debugCanRun(), false);
+        app.debugSimple.topP = '';
+        for (const value of ['-1', 'abc', '2.01']) {
+            app.debugSimple.temperature = value;
+            assert.equal(app.debugCanRun(), false);
+        }
+    }
+});
+
 test('路由与指定候选请求只带适用字段，通配路由要求具体模型', () => {
     const app = appFor({ debugMode: 'route', debugRouteIndex: 0, debugSimple: {
         model: 'claude-*', system: '', message: 'hello', stream: true, maxTokens: ''
@@ -212,8 +294,8 @@ test('模型下拉不区分大小写筛选、去重，支持键盘和手动输�
 
 test('全局 User-Agent 开关在配置加载前后都有完整默认值', () => {
     const app = createGatewayApp();
-    const defaults = { anthropic: true, openai: true, 'openai-responses': true };
-    assert.deepEqual(app.config.globalUserAgentEnabled, defaults, '首次渲染前即有三种格式的默认开关');
+    const defaults = { anthropic: true, openai: true, 'openai-responses': true, gemini: true };
+    assert.deepEqual(app.config.globalUserAgentEnabled, defaults, '首次渲染前即有四种格式的默认开关');
 
     app._serverConfigData = { providers: {}, routes: [] };
     app.applyServerConfig();
@@ -222,7 +304,7 @@ test('全局 User-Agent 开关在配置加载前后都有完整默认值', () =>
     app._serverConfigData = { providers: {}, routes: [], globalUserAgentEnabled: { anthropic: false } };
     app.applyServerConfig();
     assert.deepEqual(app.config.globalUserAgentEnabled, {
-        anthropic: false, openai: true, 'openai-responses': true
+        ...defaults, anthropic: false
     }, '加载后只保留显式关闭，其余格式仍默认启用');
 });
 

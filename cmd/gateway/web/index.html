@@ -2479,7 +2479,7 @@
                             <span>路由 / 指定候选模式走真实链路，会消耗真实上游额度并影响熔断与密钥冷却。</span>
                         </div>
 
-                        <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                        <div class="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2" :class="debugMode === 'target' ? 'lg:grid-cols-3' : ''">
                             <label class="min-w-0 text-xs font-bold text-muted">调试模式
                                 <select :value="debugMode" @change="debugChangeMode($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="调试模式">
                                     <option value="provider">Provider（隔离单发）</option>
@@ -2514,7 +2514,9 @@
                                     </template>
                                 </select>
                             </label>
+                        </div>
 
+                        <div class="mt-4 grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                             <label class="min-w-0 text-xs font-bold text-muted">客户端格式
                                 <select :value="debugClientFormat" @change="debugChangeClientFormat($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="客户端格式">
                                     <option value="anthropic">Anthropic</option>
@@ -2522,7 +2524,30 @@
                                     <option value="openai-responses">OpenAI Responses</option>
                                 </select>
                             </label>
+                            <label class="min-w-0 text-xs font-bold text-muted">上游请求协议
+                                <select :value="debugUpstreamFormat" @change="debugChangeUpstreamFormat($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="上游请求协议">
+                                    <option value="" x-text="debugUpstreamInfo().defaultLabel"></option>
+                                    <template x-for="(label, format) in debugUpstreamFormats" :key="format">
+                                        <option :value="format" :disabled="format !== 'openai-responses' && debugUpstreamInfo().oauth" x-text="label"></option>
+                                    </template>
+                                </select>
+                            </label>
+                            <label class="min-w-0 text-xs font-bold text-muted">上游思考强度
+                                <span class="ml-1 font-normal text-warn" x-text="debugUpstreamInfo().limit"></span>
+                                <select x-model="debugReasoningEffort" class="field mt-1.5 w-full text-sm" aria-label="上游思考强度">
+                                    <option value="">跟随请求与配置</option>
+                                    <template x-for="level in debugEfforts" :key="level">
+                                        <option :value="level" x-text="level === 'none' ? 'none（关闭思考）' : level"></option>
+                                    </template>
+                                </select>
+                            </label>
                         </div>
+                        <p class="mt-2 text-xs leading-5 text-muted">
+                            上游选项仅用于本次调试，切换调试对象后重置。
+                            <span x-show="debugMode === 'route'" x-cloak>选择协议会应用到该路由的所有候选。</span>
+                            <span x-show="debugUpstreamInfo().oauth" x-cloak>ChatGPT OAuth 仅支持 OpenAI Responses。</span>
+                            <span x-show="debugReasoningEffort" x-cloak>思考强度按上游协议映射，并受已保存的上限约束。</span>
+                        </p>
 
                         <div x-show="debugMode === 'provider'" x-cloak class="mt-4 grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
                             <div class="relative min-w-0" x-data="debugModelPicker()" @click.outside="close()" @focusout="if (!$el.contains($event.relatedTarget)) close()" x-effect="sync(debugProvider, debugMode, debugProviderModels)">
@@ -2583,7 +2608,7 @@
                                     <h3 class="text-sm font-bold text-white">请求编辑</h3>
                                     <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                         <span class="gw-tip-icon" aria-hidden="true">i</span>
-                                        <span class="gw-tip-body">简易表单支持 system、单条用户消息、stream 与 max tokens；原始 JSON 原样发送，不自动补入或覆盖字段。</span>
+                                        <span class="gw-tip-body">简易表单可设置消息、输出长度、采样参数和流式响应。原始 JSON 作为客户端请求体发送，两种视图都可单独指定上游协议和思考强度。</span>
                                     </span>
                                 </div>
                                 <div class="inline-flex rounded-lg border border-line bg-ink/60 p-0.5" role="group" aria-label="请求编辑视图">
@@ -2603,13 +2628,21 @@
                                 <label class="min-w-0 text-xs font-bold text-muted">用户消息
                                     <textarea autocomplete="off" x-model="debugSimple.message" rows="3" required aria-describedby="debug-message-hint" :aria-invalid="String(!String(debugSimple.message || '').trim())" class="field mt-1.5 w-full resize-y text-sm" placeholder="输入一条用户消息（必填）"></textarea>
                                 </label>
-                                <label class="min-w-0 text-xs font-bold text-muted">Max tokens
-                                    <input autocomplete="off" type="number" min="1" step="1" x-model="debugSimple.maxTokens" class="field mt-1.5 w-full font-mono text-sm" placeholder="留空跟随网关配置优先级">
-                                </label>
-                                <label class="flex min-h-11 min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink/50 px-3 text-sm text-text">
-                                    <input type="checkbox" x-model="debugSimple.stream" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
-                                    <span>流式响应</span>
-                                </label>
+                                <div class="grid min-w-0 grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:col-span-2 lg:grid-cols-4">
+                                    <label class="min-w-0 text-xs font-bold text-muted">Max tokens
+                                        <input autocomplete="off" type="number" min="1" step="1" x-model="debugSimple.maxTokens" class="field mt-1.5 w-full font-mono text-sm" placeholder="跟随网关配置">
+                                    </label>
+                                    <label class="min-w-0 text-xs font-bold text-muted">Temperature
+                                        <input autocomplete="off" type="number" min="0" max="2" step="any" x-model="debugSimple.temperature" class="field mt-1.5 w-full font-mono text-sm" placeholder="0 – 2（可选）">
+                                    </label>
+                                    <label class="min-w-0 text-xs font-bold text-muted">Top P
+                                        <input autocomplete="off" type="number" min="0" max="1" step="any" x-model="debugSimple.topP" class="field mt-1.5 w-full font-mono text-sm" placeholder="0 – 1（可选）">
+                                    </label>
+                                    <label class="flex min-h-11 min-w-0 cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink/50 px-3 text-sm text-text">
+                                        <input type="checkbox" x-model="debugSimple.stream" class="h-4 w-4 rounded border-line bg-panel text-cyan2 focus:ring-cyan2">
+                                        <span>流式响应</span>
+                                    </label>
+                                </div>
                             </div>
 
                             <div x-show="debugRequestView === 'raw'" x-cloak class="min-w-0">
@@ -2698,6 +2731,7 @@
                                         <summary class="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5 text-xs">
                                             <span class="font-bold text-cyan" x-text="'尝试 #' + (request.sequence || index + 1)"></span>
                                             <span class="font-mono text-text" x-text="request.provider || '--'"></span>
+                                            <span class="text-cyan" x-text="debugUpstreamFormats[request.providerFormat] || request.providerFormat"></span>
                                             <span class="min-w-0 break-all font-mono text-muted" x-text="request.method + ' ' + request.url"></span>
                                         </summary>
                                         <div class="grid min-w-0 grid-cols-1 gap-3 border-t border-line p-3 lg:grid-cols-2">
@@ -17825,13 +17859,17 @@
                 // 调试控制台的请求、响应和配置快照都只保存在当前页面内存中。
                 debugMode: 'provider',
                 debugClientFormat: 'anthropic',
+                debugUpstreamFormat: '',
+                debugReasoningEffort: '',
+                debugUpstreamFormats: { anthropic: 'Anthropic', openai: 'OpenAI Chat', 'openai-responses': 'OpenAI Responses', gemini: 'Gemini' },
+                debugEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
                 debugProvider: '',
                 debugRouteIndex: -1,
                 debugTargetIndex: 0,
                 debugRequestView: 'simple',
                 debugRawJSON: '',
                 debugRawEdited: false,
-                debugSimple: { model: '', system: '', message: '', stream: true, maxTokens: '' },
+                debugSimple: { model: '', system: '', message: '', stream: true, maxTokens: '', temperature: '', topP: '' },
                 debugProviderModels: [],
                 debugProviderModelsMessage: '',
                 debugProviderModelsLoading: false,
@@ -17897,6 +17935,42 @@
                     return this.debugSelectedTargets()[Number(this.debugTargetIndex)] || null;
                 },
 
+                debugUpstreamInfo() {
+                    const targets = this.debugMode === 'provider' ? [{ provider: this.debugProvider }]
+                        : this.debugMode === 'target' ? [this.debugSelectedTarget()] : this.debugSelectedTargets();
+                    const formats = new Set();
+                    const limits = new Set();
+                    let oauth = false;
+                    for (const target of targets) {
+                        const provider = this._debugConfigSnapshot?.providers?.[target?.provider];
+                        if (!provider) continue;
+                        formats.add(target.format || provider.format);
+                        limits.add(target.maxReasoningEffort || provider.maxReasoningEffort || '');
+                        if (provider.authType === 'chatgptOAuth') oauth = true;
+                    }
+                    const [firstFormat] = formats;
+                    const [firstLimit] = limits;
+                    const format = this.debugUpstreamFormats[firstFormat];
+                    return {
+                        oauth,
+                        defaultLabel: formats.size > 1 ? '跟随各候选协议' : format ? '跟随配置（' + format + '）' : '跟随配置',
+                        limit: limits.size > 1 ? '按各候选上限裁剪' : firstLimit ? '上限 ' + firstLimit : ''
+                    };
+                },
+
+                debugResetOverrides() {
+                    this.debugUpstreamFormat = '';
+                    this.debugReasoningEffort = '';
+                },
+
+                debugChangeUpstreamFormat(format) {
+                    this.debugUpstreamFormat = format;
+                    if (this.debugMode === 'provider' && this.debugProvider) {
+                        this.debugProviderModels = [];
+                        void this.loadDebugProviderModels(false);
+                    }
+                },
+
                 debugRouteHasWildcard() {
                     return /[*?]/.test(this.debugSelectedRoute()?.match || '');
                 },
@@ -17921,7 +17995,12 @@
 
                 debugChangeMode(mode) {
                     if (!['provider', 'route', 'target'].includes(mode)) return;
+                    this.debugResetOverrides();
                     this.debugMode = mode;
+                    if (mode === 'provider' && this.debugProvider) {
+                        this.debugProviderModels = [];
+                        void this.loadDebugProviderModels(false);
+                    }
                     if (mode !== 'provider' && !this.debugSelectedRoute()) {
                         this.debugRouteIndex = this.debugSavedRoutes()[0]?.index ?? -1;
                         this.debugTargetIndex = 0;
@@ -17932,6 +18011,7 @@
                 },
 
                 debugChangeProvider(name) {
+                    this.debugResetOverrides();
                     this._debugModelsSequence++;
                     this._debugModelsController?.abort();
                     this._debugModelsController = null;
@@ -17947,6 +18027,7 @@
                 },
 
                 debugChangeRoute(index) {
+                    this.debugResetOverrides();
                     const numeric = Number(index);
                     this.debugRouteIndex = Number.isInteger(numeric) && numeric >= 0 && this._debugConfigSnapshot?.routes?.[numeric] ? numeric : -1;
                     this.debugTargetIndex = 0;
@@ -17957,6 +18038,7 @@
                 },
 
                 debugChangeTarget(index) {
+                    this.debugResetOverrides();
                     const numeric = Number(index);
                     this.debugTargetIndex = Number.isInteger(numeric) && numeric >= 0 ? numeric : 0;
                     if (this.debugRequestView === 'raw' && this.debugRawEdited) {
@@ -17994,6 +18076,8 @@
                     const message = String(simple.message || '');
                     const maxText = String(simple.maxTokens ?? '').trim();
                     const maxTokens = maxText === '' ? null : Number(maxText);
+                    if (String(simple.temperature ?? '').trim()) body.temperature = Number(simple.temperature);
+                    if (String(simple.topP ?? '').trim()) body.top_p = Number(simple.topP);
                     if (this.debugClientFormat === 'anthropic') {
                         body.messages = [{ role: 'user', content: message }];
                         if (system.trim()) body.system = system;
@@ -18027,6 +18111,15 @@
                     if (!['anthropic', 'openai-chat', 'openai-responses'].includes(this.debugClientFormat)) {
                         return { valid: false, error: '请选择有效的客户端格式。' };
                     }
+                    if (this.debugUpstreamFormat && !Object.hasOwn(this.debugUpstreamFormats, this.debugUpstreamFormat)) {
+                        return { valid: false, error: '请选择有效的上游请求协议。' };
+                    }
+                    if (this.debugUpstreamFormat && this.debugUpstreamFormat !== 'openai-responses' && this.debugUpstreamInfo().oauth) {
+                        return { valid: false, error: 'ChatGPT OAuth 仅支持 OpenAI Responses 上游协议。' };
+                    }
+                    if (this.debugReasoningEffort && !this.debugEfforts.includes(this.debugReasoningEffort)) {
+                        return { valid: false, error: '请选择有效的上游思考强度。' };
+                    }
                     const body = this.debugEffectiveBody();
                     if (!body) return { valid: false, error: '原始 JSON 必须是一个合法的 JSON 对象。' };
                     if (typeof body.model !== 'string' || !body.model.trim()) {
@@ -18040,6 +18133,11 @@
                         const value = String(this.debugSimple.maxTokens ?? '').trim();
                         if (value && (!/^\d+$/.test(value) || Number(value) < 1)) {
                             return { valid: false, error: 'max tokens 留空表示不传；填写时请输入正整数。' };
+                        }
+                        for (const [field, label, max] of [['temperature', 'Temperature', 2], ['top_p', 'Top P', 1]]) {
+                            if (field in body && (!Number.isFinite(body[field]) || body[field] < 0 || body[field] > max)) {
+                                return { valid: false, error: label + ' 请输入 0 到 ' + max + ' 之间的数值或留空。' };
+                            }
                         }
                     } else if (Object.prototype.hasOwnProperty.call(body, maxField) &&
                         (!Number.isInteger(body[maxField]) || body[maxField] < 1)) {
@@ -18066,6 +18164,8 @@
                         clientFormat: this.debugClientFormat,
                         body: validation.body
                     };
+                    if (this.debugUpstreamFormat) payload.upstreamFormat = this.debugUpstreamFormat;
+                    if (this.debugReasoningEffort) payload.reasoningEffort = this.debugReasoningEffort;
                     if (this.debugMode === 'provider') {
                         payload.provider = this.debugProvider;
                     } else {
@@ -18093,7 +18193,7 @@
                     this.debugProviderModelsLoading = true;
                     this.debugProviderModelsMessage = refresh ? '正在刷新已保存 Provider 的模型目录…' : '正在读取模型目录…';
                     try {
-                        const result = await this.fetchModelsFor(this.debugProvider, refresh, controller.signal);
+                        const result = await this.fetchModelsFor(this.debugProvider, refresh, controller.signal, true, this.debugUpstreamFormat || null);
                         if (sequence !== this._debugModelsSequence || controller.signal.aborted) return;
                         this.debugProviderModels = Array.isArray(result.models) ? result.models : [];
                         this.debugProviderModelsMessage = result.message || '模型目录不可用，可手动填写模型名。';
@@ -18116,6 +18216,7 @@
                         this.debugErrorMessage = '该 Provider 尚未保存在配置中，不能用于调试。';
                         return;
                     }
+                    this.debugResetOverrides();
                     this.debugMode = 'provider';
                     this.debugProvider = name;
                     this.debugProviderModels = [];
@@ -18132,6 +18233,7 @@
                         this.debugErrorMessage = '该路由尚未保存在配置中，不能用于调试。';
                         return;
                     }
+                    this.debugResetOverrides();
                     this.debugMode = 'route';
                     this.debugRouteIndex = Number(index);
                     this.debugTargetIndex = 0;

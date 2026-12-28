@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,23 +36,28 @@ const (
 )
 
 type debugRunRequest struct {
-	Mode           string         `json:"mode"`
-	ClientFormat   string         `json:"clientFormat"`
-	Provider       *string        `json:"provider,omitempty"`
-	RouteIndex     *int           `json:"routeIndex,omitempty"`
-	RouteMatch     *string        `json:"routeMatch,omitempty"`
-	TargetIndex    *int           `json:"targetIndex,omitempty"`
-	TargetProvider *string        `json:"targetProvider,omitempty"`
-	Body           map[string]any `json:"body"`
+	Mode            string         `json:"mode"`
+	ClientFormat    string         `json:"clientFormat"`
+	UpstreamFormat  string         `json:"upstreamFormat,omitempty"`
+	ReasoningEffort string         `json:"reasoningEffort,omitempty"`
+	Provider        *string        `json:"provider,omitempty"`
+	RouteIndex      *int           `json:"routeIndex,omitempty"`
+	RouteMatch      *string        `json:"routeMatch,omitempty"`
+	TargetIndex     *int           `json:"targetIndex,omitempty"`
+	TargetProvider  *string        `json:"targetProvider,omitempty"`
+	Body            map[string]any `json:"body"`
 }
+
+type debugUpstreamHook func(sequence int, candidate router.Candidate, method, requestURL string, headers http.Header, body []byte)
 
 type inferenceHooks struct {
 	RequestID string
 	// RouteResolver 为空时直接调用 router.MatchRoute。
-	RouteResolver func(model string, cfg *config.Config) (*router.Match, error)
-	DebugMode     string
+	RouteResolver        func(model string, cfg *config.Config) (*router.Match, error)
+	DebugMode            string
+	DebugReasoningEffort string
 	// UpstreamRequest 在每次真实上游请求发出前同步调用。
-	UpstreamRequest func(sequence int, candidate router.Candidate, method, requestURL string, headers http.Header, body []byte)
+	UpstreamRequest debugUpstreamHook
 }
 
 type routeResolutionError struct {
@@ -338,6 +344,13 @@ func (s *server) handleDebugRun(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "debug_target_not_found", "找不到所选 Provider")
 			return
 		}
+		if request.UpstreamFormat != "" {
+			if err := config.ValidateProviderFormatOverride(provider, request.UpstreamFormat); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "debug_invalid_request", err.Error())
+				return
+			}
+			provider = config.ProviderWithFormat(provider, request.UpstreamFormat)
+		}
 	case "route", "target":
 		if *request.RouteIndex < 0 || *request.RouteIndex >= len(cfg.Routes) {
 			writeJSONError(w, http.StatusNotFound, "debug_target_not_found", "找不到所选路由")
@@ -348,8 +361,8 @@ func (s *server) handleDebugRun(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "debug_config_changed", "所选路由配置已变化，请重新选择")
 			return
 		}
+		targets := selectedRoute.TargetList()
 		if request.Mode == "target" {
-			targets := selectedRoute.TargetList()
 			if *request.TargetIndex < 0 || *request.TargetIndex >= len(targets) {
 				writeJSONError(w, http.StatusNotFound, "debug_target_not_found", "找不到所选候选")
 				return
@@ -363,6 +376,24 @@ func (s *server) handleDebugRun(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusNotFound, "debug_target_not_found", "所选候选 Provider 不存在")
 				return
 			}
+		}
+		if request.UpstreamFormat != "" {
+			// TargetList 返回独立副本。在路由匹配前覆盖协议，沿用候选的扩展继承与转换预检。
+			for i, target := range targets {
+				if request.Mode == "target" && i != *request.TargetIndex {
+					continue
+				}
+				if err := config.ValidateProviderFormatOverride(cfg.Providers[target.Provider], request.UpstreamFormat); err != nil {
+					writeJSONError(w, http.StatusBadRequest, "debug_invalid_request", fmt.Sprintf("候选 %s 的 %s", target.Provider, err))
+					return
+				}
+				targets[i].Format = request.UpstreamFormat
+			}
+			view := *cfg
+			view.Routes = slices.Clone(cfg.Routes)
+			route := &view.Routes[*request.RouteIndex]
+			route.Provider, route.Model, route.Targets = "", "", targets
+			cfg = &view
 		}
 	}
 
@@ -390,11 +421,10 @@ func (s *server) handleDebugRun(w http.ResponseWriter, r *http.Request) {
 	} else {
 		r.Body = io.NopCloser(bytes.NewReader(inferenceBody))
 		hooks := inferenceHooks{
-			RequestID: reqID,
-			DebugMode: request.Mode,
-			UpstreamRequest: func(sequence int, candidate router.Candidate, method, requestURL string, headers http.Header, body []byte) {
-				s.handleDebugUpstreamRequest(stream, sequence, candidate, method, requestURL, headers, body)
-			},
+			RequestID:            reqID,
+			DebugMode:            request.Mode,
+			DebugReasoningEffort: request.ReasoningEffort,
+			UpstreamRequest:      stream.writeUpstreamRequest,
 		}
 		hooks.RouteResolver = func(model string, current *config.Config) (*router.Match, error) {
 			matched, actualRouteIndex := router.MatchRouteIndex(model, current)
@@ -467,6 +497,11 @@ func decodeDebugRunRequest(raw []byte) (debugRunRequest, error) {
 	case "anthropic", "openai-chat", "openai-responses":
 	default:
 		return request, errors.New("clientFormat 必须是 anthropic、openai-chat 或 openai-responses")
+	}
+	switch request.ReasoningEffort {
+	case "", "none", "minimal", "low", "medium", "high", "xhigh":
+	default:
+		return request, errors.New("reasoningEffort 必须是 none、minimal、low、medium、high 或 xhigh")
 	}
 	if request.Body == nil {
 		return request, errors.New("body 必须是 JSON 对象")
@@ -876,14 +911,12 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 			allowAccountSwitch = sel.HasMore && (disableGenerationTimeout || chainRemaining >= time.Second)
 			excludedAccounts[sel.AccountID] = struct{}{}
 		}
-		beforeRequest := func(method, requestURL string, headers http.Header, body []byte) {
-			s.handleDebugUpstreamRequest(stream, sequence, candidate, method, requestURL, headers, body)
-		}
 		lastOutcome = s.forwardAttempt(w, r, forwardAttemptInput{
 			cfg:                      cfg,
 			reqID:                    reqID,
 			start:                    start,
 			clientFormat:             request.ClientFormat,
+			debugReasoningEffort:     request.ReasoningEffort,
 			originalModel:            model,
 			internal:                 internal,
 			rawBody:                  request.Body,
@@ -900,7 +933,7 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 			allowFailoverTransfer:    false,
 			allowLocalRetry:          false,
 			allowInactiveQueue:       true,
-			onBeforeRequest:          beforeRequest,
+			onBeforeRequest:          stream.writeUpstreamRequest,
 			reqLog:                   &reqLog,
 			detail:                   &detail,
 			diagnostic:               true,
@@ -1006,6 +1039,6 @@ func normalizeDebugBody(clientFormat string, body map[string]any) *converter.Int
 	}
 }
 
-func (s *server) handleDebugUpstreamRequest(stream *debugEnvelopeWriter, sequence int, candidate router.Candidate, method, requestURL string, headers http.Header, body []byte) {
-	_ = stream.WriteEvent(debugUpstreamEvent, sanitizeDebugUpstreamRequest(sequence, candidate, method, requestURL, headers, body))
+func (w *debugEnvelopeWriter) writeUpstreamRequest(sequence int, candidate router.Candidate, method, requestURL string, headers http.Header, body []byte) {
+	_ = w.WriteEvent(debugUpstreamEvent, sanitizeDebugUpstreamRequest(sequence, candidate, method, requestURL, headers, body))
 }

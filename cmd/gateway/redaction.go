@@ -803,6 +803,9 @@ func (s *server) buildRerouteUpstreamBody(in *forwardAttemptInput, st *candidate
 		proxy.ApplyExtraBody(upstreamMap, globalExtras.ActiveBody())
 	}
 	proxy.ApplyExtraBody(upstreamMap, cand.ExtraBody)
+	if in.debugReasoningEffort != "" {
+		converter.OverrideReasoningEffort(upstreamMap, p.Format, targetModel, in.debugReasoningEffort)
+	}
 	if cand.MaxReasoningEffort != "" {
 		converter.ClampReasoningEffort(upstreamMap, p.Format, cand.MaxReasoningEffort)
 	}

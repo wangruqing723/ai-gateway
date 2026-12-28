@@ -2,6 +2,36 @@ package converter
 
 import "testing"
 
+func TestOverrideReasoningEffort(t *testing.T) {
+	t.Run("Anthropic 覆盖预算并保留输出格式", func(t *testing.T) {
+		thinking := map[string]any{"type": "enabled", "budget_tokens": 4096, "display": "summarized"}
+		output := map[string]any{"effort": "medium", "format": "fixture"}
+		body := map[string]any{"thinking": thinking, "output_config": output}
+		OverrideReasoningEffort(body, "anthropic", "model", "xhigh")
+		requireJSONEqual(t, map[string]any{"type": "adaptive", "display": "summarized"}, body["thinking"])
+		requireJSONEqual(t, map[string]any{"effort": "max", "format": "fixture"}, body["output_config"])
+		OverrideReasoningEffort(body, "anthropic", "model", "none")
+		requireJSONEqual(t, map[string]any{"type": "disabled"}, body["thinking"])
+		requireJSONEqual(t, map[string]any{"format": "fixture"}, body["output_config"])
+		if thinking["type"] != "enabled" || thinking["budget_tokens"] != 4096 || output["effort"] != "medium" {
+			t.Fatal("原始请求被改写")
+		}
+	})
+	t.Run("Gemini 按模型映射档位且不与预算并存", func(t *testing.T) {
+		thinking := map[string]any{"thinkingBudget": 8192, "includeThoughts": false}
+		generation := map[string]any{"maxOutputTokens": 1024, "thinkingConfig": thinking}
+		body := map[string]any{"generationConfig": generation}
+		for _, tc := range []struct{ model, want string }{{"gemini-4-neon", "xhigh"}, {"other", "high"}} {
+			OverrideReasoningEffort(body, "gemini", tc.model, "xhigh")
+			got := body["generationConfig"].(map[string]any)
+			requireJSONEqual(t, map[string]any{"thinkingLevel": tc.want, "includeThoughts": false}, got["thinkingConfig"])
+		}
+		OverrideReasoningEffort(body, "gemini", "model", "none")
+		requireJSONEqual(t, map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 0}, "maxOutputTokens": 1024}, body["generationConfig"])
+		requireJSONEqual(t, map[string]any{"thinkingBudget": 8192, "includeThoughts": false}, generation["thinkingConfig"])
+	})
+}
+
 func TestClampReasoningEffortAcrossFormats(t *testing.T) {
 	t.Run("openai chat 裁剪且只降不升", func(t *testing.T) {
 		body := map[string]any{"model": "gpt-6", "reasoning_effort": "xhigh"}
