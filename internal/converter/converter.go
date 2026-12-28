@@ -1544,7 +1544,7 @@ var codexResponsesRejected = []string{
 	"previous_response_id", "conversation", "prompt",
 }
 
-// StripUnsupportedCodexResponsesFields 按 ChatGPT Codex 端点的能力裁剪上游请求体，原地
+// StripUnsupportedCodexResponsesFields 将字符串 input 展开为 ChatGPT Codex 所需的消息数组，
 // 删除不支持的顶层字段，并写时拷贝剥离 input 数组中各 item 携带的 id 字段，返回被删掉的字段名。
 //
 // ChatGPT Codex 端点强制 store=false，服务端不持久化 item；当多轮会话从其他 Responses 上游
@@ -1585,6 +1585,11 @@ func StripUnsupportedCodexResponsesFields(body map[string]any) ([]string, error)
 			delete(body, key)
 			dropped = append(dropped, key)
 		}
+	}
+	if text, ok := body["input"].(string); ok {
+		// Responses 的字符串简写等价于一条用户消息。Codex 只接收数组，
+		// 同协议透传时也要展开简写，但不能重建已有的原生消息和工具调用。
+		body["input"] = responsesInputFromMessages([]any{map[string]any{"role": "user", "content": text}})
 	}
 	if hasInputItemID {
 		// 写时拷贝：透传路径中 upstreamMap["input"] 与 rawBody["input"] 共享底层切片和 item map，

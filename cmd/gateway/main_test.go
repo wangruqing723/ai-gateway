@@ -2113,6 +2113,16 @@ func TestSameFormatRequestPreservesNativeExtensions(t *testing.T) {
 			},
 		},
 		{
+			name: "普通 Responses 保留字符串 input", path: "/v1/responses", providerFormat: "openai-responses",
+			requestBody:  `{"model":"client-model","input":" 你好 "}`,
+			responseBody: `{"id":"resp-test","object":"response","status":"completed","model":"upstream","output":[]}`,
+			assert: func(t *testing.T, body map[string]any) {
+				if body["input"] != " 你好 " {
+					t.Fatalf("普通 Responses 应原样透传字符串，实际 %#v", body["input"])
+				}
+			},
+		},
+		{
 			name: "openai responses native fields", path: "/v1/responses", providerFormat: "openai-responses",
 			requestBody:  `{"model":"client-model","input":[{"type":"message","role":"user","name":"alice","content":[{"type":"input_text","text":"hi"},{"type":"input_image","image_url":"https://images.example/test.png"}]}],"store":true,"tools":[{"type":"function","name":"lookup","strict":true,"parameters":{"type":"object"}}]}`,
 			responseBody: `{"id":"resp-test","object":"response","status":"completed","model":"upstream","output":[{"type":"message","id":"msg-test","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`,
@@ -3454,6 +3464,12 @@ func TestForwardAttemptStripsUnsupportedCodexFields(t *testing.T) {
 			var body map[string]any
 			_ = json.Unmarshal(raw, &body)
 			bodies <- body
+			if _, ok := body["input"].([]any); !ok {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"detail":"Input must be a list"}`)
+				return
+			}
 			w.Header().Set("content-type", "text/event-stream")
 			_, _ = io.WriteString(w, "event: response.completed\n"+
 				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n")
@@ -3546,6 +3562,35 @@ func TestForwardAttemptStripsUnsupportedCodexFields(t *testing.T) {
 			detail:       &detail,
 		})
 		assertStripped(t, recvBody(t, bodies))
+	})
+
+	t.Run("透传路径将字符串 input 转为单条消息且不污染后续候选", func(t *testing.T) {
+		srv, provider, bodies := setup(t)
+		const text = " 你好\n第二行 "
+		raw := map[string]any{"model": "gpt-6-luna", "input": text, "stream": false}
+		detail := &metrics.AttemptDetail{}
+		run(t, srv, provider, forwardAttemptInput{
+			clientFormat: "openai-responses",
+			internal:     converter.FromOpenAIResponses(raw),
+			rawBody:      raw,
+			reqLog:       &metrics.RequestLog{},
+			detail:       detail,
+		})
+		if detail.UpstreamStatus != http.StatusOK {
+			t.Fatalf("上游返回 %d: %s", detail.UpstreamStatus, detail.ErrorBody)
+		}
+		body := recvBody(t, bodies)
+		assertStripped(t, body)
+		want := []any{map[string]any{
+			"type": "message", "role": "user",
+			"content": []any{map[string]any{"type": "input_text", "text": text}},
+		}}
+		if !reflect.DeepEqual(body["input"], want) {
+			t.Fatalf("上游 input = %#v，期望 %#v", body["input"], want)
+		}
+		if raw["input"] != text {
+			t.Fatalf("后续候选应仍收到原始字符串，实际 %#v", raw["input"])
+		}
 	})
 
 	t.Run("透传路径剔除被拒字段与 input item id 且不污染 rawBody", func(t *testing.T) {

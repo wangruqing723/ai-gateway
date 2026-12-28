@@ -1743,19 +1743,30 @@ func TestStripUnsupportedCodexResponsesFieldsInputItemID(t *testing.T) {
 		}
 	})
 
-	t.Run("input 为字符串或不含 id 时不触发删除", func(t *testing.T) {
-		for _, in := range []any{
-			"plain string",
-			[]any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
-		} {
-			body := map[string]any{"model": "gpt-6-luna", "input": in}
+	t.Run("展开空字符串且不重复包装已有数组", func(t *testing.T) {
+		body := map[string]any{"input": "", "instructions": "保持简洁"}
+		want := []any{map[string]any{
+			"type": "message", "role": "user",
+			"content": []any{map[string]any{"type": "input_text", "text": ""}},
+		}}
+		for range 2 {
 			dropped, err := StripUnsupportedCodexResponsesFields(body)
-			if err != nil {
-				t.Fatalf("不应报错: %v", err)
+			if err != nil || len(dropped) != 0 {
+				t.Fatalf("展开字符串不应报错或删除字段：err=%v, dropped=%v", err, dropped)
 			}
-			if len(dropped) != 0 {
-				t.Fatalf("不应有删除项，实际 %v", dropped)
+			if !reflect.DeepEqual(body["input"], want) || body["instructions"] != "保持简洁" {
+				t.Fatalf("空文本和独立指令应保留，实际 %#v", body)
 			}
+		}
+	})
+
+	t.Run("原生数组保留消息扩展及字符串内容", func(t *testing.T) {
+		body := map[string]any{"input": []any{map[string]any{"type": "message", "role": "user", "content": "hi", "name": "alice"}}}
+		before, _ := json.Marshal(body)
+		dropped, err := StripUnsupportedCodexResponsesFields(body)
+		after, _ := json.Marshal(body)
+		if err != nil || len(dropped) != 0 || string(before) != string(after) {
+			t.Fatalf("不应改写已有数组：err=%v, dropped=%v, body=%s", err, dropped, after)
 		}
 	})
 }
