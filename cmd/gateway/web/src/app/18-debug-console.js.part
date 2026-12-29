@@ -73,6 +73,12 @@
                     return [];
                 },
 
+                debugTargetLabel(target, index) {
+                    const provider = this._debugConfigSnapshot?.providers?.[target.provider];
+                    const disabled = target.enabled === false || provider?.enabled === false;
+                    return '#' + (index + 1) + ' · ' + target.provider + (target.model ? ' / ' + target.model : '') + (disabled ? '（已禁用）' : '');
+                },
+
                 debugSelectedTarget() {
                     return this.debugSelectedTargets()[Number(this.debugTargetIndex)] || null;
                 },

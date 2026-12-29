@@ -291,8 +291,15 @@ func printBanner(cfg *config.Config, c *cache.Cache) {
 		// 而这里是运维在启动时唯一能看到解析后路由表的地方。
 		targets := r.TargetList()
 		parts := make([]string, 0, len(targets))
+		allDisabled := len(targets) > 0
 		for _, t := range targets {
-			parts = append(parts, t.Provider+"/"+t.Model)
+			label := t.Provider + "/" + t.Model
+			if !t.IsEnabled() {
+				label += " (已禁用)"
+			} else if p := cfg.Providers[t.Provider]; p != nil && p.IsEnabled() {
+				allDisabled = false
+			}
+			parts = append(parts, label)
 		}
 		strategy := ""
 		if len(targets) > 1 {
@@ -305,13 +312,6 @@ func printBanner(cfg *config.Config, c *cache.Cache) {
 		// 全部候选都被禁用：启动不报错（禁用不该影响启动），但在这里出声。
 		// A2 语义下这种路由的请求会在运行时 503 all_candidates_disabled，
 		// 启动时一行警告是零成本的提前告知。
-		allDisabled := len(targets) > 0
-		for _, t := range targets {
-			if p := cfg.Providers[t.Provider]; p != nil && p.IsEnabled() {
-				allDisabled = false
-				break
-			}
-		}
 		warn := ""
 		if allDisabled {
 			warn = "  ⚠️ 全部候选已禁用"

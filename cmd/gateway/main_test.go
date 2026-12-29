@@ -3317,6 +3317,96 @@ func TestHandleSkipsDisabledCandidateWithoutConsumingAttempts(t *testing.T) {
 	}
 }
 
+func TestHandleDisabledTargetSkipsBeforeBreaker(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, openaiOKBody)
+	}))
+	defer upstream.Close()
+	providers := map[string]*config.Provider{
+		"a": {Name: "a", BaseURL: upstream.URL, Format: "openai"},
+		"b": {Name: "b", BaseURL: upstream.URL, Format: "openai"},
+	}
+	route := config.Route{Match: "*", Targets: []config.Target{
+		{Provider: "a", Model: "m1", Enabled: testBoolPtr(false)},
+		{Provider: "b", Model: "m2"},
+	}}
+	failover := defaultTestFailover()
+	*failover.MaxAttempts = 1
+	srv := newFailoverTestServer(providers, route, upstream.Client(), failover)
+	srv.breaker = breaker.New(breaker.Settings{Enabled: true, ConsecutiveFailures: 1, OpenMs: 60_000, HalfOpenProbes: 1})
+	rec := postInference(srv, "/v1/chat/completions", `{"model":"client","messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusOK || rec.Header().Get("x-ai-gateway-provider") != "b" || rec.Header().Get("x-ai-gateway-attempts") != "1" {
+		t.Fatalf("跳过禁用候选后应只尝试第二个候选：%d，%v", rec.Code, rec.Header())
+	}
+	if _, ok := srv.breaker.Snapshot()["a"]; ok {
+		t.Fatal("禁用候选不应上报熔断结果")
+	}
+	entry := srv.metrics.Logs(metrics.LogFilter{Limit: 1})[0]
+	if entry.Attempts != 1 || !strings.Contains(entry.AttemptTrail, "a:target_disabled") || len(entry.AttemptDetails) != 2 {
+		t.Fatalf("跳过轨迹或尝试次数错误：%+v", entry)
+	}
+	skip := entry.AttemptDetails[0]
+	if skip.Kind != "target_disabled" || skip.Outcome != "skipped" || skip.Reason != "target_disabled" || skip.AttemptNumber != 0 ||
+		skip.Provider != "a" || skip.TargetModel != "m1" || skip.ProviderFormat != "openai" || skip.StartedAt == "" {
+		t.Fatalf("跳过明细错误：%+v", skip)
+	}
+}
+
+func TestHandleAllTargetsDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name, secondReason string
+		mixed              bool
+	}{
+		{"候选全部禁用", "target_disabled", false},
+		{"候选和提供商分别禁用", "provider_disabled", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			providers := map[string]*config.Provider{
+				"a": {Name: "a", Format: "openai", Enabled: testBoolPtr(!tc.mixed)},
+				"b": {Name: "b", Format: "openai", Enabled: testBoolPtr(!tc.mixed)},
+			}
+			route := config.Route{Match: "*", Targets: []config.Target{
+				{Provider: "a", Model: "m1", Enabled: testBoolPtr(false)},
+				{Provider: "b", Model: "m2", Enabled: testBoolPtr(tc.mixed)},
+			}}
+			srv := newFailoverTestServer(providers, route, http.DefaultClient, defaultTestFailover())
+			rec := postInference(srv, "/v1/chat/completions", `{"model":"client","messages":[{"role":"user","content":"hi"}]}`)
+			if rec.Code != http.StatusServiceUnavailable || errorTypeOf(t, rec) != "all_candidates_disabled" || rec.Header().Get("retry-after") != "" {
+				t.Fatalf("全禁用响应错误：%d，%s", rec.Code, rec.Body)
+			}
+			entry := srv.metrics.Logs(metrics.LogFilter{Limit: 1})[0]
+			if entry.Attempts != 0 || !strings.Contains(entry.AttemptTrail, "a:target_disabled") || !strings.Contains(entry.AttemptTrail, "b:"+tc.secondReason) ||
+				!strings.Contains(entry.Error, "候选已禁用") || strings.Contains(entry.Error, "Provider") != tc.mixed {
+				t.Fatalf("禁用原因或尝试次数错误：%+v", entry)
+			}
+		})
+	}
+}
+
+func TestDisabledTargetSkipsConversionAndVision(t *testing.T) {
+	providers := map[string]*config.Provider{
+		"p": {Name: "p", Format: "openai-responses"},
+		"v": {Name: "v", Format: "openai"},
+	}
+	route := config.Route{
+		Match:   "*",
+		Targets: []config.Target{{Provider: "p", Model: "m", Enabled: testBoolPtr(false)}},
+		Vision:  &config.Vision{Provider: "v", Model: "vision"},
+	}
+	srv := newFailoverTestServer(providers, route, http.DefaultClient, defaultTestFailover())
+	spy := &runtimeVisionSpy{}
+	srv.translator = spy
+	// n=2 无法转为 Responses。无论协议是否兼容，禁用候选都应直接跳过。
+	for _, n := range []int{1, 2} {
+		body := fmt.Sprintf(`{"model":"client","n":%d,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://images.example/a.png"}}]}]}`, n)
+		rec := postInference(srv, "/v1/chat/completions", body)
+		if rec.Code != http.StatusServiceUnavailable || errorTypeOf(t, rec) != "all_candidates_disabled" || spy.translateCalls != 0 {
+			t.Fatalf("禁用候选不应触发协议转换或视觉翻译：%d，%s，翻译 %d 次", rec.Code, rec.Body, spy.translateCalls)
+		}
+	}
+}
+
 // TestHandleAllCandidatesDisabledReturns503 锁住 503 all_candidates_disabled 终态。
 //
 // 不带 retry-after 是有意的：人工禁用没有恢复时间，给个假秒数会让客户端按节奏空转重试。

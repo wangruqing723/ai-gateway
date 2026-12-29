@@ -14,6 +14,8 @@ import (
 type Candidate struct {
 	Provider    *config.Provider
 	TargetModel string
+	// Disabled 仅表示当前路由显式停用了此候选，与 Provider 的全局状态独立。
+	Disabled bool
 	// TimeoutMode 是合成后的生成超时策略；仅 client 会关闭代理生成时限。
 	TimeoutMode string
 	// MaxTokens 该候选的输出上限，nil 表示不覆盖客户端值。
@@ -81,10 +83,8 @@ func MatchRouteIndex(model string, cfg *config.Config) (*Match, int) {
 				// 校验期已拦截未定义 provider；此处保守跳过，避免运行时 panic。
 				continue
 			}
-			// 被禁用的 provider 不在这里剔除：候选过滤落在 main.go 的候选循环，
-			// 那里能记 AttemptDetail(provider_disabled) 并给出 503 all_candidates_disabled
-			// 终态。在 router 剔除会让候选空时静默 continue 到下一条路由，请求可能
-			// 落到 catch-all 上一个完全不相关的模型，且诊断信息全无。
+			// 保留禁用候选及其原始下标，供定向调试和转发循环记录跳过原因。
+			// 全部禁用时由网关返回 503，不能穿透到后续路由。
 			candidates = append(candidates, buildCandidate(target, route, src, upstreamModel, oneMMarker, hasOneM))
 		}
 		if len(candidates) == 0 {
@@ -145,6 +145,7 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 	return Candidate{
 		Provider:             pCopy,
 		TargetModel:          targetModel,
+		Disabled:             !target.IsEnabled(),
 		TimeoutMode:          resolveTimeoutMode(target, route),
 		MaxTokens:            resolveMaxTokens(target, route, provider),
 		ContextWindow:        contextWindow,

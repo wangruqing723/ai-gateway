@@ -452,9 +452,9 @@
                                                         <button type="button"
                                                                 :data-candidate-add-anchor="index"
                                                                 @click="startInlineCandidateAdd(index, $event)"
-                                                                :disabled="loading || inlineModel.routeIndex >= 0 || routeTargets(route).length >= maxRouteTargets"
+                                                                :disabled="loading || inlineModel.routeIndex >= 0"
                                                                 :aria-expanded="String(isAddingRouteTarget(index))"
-                                                                :title="routeTargets(route).length >= maxRouteTargets ? '每条路由最多 ' + maxRouteTargets + ' 个候选' : '在列表中添加候选模型与属性'"
+                                                                title="在列表中添加候选模型与属性"
                                                                 :class="isAddingRouteTarget(index) ? 'border-cyan/60 bg-cyan/10 text-cyan' : 'border-line/60 text-muted hover:border-cyan/45 hover:bg-cyan/5 hover:text-cyan'"
                                                                 class="inline-flex items-center gap-1 rounded-md border border-dashed px-2 py-1 text-xs transition disabled:cursor-not-allowed disabled:opacity-40">
                                                             <span class="material-symbols-outlined text-[14px]" aria-hidden="true">add</span>
@@ -538,6 +538,8 @@
                                                                           x-text="target.model || '(沿用)'"></span>
                                                                 </template>
                                                                 <span x-show="target.format && !isInlineModel(index, ti)" x-cloak class="text-xs text-cyan" x-text="target.format" title="候选上游协议覆盖"></span>
+                                                                <span x-show="!routeTargetEnabled(target)" x-cloak
+                                                                      class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted">已禁用</span>
                                                                 <span x-show="target.disableStream === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
@@ -599,6 +601,15 @@
                                                                           class="font-mono text-[10px] font-bold leading-none"
                                                                           x-text="routeListTargetOverrideCount(route, ti)"></span>
                                                                 </button>
+                                                                <button type="button" x-show="route.targets?.length && !isInlineModel(index, ti)" x-cloak
+                                                                        @click.stop="toggleRouteTargetEnabled(index, ti)"
+                                                                        :data-testid="'route-target-toggle-' + index + '-' + ti"
+                                                                        :disabled="loading || inlineModel.routeIndex >= 0 || candidatePopover.routeIndex >= 0"
+                                                                        :title="routeTargetEnabled(target) ? '停用此候选（转发时跳过）' : '启用此候选'"
+                                                                        :aria-label="(routeTargetEnabled(target) ? '停用候选 ' : '启用候选 ') + target.provider + ' / ' + target.model"
+                                                                        :class="routeTargetEnabled(target) ? 'text-muted hover:bg-warn/10 hover:text-warn' : 'text-good hover:bg-white/10'"
+                                                                        class="rounded px-1 py-0.5 text-xs font-semibold transition disabled:cursor-wait disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2"
+                                                                        x-text="routeTargetEnabled(target) ? '停用' : '启用'"></button>
                                                                 <button type="button" x-show="route.targets?.length > 1" x-cloak
                                                                         @click.stop="removeRouteTargetFromList(index, ti)"
                                                                         :disabled="loading || inlineModel.routeIndex >= 0 || candidatePopover.routeIndex >= 0"
@@ -1380,10 +1391,10 @@
                                                 <span>最大尝试次数</span>
                                                 <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                                     <span class="gw-tip-icon" aria-hidden="true">i</span>
-                                                    <span class="gw-tip-body">含首次尝试（1–6）。熔断跳过与超过 Retry-After 上限的限流跳过均不消耗额度。</span>
+                                                    <span class="gw-tip-body">含首次尝试（须 ≥ 1，不设上限）。熔断跳过、已禁用候选跳过与超过 Retry-After 上限的限流跳过均不消耗额度。</span>
                                                 </span>
                                             </span>
-                                            <input autocomplete="off" type="number" min="1" max="6" x-model.number="config.failover.maxAttempts" class="field" placeholder="默认 2">
+                                            <input autocomplete="off" type="number" min="1" x-model.number="config.failover.maxAttempts" class="field" placeholder="默认 2">
                                         </label>
                                         <label class="block">
                                             <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
@@ -2510,7 +2521,7 @@
                                 <select :value="String(debugTargetIndex)" @change="debugChangeTarget($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="已保存候选">
                                     <option value="-1">选择候选</option>
                                     <template x-for="(target, index) in debugSelectedTargets()" :key="index">
-                                        <option :value="String(index)" x-text="'#' + (index + 1) + ' · ' + target.provider + (target.model ? ' / ' + target.model : '') + (_debugConfigSnapshot?.providers?.[target.provider]?.enabled === false ? '（Provider 已停用）' : '')"></option>
+                                        <option :value="String(index)" x-text="debugTargetLabel(target, index)"></option>
                                     </template>
                                 </select>
                             </label>
@@ -4718,7 +4729,7 @@
             <div class="flex min-h-0 flex-1 flex-col sm:flex-row">
                 <nav class="flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-ink/45 p-2 sm:w-44 sm:flex-col sm:overflow-y-auto sm:border-b-0 sm:border-r sm:p-3"
                      role="tablist" aria-label="路由配置分组">
-                    <button type="button" role="tab" :aria-selected="String(routeModalTab === 'targets')"
+                    <button type="button" role="tab" data-testid="route-tab-targets" :aria-selected="String(routeModalTab === 'targets')"
                             @click="routeModalTab = 'targets'"
                             :class="routeModalTab === 'targets' ? 'bg-cyan2/[.14] text-cyan shadow-sm' : 'text-muted hover:bg-white/[.05] hover:text-text'"
                             class="flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition">
@@ -4734,7 +4745,7 @@
                         <span>视觉伴随</span>
                         <span x-show="routeForm.enableVision" x-cloak class="h-2 w-2 shrink-0 rounded-full bg-cyan2" aria-label="已启用"></span>
                     </button>
-                    <button type="button" role="tab" :aria-selected="String(routeModalTab === 'timeoutRetry')"
+                    <button type="button" role="tab" data-testid="route-tab-timeout-retry" :aria-selected="String(routeModalTab === 'timeoutRetry')"
                             @click="routeModalTab = 'timeoutRetry'"
                             :class="routeModalTab === 'timeoutRetry' ? 'bg-cyan2/[.14] text-cyan shadow-sm' : 'text-muted hover:bg-white/[.05] hover:text-text'"
                             class="flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition">
@@ -4924,8 +4935,13 @@
                                             </template>
                                         </div>
 
-                                        <!-- 右侧紧凑操作组：tune 调优设置 + 删除 -->
+                                        <!-- 右侧紧凑操作组：启停、调优设置与删除 -->
                                         <div class="flex shrink-0 items-center gap-1">
+                                            <label class="flex cursor-pointer items-center gap-1.5 text-xs text-text" title="停用后保留配置，转发时跳过">
+                                                <input type="checkbox" :data-testid="'route-target-enabled-' + ti"
+                                                       x-model="target.enabled" :disabled="loading" :aria-label="'启用候选 ' + (ti + 1)">
+                                                <span>启用</span>
+                                            </label>
                                             <button type="button" @click="target.limitsOpen = !target.limitsOpen"
                                                     :data-testid="'route-target-settings-' + ti"
                                                     :aria-expanded="String(target.limitsOpen)" :aria-controls="'route-target-limits-' + ti"
@@ -4944,6 +4960,7 @@
                                     </div>
 
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
+                                        <p x-show="!routeTargetEnabled(target)" x-cloak><span class="tag bg-white/[.05] text-muted">已禁用</span> 转发时跳过此候选，保留以下配置</p>
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
                                         <p x-show="target.mergeToolAdditions === true" x-cloak><span class="tag bg-white/[.05] text-muted">合并工具</span> 将消息内 tool_addition 合并进顶层 tools 并移除对应块</p>
@@ -5151,9 +5168,9 @@
                         </template>
                     </div>
 
-                    <button @click="addRouteTarget()" data-testid="route-target-add" :disabled="routeForm.targets.length >= maxRouteTargets" class="btn btn-secondary mt-3 text-xs">
+                    <button @click="addRouteTarget()" data-testid="route-target-add" class="btn btn-secondary mt-3 text-xs">
                         <span class="material-symbols-outlined text-[16px]">add</span>
-                        <span x-text="'添加候选（最多 ' + maxRouteTargets + ' 个）'"></span>
+                        <span>添加候选</span>
                     </button>
                         </section>
                     </div>
@@ -6132,6 +6149,11 @@
         </div>
 
         <div class="space-y-3 p-4">
+            <label for="candidate-popover-enabled" class="flex cursor-pointer items-center gap-1.5 text-xs text-text">
+                <input id="candidate-popover-enabled" type="checkbox" x-model="candidatePopover.enabled" :disabled="loading">
+                <span>启用此候选</span>
+                <span class="text-muted">停用后保留配置，转发时跳过</span>
+            </label>
             <!-- 提供商与模型并排放在同一行 -->
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]">
                 <label for="candidate-popover-provider" class="block min-w-0">
@@ -7010,6 +7032,7 @@
                 candidatePopover: {
                     routeIndex: -1,
                     targetIndex: -1,
+                    enabled: true,
                     provider: '',
                     model: '',
                     format: '',
@@ -7317,13 +7340,13 @@
                 editingRouteIndex: -1,
                 routeForm: {
                     match: '',
-                    // 目标候选列表，按顺序作为故障转移的尝试顺序；至少 1 个，最多 6 个
+                    // 目标候选列表，按顺序作为故障转移的尝试顺序，至少 1 个。
                     // limitsOpen（行内上限展开区）是瞬态状态，初始占位保证响应式，saveRoute 不读它；
                     // 模型下拉的状态统一放在 modelPicker 里，不再挂在每个候选上
                     // _id 是 x-for 的稳定 key（见 _routeTargetSeq）；这份初始占位在
                     // 真正打开弹窗前就会被 addRoute / editRoute 整体替换掉，给 0 只为
                     // 让首次渲染也有 key，不与 newRouteTarget 的自增值（从 1 起）撞车。
-                    targets: [{ _id: 0, provider: '', model: '', disableStream: false, mergeToolAdditions: false, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, redaction: { mode: '', policy: '' }, limitsOpen: false }],
+                    targets: [{ _id: 0, provider: '', model: '', enabled: true, disableStream: false, mergeToolAdditions: false, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, redaction: { mode: '', policy: '' }, limitsOpen: false }],
                     // 候选选择策略，空等同 failover（按配置顺序）
                     strategy: '',
                     timeoutMode: '',
@@ -7339,7 +7362,6 @@
                     // 打开弹窗时按「这条路由是否已带高级配置」决定初始值（见 routeAdvancedOpenFor）。
                     routeAdvancedOpen: false
                 },
-                maxRouteTargets: 6,
                 // 与后端 balancer 的取值表对应。
                 // failover 必须写成真实枚举值、不能用空字符串当哨兵：Alpine 对
                 // :value="''" 会把 value 属性整个移除，而没有 value 属性的 <option>
@@ -7572,6 +7594,7 @@
                                     model: pick(t, 'model', 'Model') || '',
                                     localRetry: this.normalizeLocalRetry(pick(t, 'localRetry', 'LocalRetry'), true)
                                 };
+                                if (pick(t, 'enabled', 'Enabled') === false) tgt.enabled = false;
                                 const targetFormat = pick(t, 'format', 'Format');
                                 if (targetFormat) tgt.format = targetFormat;
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;
@@ -10667,6 +10690,7 @@
                             r.targets.forEach((t) => {
                                 base.push(`      - provider: ${t.provider || ''}`);
                                 base.push(`        model: "${t.model || ''}"`);
+                                if (t.enabled === false) base.push('        enabled: false');
                                 if (t.format) base.push(`        format: ${t.format}`);
                                 if (t.inheritProviderHeaders) base.push(`        inheritProviderHeaders: true`);
                                 if (t.inheritProviderBody) base.push(`        inheritProviderBody: true`);
@@ -13285,10 +13309,6 @@
                 startInlineCandidateAdd(routeIndex, event = null) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route || this.loading) return;
-                    if (this.routeTargets(route).length >= this.maxRouteTargets) {
-                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
-                        return;
-                    }
                     this.openCandidatePopover(routeIndex, 'new', event);
                 },
 
@@ -13382,7 +13402,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true, t.redaction)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider, t)),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -13415,7 +13435,7 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true, t.redaction)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider, t)),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
@@ -13444,9 +13464,26 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false, maxReasoningEffort = '', mergeToolAdditions = false, redaction = null) {
-                    const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, mergeToolAdditions: mergeToolAdditions === true, maxReasoningEffort: maxReasoningEffort || '', format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, redaction: this.normalizeRedactionBindingForm(redaction), extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                newRouteTarget(provider, target = {}) {
+                    return {
+                        _id: ++this._routeTargetSeq,
+                        provider: provider || '',
+                        model: target.model || '',
+                        enabled: this.routeTargetEnabled(target),
+                        format: target.format || '',
+                        inheritProviderHeaders: target.inheritProviderHeaders === true,
+                        inheritProviderBody: target.inheritProviderBody === true,
+                        disableStream: target.disableStream === true,
+                        mergeToolAdditions: target.mergeToolAdditions === true,
+                        maxReasoningEffort: target.maxReasoningEffort || '',
+                        timeoutMode: target.timeoutMode || '',
+                        maxTokens: target.maxTokens ?? null,
+                        contextWindow: target.contextWindow ?? null,
+                        localRetry: this.localRetryForm(target.localRetry, true),
+                        redaction: this.normalizeRedactionBindingForm(target.redaction),
+                        extraBody: this.bodyToRows(target.extraBody),
+                        limitsOpen: false
+                    };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -13621,7 +13658,6 @@
                 },
 
                 addRouteTarget() {
-                    if (this.routeForm.targets.length >= this.maxRouteTargets) return;
                     this.routeForm.targets.push(this.newRouteTarget(this.defaultRouteProvider()));
                 },
 
@@ -13906,6 +13942,7 @@
                             model: (t.model || '').trim(),
                             localRetry: this.localRetryPayload(t.localRetry, true)
                         };
+                        if (t.enabled === false) out.enabled = false;
                         if (t.timeoutMode) out.timeoutMode = t.timeoutMode;
                         if (t.format) out.format = t.format;
                         if (t.inheritProviderHeaders) out.inheritProviderHeaders = true;
@@ -13961,8 +13998,10 @@
                     }
 
                     // 单候选沿用 provider/model 写法，避免把用户配置擅自改成 targets 形态
-                    // disableStream / mergeToolAdditions / maxReasoningEffort 只有候选级字段，不能折进路由层；启用时必须保留 targets。
-                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody && !targets[0].disableStream && !targets[0].mergeToolAdditions && !targets[0].maxReasoningEffort;
+                    // 禁用候选仍需命中路由，不能折成停用整条规则。其他候选专有字段也须保留。
+                    const flattenTarget = targets.length === 1 && targets[0].enabled !== false &&
+                        !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody &&
+                        !targets[0].disableStream && !targets[0].mergeToolAdditions && !targets[0].maxReasoningEffort;
                     const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
@@ -14075,6 +14114,25 @@
                     if (!(await this.persistConfig())) this.restoreConfig(snapshot);
                 },
 
+                routeTargetEnabled(target) {
+                    return target?.enabled !== false;
+                },
+
+                routeTargetAvailable(target) {
+                    return this.routeTargetEnabled(target) && this.config.providers?.[target.provider]?.enabled !== false;
+                },
+
+                async toggleRouteTargetEnabled(routeIndex, targetIndex) {
+                    const targets = this.config.routes?.[routeIndex]?.targets;
+                    if (!Array.isArray(targets) || this.loading || this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0) return;
+                    const target = targets[targetIndex];
+                    if (!target) return;
+                    const snapshot = this.snapshotConfig();
+                    if (this.routeTargetEnabled(target)) target.enabled = false;
+                    else delete target.enabled;
+                    if (!(await this.persistConfig())) this.restoreConfig(snapshot);
+                },
+
                 async disableRouteVision(index) {
                     const route = this.config.routes?.[index];
                     if (!route?.vision || this.loading) return;
@@ -14090,8 +14148,7 @@
                 // 候选模型名与视觉 Provider / 模型可在列表里就地修改，避免为小改动打开整份路由表单。
                 // 候选 Provider 仍留在表单里修改：它会连带改变上游格式、密钥等配置。
                 //
-                // 输入框不常驻：路由列表是「看配置」的地方，11 行 × 每行最多 6 个候选
-                // 全摆成输入框，只读浏览会变成一整片表单。点击才展开，读的时候仍是文本。
+                // 候选较多时仅在点击后展开输入框，浏览时保持文本展示。
 
                 // 当前是否正在编辑这一格，模板用它切换只读态 / 编辑态。
                 isInlineModel(routeIndex, targetIndex) {
@@ -14416,10 +14473,6 @@
                         return;
                     }
                     const targets = this.routeTargets(route);
-                    if (targets.length >= this.maxRouteTargets) {
-                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
-                        return;
-                    }
                     if (targets.some((target) => target.provider === provider && (target.model || '') === model)) {
                         this.showStatus(`候选重复: ${provider} / ${model}`, 'error');
                         return;
@@ -14798,7 +14851,7 @@
                 routeStrategySummary() {
                     const info = this.matchedTargetInfo();
                     if (!info) return '';
-                    if (info.providerDisabled) return '该规则的所有目标 Provider 都已停用';
+                    if (!info.activeTargetCount) return '该规则的所有候选或对应 Provider 均已禁用';
                     if (info.strategy === 'round-robin') return `从 ${info.activeTargetCount} 个已启用目标中轮询选择，可能受会话粘性影响`;
                     if (info.strategy === 'least-queue') {
                         return this.config.directMode
@@ -14806,7 +14859,7 @@
                             : `从 ${info.activeTargetCount} 个已启用目标中按在途量选择`;
                     }
                     const first = `${info.provider} / ${info.model}`;
-                    return info.targetCount > 1 ? `按顺序优先 ${first}，其余候选依序备用` : `目标 ${first}`;
+                    return info.activeTargetCount > 1 ? `按顺序优先 ${first}，其余启用候选依序备用` : `目标 ${first}`;
                 },
 
                 scrollToMatchedRoute() {
@@ -14820,13 +14873,13 @@
                 },
 
                 routeTargetClass(route, routeIndex, targetIndex) {
-                    if (this.matchedRouteIndex() !== routeIndex) return 'border-line/40 bg-panel2/50';
                     const target = this.routeTargets(route)[targetIndex];
+                    if (!this.routeTargetEnabled(target)) return 'border-line/40 bg-panel2/40 opacity-55';
+                    if (this.matchedRouteIndex() !== routeIndex) return 'border-line/40 bg-panel2/50';
                     if (this.config.providers?.[target?.provider]?.enabled === false) return 'border-line/40 bg-panel2/40 opacity-35';
                     const strategy = route.strategy || 'failover';
                     if (strategy === 'failover') {
-                        const firstEnabled = this.routeTargets(route).findIndex((candidate) =>
-                            this.config.providers?.[candidate.provider]?.enabled !== false);
+                        const firstEnabled = this.routeTargets(route).findIndex((candidate) => this.routeTargetAvailable(candidate));
                         return targetIndex === firstEnabled
                             ? 'border-good/70 bg-good/20 ring-1 ring-good/40'
                             : 'border-line/40 bg-panel2/40 opacity-50';
@@ -14892,17 +14945,14 @@
                     const targets = this.routeTargets(route);
                     const q = (this.routeTesterQuery || '').trim();
                     const modelClean = q.replace(/\s*\[1m\]$/i, '');
-                    const selectedTargetIndex = targets.findIndex((target) =>
-                        this.config.providers?.[target.provider]?.enabled !== false);
-                    const activeTargetCount = targets.filter((target) =>
-                        this.config.providers?.[target.provider]?.enabled !== false).length;
-                    const firstTarget = targets[Math.max(0, selectedTargetIndex)] || { provider: '未知', model: '' };
+                    const activeTargets = targets.filter((target) => this.routeTargetAvailable(target));
+                    const firstTarget = activeTargets[0] || { provider: '未知', model: '' };
                     return {
                         routeIndex: idx,
                         routeMatch: route.match,
                         strategy: route.strategy || 'failover',
-                        providerDisabled: selectedTargetIndex < 0,
-                        activeTargetCount,
+                        providerDisabled: !activeTargets.length,
+                        activeTargetCount: activeTargets.length,
                         provider: firstTarget.provider,
                         model: firstTarget.model || modelClean,
                         targetCount: targets.length,
@@ -15011,6 +15061,7 @@
                 candidatePopoverFingerprint() {
                     const p = this.candidatePopover || {};
                     return JSON.stringify({
+                        enabled: this.routeTargetEnabled(p),
                         provider: (p.provider || '').trim(),
                         model: (p.model || '').trim(),
                         format: (p.format || '').trim(),
@@ -15066,6 +15117,7 @@
                     let form;
                     if (targetIndex === 'new') {
                         form = {
+                            enabled: true,
                             provider: this.defaultRouteProvider(),
                             model: '',
                             format: '',
@@ -15081,6 +15133,8 @@
                         const target = isFlat ? route : route.targets?.[targetIndex];
                         if (!target) return;
                         form = {
+                            // 扁平写法的 enabled 属于路由，不能用它初始化候选开关。
+                            enabled: isFlat || this.routeTargetEnabled(target),
                             provider: target.provider || '',
                             model: target.model || '',
                             format: target.format || '',
@@ -15125,6 +15179,7 @@
                     this.candidatePopover = {
                         routeIndex: -1,
                         targetIndex: -1,
+                        enabled: true,
                         provider: '',
                         model: '',
                         format: '',
@@ -15326,10 +15381,6 @@
 
                     const targets = this.routeTargets(route);
                     const isNew = p.targetIndex === 'new';
-                    if (isNew && targets.length >= this.maxRouteTargets) {
-                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
-                        return;
-                    }
                     const dup = targets.some((t, i) =>
                         (isNew || i !== p.targetIndex) && t.provider === provider && (t.model || '') === model);
                     if (dup) {
@@ -15380,6 +15431,7 @@
                             ? [{ provider: route.provider || '', model: route.model || '' }]
                             : route.targets.map((t) => ({ ...t }));
                         const added = { provider, model };
+                        if (p.enabled === false) added.enabled = false;
                         if (format) added.format = format;
                         if (inheritHeaders) added.inheritProviderHeaders = true;
                         if (inheritBody) added.inheritProviderBody = true;
@@ -15393,14 +15445,15 @@
                         delete route.model;
                         if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
                     } else if (this.isFlatSingleRoute(route)) {
-                        if (!format && !inheritHeaders && !inheritBody && !disableStream && !mergeToolAdditions && !maxReasoningEffort) {
+                        if (p.enabled !== false && !format && !inheritHeaders && !inheritBody && !disableStream && !mergeToolAdditions && !maxReasoningEffort) {
                             route.provider = provider;
                             route.model = model;
                             if (nextLocalRetry) route.localRetry = nextLocalRetry;
                             else delete route.localRetry;
                         } else {
-                            // 候选级协议、非流式或思考上限覆盖不能落在路由层，升格为 targets 防止丢失。
+                            // 停用候选和候选专有覆盖项都需要保留在 targets 中。
                             const upgraded = { provider, model };
+                            if (p.enabled === false) upgraded.enabled = false;
                             if (format) upgraded.format = format;
                             if (inheritHeaders) upgraded.inheritProviderHeaders = true;
                             if (inheritBody) upgraded.inheritProviderBody = true;
@@ -15421,6 +15474,8 @@
                         }
                         target.provider = provider;
                         target.model = model;
+                        if (p.enabled === false) target.enabled = false;
+                        else delete target.enabled;
                         if (format) target.format = format;
                         else delete target.format;
                         if (inheritHeaders) target.inheritProviderHeaders = true;
@@ -17929,6 +17984,12 @@
                     if (Array.isArray(route.targets)) return route.targets;
                     if (route.provider) return [{ provider: route.provider, model: route.model || '' }];
                     return [];
+                },
+
+                debugTargetLabel(target, index) {
+                    const provider = this._debugConfigSnapshot?.providers?.[target.provider];
+                    const disabled = target.enabled === false || provider?.enabled === false;
+                    return '#' + (index + 1) + ' · ' + target.provider + (target.model ? ' / ' + target.model : '') + (disabled ? '（已禁用）' : '');
                 },
 
                 debugSelectedTarget() {

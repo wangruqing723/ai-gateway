@@ -817,6 +817,28 @@ func TestMatchRouteKeepsDisabledCandidates(t *testing.T) {
 	}
 }
 
+func TestMatchRouteIndexPreservesDisabledTargets(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Routes = []config.Route{
+		{Match: "claude-*", Targets: []config.Target{
+			{Provider: "alpha", Model: "m1", Enabled: routerBoolPtr(false)},
+			{Provider: "alpha", Model: "m2"},
+		}},
+		{Match: "*", Provider: "beta", Model: "fallback"},
+	}
+	for _, disabled := range []bool{false, true} {
+		cfg.Routes[0].Targets[1].Enabled = routerBoolPtr(!disabled)
+		m, index := MatchRouteIndex("claude-test", cfg)
+		if index != 0 || m == nil || len(m.Candidates) != 2 {
+			t.Fatalf("禁用候选改变了路由或下标：%d，%+v", index, m)
+		}
+		first, second := m.Candidates[0], m.Candidates[1]
+		if !first.Disabled || !first.Provider.IsEnabled() || first.TargetModel != "m1" || second.Disabled != disabled || second.TargetModel != "m2" {
+			t.Fatalf("候选状态或顺序错误：%+v", m.Candidates)
+		}
+	}
+}
+
 // TestMatchRouteAllCandidatesDisabledStillMatches 单目标路由的唯一目标被禁用时，
 // 仍返回该路由而不是继续往下匹配：main.go 据此给出 503，而不是把请求打到别的模型。
 func TestMatchRouteAllCandidatesDisabledStillMatches(t *testing.T) {

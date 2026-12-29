@@ -492,7 +492,7 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         assert.equal(await evaluate(`${elementExpression(toggleSelector)}?.getAttribute('aria-expanded')`), 'true', `${label}处于展开状态`);
     };
     const clickLabelText = async (forId, transitionRootSelector, label) => {
-        const textSelector = `label[for="${forId}"] > span:first-child`;
+        const textSelector = `label[for="${forId}"] > span:first-of-type`;
         await evaluate(`(() => {
             const element = ${elementExpression(textSelector)};
             if (!element) throw new Error('找不到标签文字：' + ${JSON.stringify(textSelector)});
@@ -527,8 +527,7 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         await click('[data-testid="route-edit-0"]');
         await flushAlpine();
         await waitForVisibleAndTransition('[role="dialog"][aria-labelledby="route-drawer-title"]', '[x-show="showRouteModal"]', '路由抽屉已展开');
-        await waitForVisibility('[data-testid="route-advanced-toggle"]', true, '路由高级设置按钮可见');
-        await ensureExpanded('[data-testid="route-advanced-toggle"]', '#route-advanced', '路由高级设置');
+        await click('[data-testid="route-tab-timeout-retry"]');
         await waitForVisibility('[data-testid="route-timeout-mode"]', true, '路由高级区超时控件可见');
 
         await setValue('[data-testid="route-timeout-mode"]', 'client');
@@ -550,6 +549,7 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         await setValue('[data-testid="route-local-retry-mode"]', 'untilDisconnect');
         await flushAlpine();
 
+        await click('[data-testid="route-tab-targets"]');
         await ensureExpanded('[data-testid="route-target-settings-0"]', '#route-target-limits-0', '候选设置');
         await waitForVisibility('[data-testid="route-target-timeout-mode-0"]', true, '候选高级区超时控件可见');
         await clickLabelText('route-target-timeout-mode-0', '#route-target-limits-0', '候选超时模式');
@@ -599,7 +599,9 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         assert.equal(savedPayloads.length, 0, '无效持续间隔不会提交配置');
 
         await setValue('[data-testid="route-target-local-interval-1"]', '900');
+        await click('[data-testid="route-target-enabled-0"]');
         await flushAlpine();
+        await waitFor(`document.querySelector('[data-testid="route-target-enabled-0"]')?.closest('[data-drag-row]')?.innerText.includes('已禁用')`, '候选禁用后仍显示覆盖项摘要');
         await click('[data-testid="route-save"]');
         const saveDeadline = Date.now() + 10000;
         while (savedPayloads.length === 0 && Date.now() < saveDeadline) await sleep(50);
@@ -612,6 +614,8 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         assert.equal(savedRoute.localRetry.maxRetries, 4, '持续模式仍保留 route maxRetries');
         assert.equal(savedRoute.localRetry.intervalMs, 0, '路由显式 0 间隔保留，允许候选覆盖');
         assert.equal(savedRoute.targets.length, 2);
+        assert.equal(savedRoute.targets[0].enabled, false, '候选停用时保存重试与超时覆盖');
+        assert.equal(savedRoute.targets[1].enabled, undefined, '启用的候选省略开关');
         assert.equal(savedRoute.targets[0].timeoutMode, 'global', '候选显式恢复 global');
         assert.equal(savedRoute.targets[0].localRetry.mode, 'limited', '候选显式恢复 limited');
         assert.equal(savedRoute.targets[0].localRetry.maxRetries, 2, '候选有限次数保留');
@@ -620,14 +624,22 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         assert.equal(savedRoute.targets[1].localRetry.intervalMs, 900, '候选正间隔覆盖路由 0');
         assert.equal(savedPayloads[0].providers.primary.localRetry.mode, undefined, 'Provider payload 不配置 mode');
 
+        const toggle = '[data-testid="route-target-toggle-0-0"]';
+        await waitForVisibility(toggle, true, '路由列表显示候选开关');
+        await waitFor(`${elementExpression(toggle)}?.textContent === '启用' && !${elementExpression(toggle)}.disabled`, '已保存的禁用候选可重新启用');
+        await click(toggle);
+        await waitFor(`${elementExpression(toggle)}?.textContent === '停用' && !${elementExpression(toggle)}.disabled`, '重新启用候选并写回配置');
+        assert.equal(savedPayloads.length, 2, '一键启用只提交一次');
+        assert.equal(savedPayloads[1].routes[0].targets[0].enabled, undefined);
+        assert.deepEqual(savedPayloads[1].routes[0].targets[0].localRetry, savedRoute.targets[0].localRetry);
+
         await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
         await click('[data-testid="route-edit-0"]');
         await flushAlpine();
         await waitForVisibleAndTransition('[role="dialog"][aria-labelledby="route-drawer-title"]', '[x-show="showRouteModal"]', '移动端路由抽屉已展开');
-        await waitForVisibility('[data-testid="route-advanced-toggle"]', true, '移动端路由高级设置按钮可见');
-        await ensureExpanded('[data-testid="route-advanced-toggle"]', '#route-advanced', '移动端路由高级设置');
+        await click('[data-testid="route-tab-timeout-retry"]');
         await waitForVisibility('[data-testid="route-timeout-mode"]', true, '移动端路由高级区超时控件可见');
-        await clickLabelText('route-timeout-mode', '#route-advanced', '移动端路由超时模式');
+        await clickLabelText('route-timeout-mode', '[x-show="showRouteModal"]', '移动端路由超时模式');
         await waitFor(`document.activeElement?.id === 'route-timeout-mode'`, '移动端真实鼠标点击标签后焦点进入对应 select', 1000);
         const mobile = await evaluate(`document.querySelector('[role="dialog"][aria-labelledby="route-drawer-title"]')?.getBoundingClientRect().width`);
         assert.ok(mobile <= 390, `移动端抽屉宽度超出视口：${mobile}`);

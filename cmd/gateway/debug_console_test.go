@@ -634,6 +634,52 @@ func TestDebugConsoleTargetNarrowsWithoutRotationAndAppliesOverrides(t *testing.
 	}
 }
 
+func TestDebugConsoleDisabledTarget(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, openaiOKBody)
+	}))
+	defer upstream.Close()
+	providers := map[string]*config.Provider{"p": {Name: "p", BaseURL: upstream.URL, Format: "openai"}}
+	route := config.Route{Match: "*", Targets: []config.Target{
+		{Provider: "p", Model: "m1", Enabled: testBoolPtr(false)},
+		{Provider: "p", Model: "m2"},
+	}}
+	srv := newFailoverTestServer(providers, route, upstream.Client(), defaultTestFailover())
+	for _, mode := range []string{"route", "target"} {
+		t.Run(mode, func(t *testing.T) {
+			req := map[string]any{
+				"mode": mode, "clientFormat": "openai-chat", "routeIndex": 0, "routeMatch": "*",
+				"body": map[string]any{"model": "client", "messages": []any{}},
+			}
+			if mode == "target" {
+				req["targetIndex"], req["targetProvider"] = 0, "p"
+			}
+			before := hits.Load()
+			response := debugConsoleRun(srv, req)
+			events := debugConsoleReadEvents(t, response.Body.String())
+			var meta debugMeta
+			event, _ := debugConsoleEvent(events, debugMetaEvent, 0)
+			if err := json.Unmarshal(event.Data, &meta); err != nil {
+				t.Fatal(err)
+			}
+			entry := debugConsoleDoneLog(t, events).Log
+			if len(meta.Candidates) == 0 || meta.Candidates[0].Enabled || meta.Candidates[0].TargetModel != "m1" || !strings.Contains(entry.AttemptTrail, "p:target_disabled") {
+				t.Fatalf("缺少禁用候选或跳过轨迹：%+v，%s", meta, entry.AttemptTrail)
+			}
+			if mode == "target" {
+				if len(meta.Candidates) != 1 || entry.Status != 503 || entry.Attempts != 0 || hits.Load() != before || !strings.Contains(debugConsoleChunks(t, events), "all_candidates_disabled") {
+					t.Fatalf("定向调试应跳过禁用候选并返回 503：%+v", entry)
+				}
+			} else if len(meta.Candidates) != 2 || !meta.Candidates[1].Enabled || entry.Status != 200 || entry.TargetModel != "m2" || entry.Attempts != 1 || hits.Load() != before+1 {
+				t.Fatalf("路由调试应只转发到第二个候选：%+v", entry)
+			}
+		})
+	}
+}
+
 func TestDebugConsoleRouteMismatchReportsActualRoute(t *testing.T) {
 	first := &config.Provider{Name: "first", BaseURL: "http://127.0.0.1:1", Format: "anthropic", MaxConcurrent: 1, MaxQueueWait: 1000}
 	second := &config.Provider{Name: "second", BaseURL: "http://127.0.0.1:1", Format: "anthropic", MaxConcurrent: 1, MaxQueueWait: 1000}

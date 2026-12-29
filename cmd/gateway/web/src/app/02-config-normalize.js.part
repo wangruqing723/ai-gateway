@@ -105,6 +105,7 @@
                                     model: pick(t, 'model', 'Model') || '',
                                     localRetry: this.normalizeLocalRetry(pick(t, 'localRetry', 'LocalRetry'), true)
                                 };
+                                if (pick(t, 'enabled', 'Enabled') === false) tgt.enabled = false;
                                 const targetFormat = pick(t, 'format', 'Format');
                                 if (targetFormat) tgt.format = targetFormat;
                                 if (pick(t, 'inheritProviderHeaders', 'InheritProviderHeaders') === true) tgt.inheritProviderHeaders = true;

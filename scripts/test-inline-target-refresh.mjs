@@ -39,7 +39,7 @@ function createApp() {
         .map(name => readFileSync(new URL(name, dir), 'utf8')).join('\n');
     const app = Function(`return ({${parts}})`)();
     Object.assign(app, { openRouteDrawer() {}, showStatus(message) { this.lastStatus = message; },
-        snapshotConfig() {}, async persistConfig() { return true; }, scrollOptionIntoView() {} });
+        async persistConfig() { return true; }, scrollOptionIntoView() {} });
     return app;
 }
 
@@ -165,6 +165,144 @@ async function withCandidatePopover(callback) {
         else globalThis.window = previous.window;
     }
 }
+
+test('故障转移次数和各候选添加入口均允许超过 6', async () => {
+    const input = template.match(/<input[^>]*x-model\.number="config\.failover\.maxAttempts"[^>]*>/)?.[0];
+    assert.match(input, /min="1"/);
+    assert.doesNotMatch(input, /\bmax=/);
+    assert.doesNotMatch(template + routes, /maxRouteTargets/);
+    await withCandidatePopover(async (app) => {
+        app.config.failover = app.normalizeFailover({ enabled: true, maxAttempts: 100 });
+        assert.equal(app.configPayload().failover.maxAttempts, 100);
+        assert.match(app.failoverYaml(), /maxAttempts: 100/);
+        app.editRoute(0);
+        for (let i = 1; i < 8; i++) {
+            app.addRouteTarget();
+            assert.equal(app.routeForm.targets[i].enabled, true);
+            app.routeForm.targets[i].model = 'm' + i;
+        }
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets.length, 8);
+        app.startInlineCandidateAdd(0);
+        assert.equal(app.candidatePopover.enabled, true);
+        app.candidatePopover.model = 'm8';
+        app.candidatePopover.enabled = false;
+        await app.commitCandidatePopover();
+        Object.assign(app.inlineModel, { routeIndex: 0, targetIndex: 'new', provider: 'p', value: 'm9' });
+        await app.commitInlineModel();
+        const targets = app.configPayload().routes[0].targets;
+        assert.equal(targets.length, 10);
+        assert.equal(targets[8].enabled, false);
+        assert.equal(targets[9].enabled, undefined);
+    });
+});
+
+test('候选仅保留布尔 false，禁用单候选在编辑、复制和预览时保留 targets', async () => {
+    const app = createApp();
+    for (const field of ['enabled', 'Enabled']) {
+        for (const value of [true, 'false', undefined, false]) {
+            app.config = app.normalizeConfig({ providers: { p: {} }, routes: [{
+                match: '*', targets: [{ provider: 'p', model: 'm', [field]: value }]
+            }] });
+            const target = app.config.routes[0].targets[0];
+            assert.equal(Object.hasOwn(target, 'enabled'), value === false);
+            assert.equal(app.routeTargetEnabled(target), value !== false);
+            assert.equal(app.routesYaml().includes('        enabled: false'), value === false);
+            assert.doesNotMatch(app.routesYaml(), /enabled: true/);
+        }
+    }
+    app.editRoute(0);
+    assert.equal(app.routeForm.targets[0].enabled, false);
+    await app.saveRoute();
+    assert.equal(app.configPayload().routes[0].targets[0].enabled, false);
+    assert.equal(app.config.routes[0].provider, undefined);
+    assert.equal(app.config.routes[0].enabled, undefined);
+    app.duplicateRoute(0);
+    app.routeForm.match = 'copy';
+    await app.saveRoute();
+    assert.equal(app.config.routes[1].targets[0].enabled, false);
+    app.editRoute(0);
+    app.routeForm.targets[0].enabled = true;
+    await app.saveRoute();
+    assert.equal(app.config.routes[0].provider, 'p');
+    assert.equal(app.config.routes[0].targets, undefined);
+});
+
+test('候选列表一键启停保留覆盖，保存失败回滚，扁平路由不触发保存', async () => {
+    const app = createApp();
+    app.config = app.normalizeConfig({ providers: { p: {} }, routes: [
+        { match: 'x', targets: [{ provider: 'p', model: 'm', timeoutMode: 'client', extraBody: { custom: true } }] },
+        { match: '*', provider: 'p', model: 'm' }
+    ] });
+    const saved = [];
+    app.persistConfig = async () => {
+        saved.push(structuredClone(app.configPayload().routes[0].targets[0]));
+        return saved.length < 3;
+    };
+    await app.toggleRouteTargetEnabled(1, 0);
+    assert.equal(saved.length, 0);
+    await app.toggleRouteTargetEnabled(0, 0);
+    assert.equal(saved[0].enabled, false);
+    assert.equal(saved[0].timeoutMode, 'client');
+    await app.toggleRouteTargetEnabled(0, 0);
+    assert.equal(Object.hasOwn(saved[1], 'enabled'), false);
+    await app.toggleRouteTargetEnabled(0, 0);
+    assert.equal(saved[2].enabled, false);
+    assert.equal(app.config.routes[0].targets[0].enabled, undefined);
+    assert.deepEqual(app.config.routes[0].targets[0].extraBody, { custom: true });
+});
+
+test('快捷编辑的候选启停独立于路由启停，停用单目标时升格并保留重试设置', async () => {
+    await withCandidatePopover(async (app) => {
+        const route = app.config.routes[0];
+        route.enabled = false;
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.enabled, true);
+        assert.equal(app.candidatePopoverDirty(), false);
+        app.candidatePopover.enabled = false;
+        assert.equal(app.candidatePopoverDirty(), true);
+        await app.commitCandidatePopover();
+        assert.equal(route.enabled, false);
+        assert.equal(route.provider, undefined);
+        assert.equal(route.targets[0].enabled, false);
+        assert.equal(route.targets[0].localRetry.maxRetries, 3);
+        assert.equal(app.candidatePopover.enabled, true);
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.enabled, false);
+        app.candidatePopover.enabled = true;
+        await app.commitCandidatePopover();
+        assert.equal(Object.hasOwn(route.targets[0], 'enabled'), false);
+        assert.equal(route.enabled, false);
+    });
+});
+
+test('匹配摘要和调试下拉分别按草稿和保存快照判断候选、Provider 禁用', () => {
+    const app = createApp();
+    app.config = app.normalizeConfig({ providers: { p: {}, off: { enabled: false } }, routes: [{
+        match: '*', targets: [
+            { provider: 'p', model: 'm1', enabled: false },
+            { provider: 'off', model: 'm2' },
+            { provider: 'p', model: 'm3' }
+        ]
+    }] });
+    app.routeTesterQuery = 'test';
+    const route = app.config.routes[0];
+    assert.equal(app.matchedTargetInfo().model, 'm3');
+    assert.equal(app.matchedTargetInfo().activeTargetCount, 1);
+    assert.match(app.routeTargetClass(route, 0, 0), /opacity-55/);
+    assert.match(app.routeTargetClass(route, 0, 2), /border-good/);
+    app._debugConfigSnapshot = structuredClone(app.config);
+    app.debugRouteIndex = 0;
+    route.targets[2].enabled = false;
+    assert.match(app.routeStrategySummary(), /均已禁用/);
+    app.config.providers.off.enabled = true;
+    assert.deepEqual(app.debugSelectedTargets().map((t, i) => app.debugTargetLabel(t, i)),
+        ['#1 · p / m1（已禁用）', '#2 · off / m2（已禁用）', '#3 · p / m3']);
+    assert.match(template, /x-text="debugTargetLabel\(target, index\)"/);
+    assert.match(template, /x-model="candidatePopover.enabled"/);
+    assert.match(template, /x-model="target.enabled"/);
+    assert.match(template, /@click.stop="toggleRouteTargetEnabled\(index, ti\)"/);
+});
 
 test('非流式快捷编辑可升格扁平候选、识别脏状态、重新打开并清除覆盖', async () => {
     await withCandidatePopover(async (app) => {

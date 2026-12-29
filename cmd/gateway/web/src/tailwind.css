@@ -113,8 +113,9 @@
     ::-webkit-scrollbar-thumb { background: #2d3650; border: 2px solid #0b0e14; border-radius: 999px; }
     ::-webkit-scrollbar-thumb:hover { background: #3f4a63; }
     /* 页面内使用 overflow 工具类的滚动区默认隐藏滚动条，悬停滚动区时显示。
-       滚动条槽位宽度保持不变，避免悬停时内容横向跳动。 */
-    [class*="overflow-"] { scrollbar-width: none; scrollbar-color: transparent transparent; }
+       标准 scrollbar-width 始终保持 thin（不切换 none ↔ thin），仅切换透明/可见色，
+       避免现代 Chrome / Edge / Firefox 悬停时分配滚动条槽位导致内容横向挤压抖动。 */
+    [class*="overflow-"] { scrollbar-width: thin; scrollbar-color: transparent transparent; }
     [class*="overflow-"]:hover { scrollbar-width: thin; scrollbar-color: #2d3650 #0b0e14; }
     [class*="overflow-"]::-webkit-scrollbar { width: 10px; height: 10px; }
     [class*="overflow-"]::-webkit-scrollbar-track { background: transparent; }

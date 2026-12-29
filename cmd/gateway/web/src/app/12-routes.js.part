@@ -35,10 +35,6 @@
                 startInlineCandidateAdd(routeIndex, event = null) {
                     const route = this.config.routes?.[routeIndex];
                     if (!route || this.loading) return;
-                    if (this.routeTargets(route).length >= this.maxRouteTargets) {
-                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
-                        return;
-                    }
                     this.openCandidatePopover(routeIndex, 'new', event);
                 },
 
@@ -132,7 +128,7 @@
                     this.routeForm = {
                         match: route.match,
                         enabled: route.enabled !== false,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true, t.redaction)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider, t)),
                         // 配置里没写 strategy 就是默认 failover；这里补成真实枚举值，
                         // 留空会让下拉匹配不到 option、显示回落到第一项
                         strategy: route.strategy || 'failover',
@@ -165,7 +161,7 @@
                         match: route.match || '',
                         // 复制规则时默认启用，避免新副本因来源停用而继续失效。
                         enabled: true,
-                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider || '', t.model || '', t.maxTokens ?? null, t.contextWindow ?? null, this.bodyToRows(t.extraBody), this.localRetryForm(t.localRetry, true), t.timeoutMode || '', t.format || '', t.inheritProviderHeaders === true, t.inheritProviderBody === true, t.disableStream === true, t.maxReasoningEffort || '', t.mergeToolAdditions === true, t.redaction)),
+                        targets: this.routeTargets(route).map((t) => this.newRouteTarget(t.provider, t)),
                         strategy: route.strategy || 'failover',
                         timeoutMode: route.timeoutMode || '',
                         quotaAware: route.quotaAware === true,
@@ -194,9 +190,26 @@
                 // 把原来那行的 DOM 留在原位只改绑定值，而行内 <select> 的选中态在
                 // options 已渲染的情况下不会被重新认领（见模板里 :selected 那段注释的
                 // 同源问题），表现就是拖完两行的 provider 串了。
-                newRouteTarget(provider, model = '', maxTokens = null, contextWindow = null, extraBody = [], localRetry = null, timeoutMode = '', format = '', inheritProviderHeaders = false, inheritProviderBody = false, disableStream = false, maxReasoningEffort = '', mergeToolAdditions = false, redaction = null) {
-                    const retryForm = this.localRetryForm(localRetry, true);
-                    return { _id: ++this._routeTargetSeq, provider, model, inheritProviderHeaders, inheritProviderBody, disableStream: disableStream === true, mergeToolAdditions: mergeToolAdditions === true, maxReasoningEffort: maxReasoningEffort || '', format: format || '', timeoutMode: timeoutMode || '', maxTokens, contextWindow, localRetry: retryForm, redaction: this.normalizeRedactionBindingForm(redaction), extraBody: Array.isArray(extraBody) ? extraBody : [], limitsOpen: false };
+                newRouteTarget(provider, target = {}) {
+                    return {
+                        _id: ++this._routeTargetSeq,
+                        provider: provider || '',
+                        model: target.model || '',
+                        enabled: this.routeTargetEnabled(target),
+                        format: target.format || '',
+                        inheritProviderHeaders: target.inheritProviderHeaders === true,
+                        inheritProviderBody: target.inheritProviderBody === true,
+                        disableStream: target.disableStream === true,
+                        mergeToolAdditions: target.mergeToolAdditions === true,
+                        maxReasoningEffort: target.maxReasoningEffort || '',
+                        timeoutMode: target.timeoutMode || '',
+                        maxTokens: target.maxTokens ?? null,
+                        contextWindow: target.contextWindow ?? null,
+                        localRetry: this.localRetryForm(target.localRetry, true),
+                        redaction: this.normalizeRedactionBindingForm(target.redaction),
+                        extraBody: this.bodyToRows(target.extraBody),
+                        limitsOpen: false
+                    };
                 },
 
                 timeoutModeInfo(target = null) {
@@ -371,7 +384,6 @@
                 },
 
                 addRouteTarget() {
-                    if (this.routeForm.targets.length >= this.maxRouteTargets) return;
                     this.routeForm.targets.push(this.newRouteTarget(this.defaultRouteProvider()));
                 },
 
@@ -656,6 +668,7 @@
                             model: (t.model || '').trim(),
                             localRetry: this.localRetryPayload(t.localRetry, true)
                         };
+                        if (t.enabled === false) out.enabled = false;
                         if (t.timeoutMode) out.timeoutMode = t.timeoutMode;
                         if (t.format) out.format = t.format;
                         if (t.inheritProviderHeaders) out.inheritProviderHeaders = true;
@@ -711,8 +724,10 @@
                     }
 
                     // 单候选沿用 provider/model 写法，避免把用户配置擅自改成 targets 形态
-                    // disableStream / mergeToolAdditions / maxReasoningEffort 只有候选级字段，不能折进路由层；启用时必须保留 targets。
-                    const flattenTarget = targets.length === 1 && !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody && !targets[0].disableStream && !targets[0].mergeToolAdditions && !targets[0].maxReasoningEffort;
+                    // 禁用候选仍需命中路由，不能折成停用整条规则。其他候选专有字段也须保留。
+                    const flattenTarget = targets.length === 1 && targets[0].enabled !== false &&
+                        !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody &&
+                        !targets[0].disableStream && !targets[0].mergeToolAdditions && !targets[0].maxReasoningEffort;
                     const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
@@ -825,6 +840,25 @@
                     if (!(await this.persistConfig())) this.restoreConfig(snapshot);
                 },
 
+                routeTargetEnabled(target) {
+                    return target?.enabled !== false;
+                },
+
+                routeTargetAvailable(target) {
+                    return this.routeTargetEnabled(target) && this.config.providers?.[target.provider]?.enabled !== false;
+                },
+
+                async toggleRouteTargetEnabled(routeIndex, targetIndex) {
+                    const targets = this.config.routes?.[routeIndex]?.targets;
+                    if (!Array.isArray(targets) || this.loading || this.inlineModel.routeIndex >= 0 || this.candidatePopover.routeIndex >= 0) return;
+                    const target = targets[targetIndex];
+                    if (!target) return;
+                    const snapshot = this.snapshotConfig();
+                    if (this.routeTargetEnabled(target)) target.enabled = false;
+                    else delete target.enabled;
+                    if (!(await this.persistConfig())) this.restoreConfig(snapshot);
+                },
+
                 async disableRouteVision(index) {
                     const route = this.config.routes?.[index];
                     if (!route?.vision || this.loading) return;
@@ -840,8 +874,7 @@
                 // 候选模型名与视觉 Provider / 模型可在列表里就地修改，避免为小改动打开整份路由表单。
                 // 候选 Provider 仍留在表单里修改：它会连带改变上游格式、密钥等配置。
                 //
-                // 输入框不常驻：路由列表是「看配置」的地方，11 行 × 每行最多 6 个候选
-                // 全摆成输入框，只读浏览会变成一整片表单。点击才展开，读的时候仍是文本。
+                // 候选较多时仅在点击后展开输入框，浏览时保持文本展示。
 
                 // 当前是否正在编辑这一格，模板用它切换只读态 / 编辑态。
                 isInlineModel(routeIndex, targetIndex) {
@@ -1166,10 +1199,6 @@
                         return;
                     }
                     const targets = this.routeTargets(route);
-                    if (targets.length >= this.maxRouteTargets) {
-                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
-                        return;
-                    }
                     if (targets.some((target) => target.provider === provider && (target.model || '') === model)) {
                         this.showStatus(`候选重复: ${provider} / ${model}`, 'error');
                         return;
@@ -1548,7 +1577,7 @@
                 routeStrategySummary() {
                     const info = this.matchedTargetInfo();
                     if (!info) return '';
-                    if (info.providerDisabled) return '该规则的所有目标 Provider 都已停用';
+                    if (!info.activeTargetCount) return '该规则的所有候选或对应 Provider 均已禁用';
                     if (info.strategy === 'round-robin') return `从 ${info.activeTargetCount} 个已启用目标中轮询选择，可能受会话粘性影响`;
                     if (info.strategy === 'least-queue') {
                         return this.config.directMode
@@ -1556,7 +1585,7 @@
                             : `从 ${info.activeTargetCount} 个已启用目标中按在途量选择`;
                     }
                     const first = `${info.provider} / ${info.model}`;
-                    return info.targetCount > 1 ? `按顺序优先 ${first}，其余候选依序备用` : `目标 ${first}`;
+                    return info.activeTargetCount > 1 ? `按顺序优先 ${first}，其余启用候选依序备用` : `目标 ${first}`;
                 },
 
                 scrollToMatchedRoute() {
@@ -1570,13 +1599,13 @@
                 },
 
                 routeTargetClass(route, routeIndex, targetIndex) {
-                    if (this.matchedRouteIndex() !== routeIndex) return 'border-line/40 bg-panel2/50';
                     const target = this.routeTargets(route)[targetIndex];
+                    if (!this.routeTargetEnabled(target)) return 'border-line/40 bg-panel2/40 opacity-55';
+                    if (this.matchedRouteIndex() !== routeIndex) return 'border-line/40 bg-panel2/50';
                     if (this.config.providers?.[target?.provider]?.enabled === false) return 'border-line/40 bg-panel2/40 opacity-35';
                     const strategy = route.strategy || 'failover';
                     if (strategy === 'failover') {
-                        const firstEnabled = this.routeTargets(route).findIndex((candidate) =>
-                            this.config.providers?.[candidate.provider]?.enabled !== false);
+                        const firstEnabled = this.routeTargets(route).findIndex((candidate) => this.routeTargetAvailable(candidate));
                         return targetIndex === firstEnabled
                             ? 'border-good/70 bg-good/20 ring-1 ring-good/40'
                             : 'border-line/40 bg-panel2/40 opacity-50';
@@ -1642,17 +1671,14 @@
                     const targets = this.routeTargets(route);
                     const q = (this.routeTesterQuery || '').trim();
                     const modelClean = q.replace(/\s*\[1m\]$/i, '');
-                    const selectedTargetIndex = targets.findIndex((target) =>
-                        this.config.providers?.[target.provider]?.enabled !== false);
-                    const activeTargetCount = targets.filter((target) =>
-                        this.config.providers?.[target.provider]?.enabled !== false).length;
-                    const firstTarget = targets[Math.max(0, selectedTargetIndex)] || { provider: '未知', model: '' };
+                    const activeTargets = targets.filter((target) => this.routeTargetAvailable(target));
+                    const firstTarget = activeTargets[0] || { provider: '未知', model: '' };
                     return {
                         routeIndex: idx,
                         routeMatch: route.match,
                         strategy: route.strategy || 'failover',
-                        providerDisabled: selectedTargetIndex < 0,
-                        activeTargetCount,
+                        providerDisabled: !activeTargets.length,
+                        activeTargetCount: activeTargets.length,
                         provider: firstTarget.provider,
                         model: firstTarget.model || modelClean,
                         targetCount: targets.length,
@@ -1761,6 +1787,7 @@
                 candidatePopoverFingerprint() {
                     const p = this.candidatePopover || {};
                     return JSON.stringify({
+                        enabled: this.routeTargetEnabled(p),
                         provider: (p.provider || '').trim(),
                         model: (p.model || '').trim(),
                         format: (p.format || '').trim(),
@@ -1816,6 +1843,7 @@
                     let form;
                     if (targetIndex === 'new') {
                         form = {
+                            enabled: true,
                             provider: this.defaultRouteProvider(),
                             model: '',
                             format: '',
@@ -1831,6 +1859,8 @@
                         const target = isFlat ? route : route.targets?.[targetIndex];
                         if (!target) return;
                         form = {
+                            // 扁平写法的 enabled 属于路由，不能用它初始化候选开关。
+                            enabled: isFlat || this.routeTargetEnabled(target),
                             provider: target.provider || '',
                             model: target.model || '',
                             format: target.format || '',
@@ -1875,6 +1905,7 @@
                     this.candidatePopover = {
                         routeIndex: -1,
                         targetIndex: -1,
+                        enabled: true,
                         provider: '',
                         model: '',
                         format: '',
@@ -2076,10 +2107,6 @@
 
                     const targets = this.routeTargets(route);
                     const isNew = p.targetIndex === 'new';
-                    if (isNew && targets.length >= this.maxRouteTargets) {
-                        this.showStatus(`每条路由最多 ${this.maxRouteTargets} 个候选`, 'error');
-                        return;
-                    }
                     const dup = targets.some((t, i) =>
                         (isNew || i !== p.targetIndex) && t.provider === provider && (t.model || '') === model);
                     if (dup) {
@@ -2130,6 +2157,7 @@
                             ? [{ provider: route.provider || '', model: route.model || '' }]
                             : route.targets.map((t) => ({ ...t }));
                         const added = { provider, model };
+                        if (p.enabled === false) added.enabled = false;
                         if (format) added.format = format;
                         if (inheritHeaders) added.inheritProviderHeaders = true;
                         if (inheritBody) added.inheritProviderBody = true;
@@ -2143,14 +2171,15 @@
                         delete route.model;
                         if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
                     } else if (this.isFlatSingleRoute(route)) {
-                        if (!format && !inheritHeaders && !inheritBody && !disableStream && !mergeToolAdditions && !maxReasoningEffort) {
+                        if (p.enabled !== false && !format && !inheritHeaders && !inheritBody && !disableStream && !mergeToolAdditions && !maxReasoningEffort) {
                             route.provider = provider;
                             route.model = model;
                             if (nextLocalRetry) route.localRetry = nextLocalRetry;
                             else delete route.localRetry;
                         } else {
-                            // 候选级协议、非流式或思考上限覆盖不能落在路由层，升格为 targets 防止丢失。
+                            // 停用候选和候选专有覆盖项都需要保留在 targets 中。
                             const upgraded = { provider, model };
+                            if (p.enabled === false) upgraded.enabled = false;
                             if (format) upgraded.format = format;
                             if (inheritHeaders) upgraded.inheritProviderHeaders = true;
                             if (inheritBody) upgraded.inheritProviderBody = true;
@@ -2171,6 +2200,8 @@
                         }
                         target.provider = provider;
                         target.model = model;
+                        if (p.enabled === false) target.enabled = false;
+                        else delete target.enabled;
                         if (format) target.format = format;
                         else delete target.format;
                         if (inheritHeaders) target.inheritProviderHeaders = true;

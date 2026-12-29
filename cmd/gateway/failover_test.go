@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -129,6 +130,58 @@ func TestFailoverTransfersToSecondCandidateOn502(t *testing.T) {
 	}
 	if succeeded.AttemptNumber != 2 || succeeded.Outcome != "success" || succeeded.UpstreamStatus != 200 || succeeded.Provider != "good" {
 		t.Errorf("成功 detail = %#v", succeeded)
+	}
+}
+
+func TestFailoverAttemptsEightTargets(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		n := hits.Add(1)
+		if body.Model != fmt.Sprintf("m%d", n) {
+			t.Errorf("第 %d 次请求的模型错误：%s", n, body.Model)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n < 8 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":"上游不可用"}`)
+			return
+		}
+		_, _ = io.WriteString(w, openaiOKBody)
+	}))
+	defer upstream.Close()
+	providers := map[string]*config.Provider{"p": {Name: "p", BaseURL: upstream.URL, Format: "openai"}}
+	route := config.Route{Match: "*"}
+	for i := 1; i <= 8; i++ {
+		route.Targets = append(route.Targets, config.Target{Provider: "p", Model: fmt.Sprintf("m%d", i)})
+	}
+	failover := defaultTestFailover()
+	*failover.MaxAttempts = 8
+	srv := newFailoverTestServer(providers, route, upstream.Client(), failover)
+	rec := postInference(srv, "/v1/chat/completions", `{"model":"client","messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusOK || hits.Load() != 8 || rec.Header().Get("x-ai-gateway-attempts") != "8" {
+		t.Fatalf("应在第八次转发成功：响应码 %d，调用 %d 次，响应头 %v", rec.Code, hits.Load(), rec.Header())
+	}
+}
+
+func TestFailoverPreservesLastResponseBeforeDisabledTarget(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"上游维护"}`)
+	}))
+	defer upstream.Close()
+	providers := map[string]*config.Provider{"p": {Name: "p", BaseURL: upstream.URL, Format: "openai"}}
+	route := config.Route{Match: "*", Targets: []config.Target{
+		{Provider: "p", Model: "m1"},
+		{Provider: "p", Model: "m2", Enabled: testBoolPtr(false)},
+	}}
+	srv := newFailoverTestServer(providers, route, upstream.Client(), defaultTestFailover())
+	rec := postInference(srv, "/v1/chat/completions", `{"model":"client","messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "上游维护") {
+		t.Fatalf("后续仅有禁用候选时应保留上游响应：%d，%s", rec.Code, rec.Body)
 	}
 }
 

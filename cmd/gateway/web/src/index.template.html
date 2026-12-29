@@ -452,9 +452,9 @@
                                                         <button type="button"
                                                                 :data-candidate-add-anchor="index"
                                                                 @click="startInlineCandidateAdd(index, $event)"
-                                                                :disabled="loading || inlineModel.routeIndex >= 0 || routeTargets(route).length >= maxRouteTargets"
+                                                                :disabled="loading || inlineModel.routeIndex >= 0"
                                                                 :aria-expanded="String(isAddingRouteTarget(index))"
-                                                                :title="routeTargets(route).length >= maxRouteTargets ? '每条路由最多 ' + maxRouteTargets + ' 个候选' : '在列表中添加候选模型与属性'"
+                                                                title="在列表中添加候选模型与属性"
                                                                 :class="isAddingRouteTarget(index) ? 'border-cyan/60 bg-cyan/10 text-cyan' : 'border-line/60 text-muted hover:border-cyan/45 hover:bg-cyan/5 hover:text-cyan'"
                                                                 class="inline-flex items-center gap-1 rounded-md border border-dashed px-2 py-1 text-xs transition disabled:cursor-not-allowed disabled:opacity-40">
                                                             <span class="material-symbols-outlined text-[14px]" aria-hidden="true">add</span>
@@ -538,6 +538,8 @@
                                                                           x-text="target.model || '(沿用)'"></span>
                                                                 </template>
                                                                 <span x-show="target.format && !isInlineModel(index, ti)" x-cloak class="text-xs text-cyan" x-text="target.format" title="候选上游协议覆盖"></span>
+                                                                <span x-show="!routeTargetEnabled(target)" x-cloak
+                                                                      class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted">已禁用</span>
                                                                 <span x-show="target.disableStream === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="上游强制非流式；客户端请求流式时，等待完整响应后合成为 SSE">非流式</span>
@@ -599,6 +601,15 @@
                                                                           class="font-mono text-[10px] font-bold leading-none"
                                                                           x-text="routeListTargetOverrideCount(route, ti)"></span>
                                                                 </button>
+                                                                <button type="button" x-show="route.targets?.length && !isInlineModel(index, ti)" x-cloak
+                                                                        @click.stop="toggleRouteTargetEnabled(index, ti)"
+                                                                        :data-testid="'route-target-toggle-' + index + '-' + ti"
+                                                                        :disabled="loading || inlineModel.routeIndex >= 0 || candidatePopover.routeIndex >= 0"
+                                                                        :title="routeTargetEnabled(target) ? '停用此候选（转发时跳过）' : '启用此候选'"
+                                                                        :aria-label="(routeTargetEnabled(target) ? '停用候选 ' : '启用候选 ') + target.provider + ' / ' + target.model"
+                                                                        :class="routeTargetEnabled(target) ? 'text-muted hover:bg-warn/10 hover:text-warn' : 'text-good hover:bg-white/10'"
+                                                                        class="rounded px-1 py-0.5 text-xs font-semibold transition disabled:cursor-wait disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan2"
+                                                                        x-text="routeTargetEnabled(target) ? '停用' : '启用'"></button>
                                                                 <button type="button" x-show="route.targets?.length > 1" x-cloak
                                                                         @click.stop="removeRouteTargetFromList(index, ti)"
                                                                         :disabled="loading || inlineModel.routeIndex >= 0 || candidatePopover.routeIndex >= 0"
@@ -1380,10 +1391,10 @@
                                                 <span>最大尝试次数</span>
                                                 <span class="gw-tip gw-tip-right" tabindex="0" role="note">
                                                     <span class="gw-tip-icon" aria-hidden="true">i</span>
-                                                    <span class="gw-tip-body">含首次尝试（1–6）。熔断跳过与超过 Retry-After 上限的限流跳过均不消耗额度。</span>
+                                                    <span class="gw-tip-body">含首次尝试（须 ≥ 1，不设上限）。熔断跳过、已禁用候选跳过与超过 Retry-After 上限的限流跳过均不消耗额度。</span>
                                                 </span>
                                             </span>
-                                            <input autocomplete="off" type="number" min="1" max="6" x-model.number="config.failover.maxAttempts" class="field" placeholder="默认 2">
+                                            <input autocomplete="off" type="number" min="1" x-model.number="config.failover.maxAttempts" class="field" placeholder="默认 2">
                                         </label>
                                         <label class="block">
                                             <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
@@ -2510,7 +2521,7 @@
                                 <select :value="String(debugTargetIndex)" @change="debugChangeTarget($event.target.value)" class="field mt-1.5 w-full text-sm" aria-label="已保存候选">
                                     <option value="-1">选择候选</option>
                                     <template x-for="(target, index) in debugSelectedTargets()" :key="index">
-                                        <option :value="String(index)" x-text="'#' + (index + 1) + ' · ' + target.provider + (target.model ? ' / ' + target.model : '') + (_debugConfigSnapshot?.providers?.[target.provider]?.enabled === false ? '（Provider 已停用）' : '')"></option>
+                                        <option :value="String(index)" x-text="debugTargetLabel(target, index)"></option>
                                     </template>
                                 </select>
                             </label>
@@ -4718,7 +4729,7 @@
             <div class="flex min-h-0 flex-1 flex-col sm:flex-row">
                 <nav class="flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-ink/45 p-2 sm:w-44 sm:flex-col sm:overflow-y-auto sm:border-b-0 sm:border-r sm:p-3"
                      role="tablist" aria-label="路由配置分组">
-                    <button type="button" role="tab" :aria-selected="String(routeModalTab === 'targets')"
+                    <button type="button" role="tab" data-testid="route-tab-targets" :aria-selected="String(routeModalTab === 'targets')"
                             @click="routeModalTab = 'targets'"
                             :class="routeModalTab === 'targets' ? 'bg-cyan2/[.14] text-cyan shadow-sm' : 'text-muted hover:bg-white/[.05] hover:text-text'"
                             class="flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition">
@@ -4734,7 +4745,7 @@
                         <span>视觉伴随</span>
                         <span x-show="routeForm.enableVision" x-cloak class="h-2 w-2 shrink-0 rounded-full bg-cyan2" aria-label="已启用"></span>
                     </button>
-                    <button type="button" role="tab" :aria-selected="String(routeModalTab === 'timeoutRetry')"
+                    <button type="button" role="tab" data-testid="route-tab-timeout-retry" :aria-selected="String(routeModalTab === 'timeoutRetry')"
                             @click="routeModalTab = 'timeoutRetry'"
                             :class="routeModalTab === 'timeoutRetry' ? 'bg-cyan2/[.14] text-cyan shadow-sm' : 'text-muted hover:bg-white/[.05] hover:text-text'"
                             class="flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition">
@@ -4924,8 +4935,13 @@
                                             </template>
                                         </div>
 
-                                        <!-- 右侧紧凑操作组：tune 调优设置 + 删除 -->
+                                        <!-- 右侧紧凑操作组：启停、调优设置与删除 -->
                                         <div class="flex shrink-0 items-center gap-1">
+                                            <label class="flex cursor-pointer items-center gap-1.5 text-xs text-text" title="停用后保留配置，转发时跳过">
+                                                <input type="checkbox" :data-testid="'route-target-enabled-' + ti"
+                                                       x-model="target.enabled" :disabled="loading" :aria-label="'启用候选 ' + (ti + 1)">
+                                                <span>启用</span>
+                                            </label>
                                             <button type="button" @click="target.limitsOpen = !target.limitsOpen"
                                                     :data-testid="'route-target-settings-' + ti"
                                                     :aria-expanded="String(target.limitsOpen)" :aria-controls="'route-target-limits-' + ti"
@@ -4944,6 +4960,7 @@
                                     </div>
 
                                     <div class="mt-2 space-y-1 border-t border-line/40 pt-2 text-[11px] leading-relaxed text-muted">
+                                        <p x-show="!routeTargetEnabled(target)" x-cloak><span class="tag bg-white/[.05] text-muted">已禁用</span> 转发时跳过此候选，保留以下配置</p>
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
                                         <p x-show="target.mergeToolAdditions === true" x-cloak><span class="tag bg-white/[.05] text-muted">合并工具</span> 将消息内 tool_addition 合并进顶层 tools 并移除对应块</p>
@@ -5151,9 +5168,9 @@
                         </template>
                     </div>
 
-                    <button @click="addRouteTarget()" data-testid="route-target-add" :disabled="routeForm.targets.length >= maxRouteTargets" class="btn btn-secondary mt-3 text-xs">
+                    <button @click="addRouteTarget()" data-testid="route-target-add" class="btn btn-secondary mt-3 text-xs">
                         <span class="material-symbols-outlined text-[16px]">add</span>
-                        <span x-text="'添加候选（最多 ' + maxRouteTargets + ' 个）'"></span>
+                        <span>添加候选</span>
                     </button>
                         </section>
                     </div>
@@ -6132,6 +6149,11 @@
         </div>
 
         <div class="space-y-3 p-4">
+            <label for="candidate-popover-enabled" class="flex cursor-pointer items-center gap-1.5 text-xs text-text">
+                <input id="candidate-popover-enabled" type="checkbox" x-model="candidatePopover.enabled" :disabled="loading">
+                <span>启用此候选</span>
+                <span class="text-muted">停用后保留配置，转发时跳过</span>
+            </label>
             <!-- 提供商与模型并排放在同一行 -->
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]">
                 <label for="candidate-popover-provider" class="block min-w-0">

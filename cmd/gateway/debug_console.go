@@ -576,7 +576,7 @@ func makeDebugMeta(requestID string, request debugRunRequest, model string, matc
 			Provider:       candidate.Provider.Name,
 			TargetModel:    candidate.TargetModel,
 			ProviderFormat: candidate.Provider.Format,
-			Enabled:        candidate.Provider.IsEnabled(),
+			Enabled:        candidate.Provider.IsEnabled() && !candidate.Disabled,
 		})
 	}
 	return meta

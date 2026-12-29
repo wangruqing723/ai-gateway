@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,26 +165,15 @@ func TestRouteTargetsValidation(t *testing.T) {
 			wantErr: "缺少 provider",
 		},
 		{
-			name: "候选超过上限",
+			name: "候选启停必须为布尔值",
 			routes: `routes:
   - match: "*"
     targets:
       - provider: primary
         model: m1
-      - provider: primary
-        model: m2
-      - provider: primary
-        model: m3
-      - provider: primary
-        model: m4
-      - provider: primary
-        model: m5
-      - provider: primary
-        model: m6
-      - provider: primary
-        model: m7
+        enabled: invalid
 `,
-			wantErr: "最多 6 个候选",
+			wantErr: "bool",
 		},
 		{
 			name: "targets 内未知字段被拒绝",
@@ -226,31 +216,28 @@ func TestRouteTargetsSameProviderDifferentModel(t *testing.T) {
 	}
 }
 
-// 候选数恰好等于上限（6）合法；超过上限的拒绝分支见 TestRouteTargetsValidation。
-// 与 maxAttempts 上限同值：failover 下每个候选都要有机会被试到。
-func TestRouteTargetsAcceptsExactLimit(t *testing.T) {
+func TestRouteTargetsAcceptsMoreThanSix(t *testing.T) {
 	const routes = `routes:
   - match: "*"
     targets:
-      - provider: primary
-        model: m1
-      - provider: primary
-        model: m2
-      - provider: primary
-        model: m3
-      - provider: primary
-        model: m4
-      - provider: primary
-        model: m5
-      - provider: primary
-        model: m6
+      - {provider: primary, model: m1}
+      - {provider: primary, model: m2}
+      - {provider: primary, model: m3}
+      - {provider: primary, model: m4}
+      - {provider: primary, model: m5}
+      - {provider: primary, model: m6}
+      - {provider: primary, model: m7}
+      - {provider: primary, model: m8}
 `
-	c, err := DecodeAndValidate([]byte(failoverConfigYAML(routes, "failover:\n  enabled: true\n  maxAttempts: 6\n")))
-	if err != nil {
-		t.Fatalf("6 个候选 + maxAttempts 6 应合法: %v", err)
-	}
-	if got := len(c.Routes[0].Targets); got != 6 {
-		t.Fatalf("候选数 = %d, 期望 6", got)
+	for _, attempts := range []int{7, 8, 20, 100} {
+		failover := fmt.Sprintf("failover:\n  enabled: true\n  maxAttempts: %d\n", attempts)
+		c, err := DecodeAndValidate([]byte(failoverConfigYAML(routes, failover)))
+		if err != nil {
+			t.Fatalf("8 个候选和 maxAttempts=%d 应合法：%v", attempts, err)
+		}
+		if len(c.Routes[0].Targets) != 8 || c.Failover.AttemptLimit() != attempts {
+			t.Fatalf("候选数或尝试次数被截断：%d，%d", len(c.Routes[0].Targets), c.Failover.AttemptLimit())
+		}
 	}
 }
 
@@ -382,7 +369,6 @@ func TestFailoverNumericBounds(t *testing.T) {
 		wantErr string
 	}{
 		{"maxAttempts 为负", "failover:\n  maxAttempts: -1\n", "maxAttempts"},
-		{"maxAttempts 超上限", "failover:\n  maxAttempts: 7\n", "maxAttempts"},
 		{"maxRetryAfterMs 为负", "failover:\n  maxRetryAfterMs: -1\n", "maxRetryAfterMs"},
 		{"maxRetryAfterMs 超上限", "failover:\n  maxRetryAfterMs: 60001\n", "maxRetryAfterMs"},
 		{"未知字段", "failover:\n  onFooError: true\n", "onFooError"},

@@ -983,7 +983,6 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 
 	// 是否需要视觉识别：路由配了 vision 且消息含图片
 	needVision := matched.VisionProvider != nil && vision.HasImages(internal.Messages)
-	reqLog.Vision = needVision
 
 	// vision provider 被禁用：路由配了 vision 但该 provider enabled=false，
 	// MatchRoute 把 VisionProvider 置 nil 并标记 VisionDisabled。此时图片翻译
@@ -1002,8 +1001,13 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 	conversionErrors := make(map[string]error)
 	checkedFormats := make(map[string]struct{})
 	hasCompatibleFormat := false
+	hasDisabledCandidate := false
 	var firstConversionErr error
 	for _, candidate := range matched.Candidates {
+		if candidate.Disabled || !candidate.Provider.IsEnabled() {
+			hasDisabledCandidate = true
+			continue
+		}
 		format := candidate.Provider.Format
 		if converter.IsPassthrough(format, clientFormat) {
 			hasCompatibleFormat = true
@@ -1026,7 +1030,10 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		}
 		hasCompatibleFormat = true
 	}
-	if !hasCompatibleFormat {
+	// 没有可转发目标时无需调用视觉模型。人工禁用由候选循环优先记录并裁决终态。
+	needVision = needVision && hasCompatibleFormat
+	reqLog.Vision = needVision
+	if !hasCompatibleFormat && !hasDisabledCandidate {
 		reqLog.ErrorSource = "gateway"
 		reqLog.ErrorCategory = "gateway_conversion_unsupported"
 		var trail trailBuffer
@@ -1110,7 +1117,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			reqLog.VisionFailMessage = visionResult.FirstFailure.Message
 		}
 		for _, candidate := range matched.Candidates {
-			if candidate.Provider.Format == "gemini" {
+			if !candidate.Disabled && candidate.Provider.Format == "gemini" {
 				conversionErrors["gemini"] = converter.ValidateTargetCompatibility(internal, "gemini")
 				break
 			}
@@ -1121,7 +1128,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 	// 三层 contextWindow 都未配置时不估算，保持旧路径的性能与日志 JSON 形状。
 	estimatedInputTokens := 0
 	for _, candidate := range matched.Candidates {
-		if candidate.ContextWindow != nil {
+		if !candidate.Disabled && candidate.ContextWindow != nil {
 			estimatedInputTokens = tokenest.Estimate(internal.System, internal.Messages, internal.Tools)
 			reqLog.EstimatedInputTokens = estimatedInputTokens
 			break
@@ -1148,9 +1155,9 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		attempts      int
 		lastAbandoned bool
 		breakerSkips  int
-		// disabledSkips 因 provider 被禁用而跳过的次数；与熔断跳过一样不消耗额度。
-		// 人工声明优先于自动熔断，所以这个判断放在 breaker.Allow 之前。
-		disabledSkips int
+		// 人工禁用不消耗额度。单独统计其中的候选级禁用，便于终态区分原因。
+		disabledSkips       int
+		targetDisabledSkips int
 		// pausedSkips 因绑定的 ChatGPT OAuth 账户被暂停而跳过的次数，与停用同档：
 		// 不消耗额度、不借熔断探针（D01）。
 		pausedSkips int
@@ -1183,7 +1190,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		name := candidate.Provider.Name
 		continuousRetry := candidate.LocalRetryMode == config.LocalRetryModeUntilDisconnect
 		providerUnavailable := false
-		if continuousRetry {
+		if !candidate.Disabled && continuousRetry {
 			// 持续模式在候选前置冷却等待后刷新 Provider，避免配置已停用或删除时
 			// 仍使用路由匹配时的旧快照发出请求。
 			currentProvider := s.currentProviderSnapshot(name)
@@ -1194,25 +1201,33 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			}
 		}
 
-		// 禁用过滤：被使用者显式停用的 provider 直接跳过，不占用尝试额度。
-		// 优先于熔断判断：禁用是稳定的人工状态，比瞬时熔断更该顶在前面。
-		if providerUnavailable || !candidate.Provider.IsEnabled() {
+		// 人工禁用优先于账户、密钥和熔断检查。两级同时禁用时记录当前路由的直接原因。
+		if candidate.Disabled || providerUnavailable || !candidate.Provider.IsEnabled() {
 			disabledSkips++
-			trail.Add(name + ":provider_disabled")
+			reason := "provider_disabled"
+			if candidate.Disabled {
+				targetDisabledSkips++
+				reason = "target_disabled"
+			}
+			trail.Add(name + ":" + reason)
 			skipStarted := time.Now()
 			nextDetailSequence++
 			appendAttemptDetail(&reqLog, metrics.AttemptDetail{
 				Sequence:       nextDetailSequence,
-				Kind:           "provider_disabled",
+				Kind:           reason,
 				Provider:       name,
 				TargetModel:    candidate.TargetModel,
 				ProviderFormat: candidate.Provider.Format,
 				StartedAt:      skipStarted.In(beijingLoc).Format(time.RFC3339Nano),
 				DurationMs:     time.Since(skipStarted).Milliseconds(),
 				Outcome:        "skipped",
-				Reason:         "provider_disabled",
+				Reason:         reason,
 			})
-			logf(reqID, "  候选 %s 已禁用，跳过", name)
+			if candidate.Disabled {
+				logf(reqID, "  候选 %s/%s 已禁用，跳过", name, candidate.TargetModel)
+			} else {
+				logf(reqID, "  候选 %s 已禁用，跳过", name)
+			}
 			continue
 		}
 
@@ -1450,9 +1465,9 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		hasCompatibleNext := false
 		for nextPos := pos + 1; nextPos < len(order); nextPos++ {
 			next := matched.Candidates[order[nextPos]]
-			// 账户已暂停/冷却/需重授权的候选一定会被跳过，不能算作「还有后续可试」，
+			// 人工禁用或账户已暂停/冷却/需重授权的候选不能算作「还有后续可试」，
 			// 否则最后一个真实候选的失败会被放弃，客户端只拿到合成的 502。
-			if conversionErrors[next.Provider.Format] == nil && !s.candidateAccountBlocked(next.Provider) {
+			if !next.Disabled && next.Provider.IsEnabled() && conversionErrors[next.Provider.Format] == nil && !s.candidateAccountBlocked(next.Provider) {
 				hasCompatibleNext = true
 				break
 			}
@@ -2035,12 +2050,21 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		reqLog.AttemptTrail = trail.String()
 		reqLog.Error = writeAccountReauthRequired(w)
 	case attempts == 0 && (disabledSkips > 0 || pausedSkips > 0):
-		// 全部候选的 provider 都被禁用或账户被暂停：人工状态优先于自动熔断，单独一档。
+		// 候选或 Provider 被禁用、账户被暂停：人工状态优先于自动熔断，单独一档。
 		// 503 表达「服务端暂时不可用」，成因在配置侧、不是客户端请求问题。
 		// 不带 retry-after：人工禁用没有恢复时间，给假数字会误导客户端重试。
 		reqLog.AttemptTrail = trail.String()
 		errorType := "all_candidates_disabled"
 		switch {
+		case targetDisabledSkips > 0:
+			reasons := []string{"路由候选已禁用"}
+			if disabledSkips > targetDisabledSkips {
+				reasons = append(reasons, "Provider 已停用")
+			}
+			if pausedSkips > 0 {
+				reasons = append(reasons, "ChatGPT OAuth 账户已暂停")
+			}
+			reqLog.Error = "全部候选上游均不可用：" + strings.Join(reasons, "，")
 		case disabledSkips > 0 && pausedSkips > 0:
 			reqLog.Error = "全部候选上游均不可用：部分 Provider 已停用，部分 ChatGPT OAuth 账户已暂停"
 		case pausedSkips > 0:

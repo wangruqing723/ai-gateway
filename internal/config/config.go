@@ -39,8 +39,6 @@ const (
 	maxCacheRecords = 1_000_000
 	maxQueueWaitMs  = 600_000
 
-	// maxRouteTargets 单条路由的候选上限，避免最坏耗时不可控。
-	maxRouteTargets = 6
 	// ContextWindowCeiling 是 contextWindow 配置项的上限，用于拦住手误多打几个 0。
 	ContextWindowCeiling = 10_000_000
 	// DefaultContextSafetyMargin 是 contextSafetyMargin 未配置时的估算误差补偿。
@@ -48,8 +46,6 @@ const (
 	// MaxOutputTokensCeiling 是 maxTokens 配置项的上限。取值只为拦住手误多打几个 0：
 	// 真实上限由上游模型决定，网关无从得知，写超了由上游报错更准确。
 	MaxOutputTokensCeiling = 1_000_000
-	// maxFailoverAttempts failover.maxAttempts 上限。
-	maxFailoverAttempts = 6
 	// maxRetryAfterCapMs Retry-After 阈值上限，借 Portkey 的 60 秒。
 	maxRetryAfterCapMs = 60_000
 
@@ -591,6 +587,8 @@ type Vision struct {
 type Target struct {
 	Provider string `yaml:"provider" json:"provider"`
 	Model    string `yaml:"model" json:"model"`
+	// Enabled 仅控制当前路由中的候选，省略时默认启用。
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	// Format 覆盖提供商默认上游协议；空值继承，且不参与候选身份去重。
 	Format string `yaml:"format,omitempty" json:"format,omitempty"`
 	// 跨协议时分别保留提供商的请求头（含 UA）与请求体扩展；同协议始终继承。
@@ -623,6 +621,9 @@ type Target struct {
 	// 在 target 层把 provider 已声明的字段全部重抄一遍。黑名单同 provider 级。
 	ExtraBody map[string]any `yaml:"extraBody,omitempty" json:"extraBody,omitempty"`
 }
+
+// IsEnabled 返回候选是否参与转发。停用时仍保留配置和候选下标。
+func (t Target) IsEnabled() bool { return BoolOr(t.Enabled, true) }
 
 // Route 路由规则，按顺序匹配，首条启用且命中的规则生效；停用规则会跳过。
 //
@@ -692,7 +693,7 @@ func (r *Route) TargetList() []Target {
 // 对应的下界检查变成永不触发的死代码，用户手误写 0 得不到任何提示。
 type Failover struct {
 	Enabled bool `yaml:"enabled" json:"enabled"`
-	// MaxAttempts 含首次尝试的总次数上限，1-6。默认 2。
+	// MaxAttempts 含首次尝试的总次数上限，须 >= 1，不设上限，默认 2。
 	MaxAttempts *int `yaml:"maxAttempts,omitempty" json:"maxAttempts,omitempty"`
 	// OnTransportError 连接失败 / DNS / TLS 错误时转移。默认 true。
 	OnTransportError *bool `yaml:"onTransportError" json:"onTransportError,omitempty"`
@@ -2227,9 +2228,6 @@ func validateRouteTargets(c *Config, r *Route) error {
 		return nil
 	}
 
-	if len(r.Targets) > maxRouteTargets {
-		return fmt.Errorf("route %q.targets 最多 %d 个候选", r.Match, maxRouteTargets)
-	}
 	// 拒绝完全重复的 (provider, model) 对；同 provider 不同 model 合法（降级到便宜模型）。
 	// 键只取 provider+model，不能直接用 Target 做键：Target 带了 MaxTokens *int，
 	// 两个同 provider/model 的候选只要一个配了 maxTokens 指针就不相等，重复检查会失效。
@@ -2417,8 +2415,8 @@ func validateRouteQuotaAware(r *Route) error {
 func validateFailover(f *Failover) error {
 	// 读 accessor 而不是解指针：validate 也会被 DecodeAndValidate 之外的路径调用，
 	// 此时指针可能还没被 applyDefaults 填上。
-	if attempts := f.AttemptLimit(); attempts < 1 || attempts > maxFailoverAttempts {
-		return fmt.Errorf("failover.maxAttempts 应在 1-%d 之间", maxFailoverAttempts)
+	if f.AttemptLimit() < 1 {
+		return fmt.Errorf("failover.maxAttempts 必须大于等于 1")
 	}
 	// 0 合法，表示不设上限
 	if cap := f.RetryAfterCapMs(); cap < 0 || cap > maxRetryAfterCapMs {

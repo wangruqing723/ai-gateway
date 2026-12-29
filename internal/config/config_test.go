@@ -1382,6 +1382,59 @@ routes:
 	}
 }
 
+func TestTargetEnabledRoundTrip(t *testing.T) {
+	const routes = `routes:
+  - match: "disabled-*"
+    targets:
+      - {provider: primary, model: m1, enabled: false}
+  - match: "balanced-*"
+    strategy: round-robin
+    quotaAware: true
+    targets:
+      - {provider: primary, model: m1, enabled: false}
+      - {provider: backup, model: m2, enabled: false}
+  - match: "*"
+    targets:
+      - {provider: primary, model: m1}
+      - {provider: backup, model: m2, enabled: true}
+`
+	cfg, err := DecodeAndValidate([]byte(failoverConfigYAML(routes, "")))
+	if err != nil {
+		t.Fatalf("全禁用路由应允许保存：%v", err)
+	}
+	check := func(c *Config) {
+		t.Helper()
+		if len(c.Routes) != 3 || len(c.Routes[0].Targets) != 1 || len(c.Routes[1].Targets) != 2 || len(c.Routes[2].Targets) != 2 {
+			t.Fatalf("路由或候选数量改变：%+v", c.Routes)
+		}
+		for _, route := range c.Routes[:2] {
+			for _, target := range route.Targets {
+				if target.IsEnabled() {
+					t.Fatalf("路由 %s 的候选禁用状态丢失", route.Match)
+				}
+			}
+		}
+		targets := c.Routes[2].Targets
+		if targets[0].Enabled != nil || !targets[0].IsEnabled() || !targets[1].IsEnabled() {
+			t.Fatalf("省略或显式启用候选时状态异常：%+v", targets)
+		}
+	}
+	check(cfg)
+	data, err := yaml.Marshal(cfg.Routes[2].Targets[0])
+	if err != nil || strings.Contains(string(data), "enabled") {
+		t.Fatalf("省略启停字段时不应写入默认值：%s，%v", data, err)
+	}
+	data, err = ExportTransfer(cfg, TransferExportRequest{Scope: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := decodeTransfer(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(document.config)
+}
+
 // TestProviderIsEnabled 锁住三态语义：nil 默认启用、显式 true 启用、显式 false 禁用。
 // nil 与 false 必须走不同分支——若哪天把 Enabled 改成值类型，存量配置（全是 nil）
 // 会集体变成 false、网关一升级就全线停摆，这条会在那时失败。
