@@ -205,7 +205,7 @@ func rewriteNamespacedCalls(value any, owners map[string]NamespacedName) {
 			rewriteNamespacedCalls(item, owners)
 		}
 	case map[string]any:
-		if getString(node, "type") == "function_call" {
+		if callType := getString(node, "type"); callType == "function_call" || callType == "custom_tool_call" {
 			rewriteNamespacedCall(node, owners)
 			return
 		}
@@ -247,7 +247,7 @@ func RestoreNamespacedCalls(value any, owners map[string]NamespacedName) bool {
 			}
 		}
 	case map[string]any:
-		if getString(node, "type") == "function_call" {
+		if callType := getString(node, "type"); callType == "function_call" || callType == "custom_tool_call" {
 			if entry, exists := owners[getString(node, "name")]; exists {
 				node["name"] = entry.Name
 				node["namespace"] = entry.Namespace

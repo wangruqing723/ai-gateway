@@ -197,6 +197,10 @@ type Options struct {
 	// 映射，为空表示无需还原。响应侧据它把上游返回的扁平 function_call 名改回
 	// {name, namespace}，否则 Codex 报 unsupported call。透传路径同样需要。
 	ToolNamespaces map[string]converter.NamespacedName
+	// CustomTools 是 Responses 请求中声明的 type=custom 工具名集合。
+	// 跨格式转发到 Anthropic/Chat/Gemini 后，响应侧据它把对应 function_call
+	// 还原回 custom_tool_call，确保 Codex 等客户端能正确分派自定义工具。
+	CustomTools map[string]bool
 	// ResponseRedaction 非 nil 时在响应出口执行占位符还原与工具参数残余拦截。
 	// 为 nil 时完全走原路径，不增加缓冲与分配。
 	ResponseRedaction *ResponseRedaction
@@ -812,6 +816,17 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 		return fmt.Errorf("%w: %v", ErrConversion, conversionErr)
 	}
 
+	// custom 工具还原：跨格式上游（Anthropic/Chat/Gemini）把 custom 工具当普通
+	// function 处理，返回的 function_call 需按声明集合改回 custom_tool_call。
+	// 必须在 namespace 还原之前执行，此时 name 仍是扁平名。
+	if !converter.IsPassthrough(opts.Provider.Format, opts.ClientFormat) &&
+		opts.ClientFormat == "openai-responses" &&
+		len(opts.CustomTools) > 0 {
+		if converter.RestoreCustomToolCalls(result, opts.CustomTools) {
+			opts.Log("已还原 custom 工具调用")
+		}
+	}
+
 	// namespace 还原：上游按展平名返回 function_call，Codex 只认
 	// {name, namespace} 那一对。透传（Provider.Format == ClientFormat）时也要做，
 	// 那条路径不经过任何转换器。
@@ -1316,6 +1331,14 @@ func handleStream(ctx context.Context, cancel context.CancelFunc, resp *http.Res
 		// 不同格式：逐行解析并经 transformer 转换（对齐 Node 的按 \n 切分逻辑）。
 		// 手动按 \n 分行读取，并将跨格式单事件限制在 8 MiB。
 		transform := converter.NewStreamTransformer(opts.Provider.Format, opts.ClientFormat)
+		// 套一层 custom 工具还原（位于 namespace 还原内层）：跨格式上游返回的
+		// function_call 流需按声明集合改写为 custom_tool_call 事件。同格式透传
+		// 上游原生发 custom_tool_call，无需介入。
+		if !converter.IsPassthrough(opts.Provider.Format, opts.ClientFormat) &&
+			opts.ClientFormat == "openai-responses" &&
+			len(opts.CustomTools) > 0 {
+			transform = converter.WithCustomToolRestore(transform, opts.CustomTools)
+		}
 		// 套一层 namespace 还原。放在最外层，使转换器与透传器（同格式时 IsPassthrough
 		// 已被上面的条件排除，这里拿到的是 passthrough{}）都被覆盖。
 		transform = converter.WithNamespaceRestore(transform, opts.ToolNamespaces)

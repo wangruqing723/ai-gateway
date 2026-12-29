@@ -1540,3 +1540,274 @@ func TestFailoverSingleCandidateSetsAttemptHeaders(t *testing.T) {
 		t.Errorf("AttemptTrail = %q, 单次成功期望为空", logs[0].AttemptTrail)
 	}
 }
+
+// TestFailoverResponsesCustomToolCallToAnthropic 复现 r00293–r00298：Responses
+// 客户端声明 type=custom 工具并携带 custom_tool_call 历史，候选 1（同格式）503 后
+// 故障转移到 Anthropic 候选。请求侧 custom 工具需补齐合法 input_schema 并把历史
+// 转成 tool_use/tool_result，响应侧需把上游 function_call 还原回 custom_tool_call。
+func TestFailoverResponsesCustomToolCallToAnthropic(t *testing.T) {
+	const patchText = "*** Begin Patch\n*** End Patch"
+
+	// 与 Codex apply_patch 场景一致的最小请求体；stream 由子用例控制。
+	buildRequest := func(stream bool) string {
+		request := map[string]any{
+			"model":             "client-model",
+			"max_output_tokens": 256,
+			"stream":            stream,
+			"tools": []any{
+				map[string]any{"type": "custom", "name": "apply_patch", "description": "Apply a patch to files"},
+			},
+			"input": []any{
+				map[string]any{"type": "message", "role": "user", "content": []any{
+					map[string]any{"type": "input_text", "text": "fix it"},
+				}},
+				map[string]any{"type": "custom_tool_call", "call_id": "call_1", "name": "apply_patch", "input": patchText},
+				map[string]any{"type": "custom_tool_call_output", "call_id": "call_1", "output": "Success"},
+			},
+		}
+		payload, err := json.Marshal(request)
+		if err != nil {
+			t.Fatalf("序列化请求失败: %v", err)
+		}
+		return string(payload)
+	}
+
+	// 断言 Anthropic 上游收到的请求体：custom 工具被包装成带 input 字符串属性的
+	// schema，历史 custom_tool_call 转为 tool_use（input 包装为 {"input": ...}），
+	// custom_tool_call_output 转为 tool_result。
+	checkAnthropicRequest := func(t *testing.T, sent string) {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal([]byte(sent), &body); err != nil {
+			t.Fatalf("解析上游请求失败: %v, body=%s", err, sent)
+		}
+		tools, _ := body["tools"].([]any)
+		var applyPatchTool map[string]any
+		for _, raw := range tools {
+			tool, ok := raw.(map[string]any)
+			if ok && tool["name"] == "apply_patch" {
+				applyPatchTool = tool
+				break
+			}
+		}
+		if applyPatchTool == nil {
+			t.Fatalf("上游请求缺少 apply_patch 工具: %s", sent)
+		}
+		schema, _ := applyPatchTool["input_schema"].(map[string]any)
+		properties, _ := schema["properties"].(map[string]any)
+		inputProp, _ := properties["input"].(map[string]any)
+		if inputProp["type"] != "string" {
+			t.Errorf("apply_patch input_schema.properties.input.type = %v, 期望 string; schema=%v", inputProp["type"], schema)
+		}
+
+		messages, _ := body["messages"].([]any)
+		var sawToolUse, sawToolResult bool
+		for _, raw := range messages {
+			message, _ := raw.(map[string]any)
+			blocks, _ := message["content"].([]any)
+			for _, rawBlock := range blocks {
+				block, _ := rawBlock.(map[string]any)
+				switch block["type"] {
+				case "tool_use":
+					if block["name"] != "apply_patch" || block["id"] != "call_1" {
+						continue
+					}
+					input, _ := block["input"].(map[string]any)
+					if input["input"] != patchText {
+						t.Errorf("tool_use.input = %#v, 期望 {\"input\": %q}", block["input"], patchText)
+					}
+					sawToolUse = true
+				case "tool_result":
+					if block["tool_use_id"] == "call_1" && block["content"] == "Success" {
+						sawToolResult = true
+					}
+				}
+			}
+		}
+		if !sawToolUse {
+			t.Errorf("上游请求 messages 缺少 call_1 的 tool_use: %s", sent)
+		}
+		if !sawToolResult {
+			t.Errorf("上游请求 messages 缺少 call_1 的 tool_result: %s", sent)
+		}
+	}
+
+	t.Run("stream", func(t *testing.T) {
+		var captured atomic.Value
+		failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"message":"No available accounts","type":"api_error"}}`)
+		}))
+		defer failing.Close()
+		anthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			captured.Store(string(body))
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			for _, line := range []string{
+				`data: {"type":"message_start","message":{"id":"msg_1","model":"upstream","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}`,
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"apply_patch","input":{}}}`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"input\":\"*** Begin Patch\\n"}}`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"*** End Patch\"}"}}`,
+				`data: {"type":"content_block_stop","index":0}`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}`,
+				`data: {"type":"message_stop"}`,
+			} {
+				_, _ = io.WriteString(w, line+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}))
+		defer anthropic.Close()
+
+		providers := map[string]*config.Provider{
+			"resp":  {Name: "resp", BaseURL: failing.URL, Format: "openai-responses", MaxConcurrent: 1, MaxQueueWait: 500},
+			"anthr": {Name: "anthr", BaseURL: anthropic.URL, Format: "anthropic", MaxConcurrent: 1, MaxQueueWait: 500},
+		}
+		route := config.Route{Match: "*", Targets: []config.Target{
+			{Provider: "resp", Model: "gpt-5"},
+			{Provider: "anthr", Model: "claude-opus-4-8"},
+		}}
+		srv := newFailoverTestServer(providers, route, failing.Client(), defaultTestFailover())
+
+		recorder := postInference(srv, "/v1/responses", buildRequest(true))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status/body = %d/%s, 期望 200", recorder.Code, recorder.Body.String())
+		}
+		if got := recorder.Header().Get("x-ai-gateway-provider"); got != "anthr" {
+			t.Errorf("x-ai-gateway-provider = %q, 期望 anthr", got)
+		}
+		sent, _ := captured.Load().(string)
+		if sent == "" {
+			t.Fatal("Anthropic 上游未收到请求")
+		}
+		checkAnthropicRequest(t, sent)
+
+		// 解析 Responses SSE 事件并逐项校验 custom_tool_call 还原。
+		events := map[string]map[string]any{}
+		var addedItem, doneItem map[string]any
+		var inputDone string
+		for _, line := range strings.Split(recorder.Body.String(), "\n") {
+			data, ok := strings.CutPrefix(strings.TrimSpace(line), "data: ")
+			if !ok {
+				continue
+			}
+			var event map[string]any
+			if err := json.Unmarshal([]byte(data), &event); err != nil {
+				continue
+			}
+			eventType, _ := event["type"].(string)
+			events[eventType] = event
+			switch eventType {
+			case "response.output_item.added":
+				item, _ := event["item"].(map[string]any)
+				if item != nil && item["type"] == "custom_tool_call" {
+					addedItem = item
+				}
+			case "response.output_item.done":
+				item, _ := event["item"].(map[string]any)
+				if item != nil && item["type"] == "custom_tool_call" {
+					doneItem = item
+				}
+			case "response.custom_tool_call_input.done":
+				inputDone, _ = event["input"].(string)
+			}
+		}
+		if strings.Contains(recorder.Body.String(), "function_call_arguments") {
+			t.Errorf("流中仍出现 function_call_arguments 事件: %s", recorder.Body.String())
+		}
+		if addedItem == nil {
+			t.Fatalf("缺少 custom_tool_call 的 output_item.added: %s", recorder.Body.String())
+		}
+		if addedItem["name"] != "apply_patch" {
+			t.Errorf("output_item.added item.name = %v, 期望 apply_patch", addedItem["name"])
+		}
+		if _, hasArgs := addedItem["arguments"]; hasArgs {
+			t.Errorf("custom_tool_call item 仍带 arguments 字段: %#v", addedItem)
+		}
+		deltaEvent := events["response.custom_tool_call_input.delta"]
+		deltaText, _ := deltaEvent["delta"].(string)
+		if deltaEvent == nil || !strings.Contains(deltaText, "*** Begin Patch") {
+			t.Errorf("缺少 custom_tool_call_input.delta 或内容错误: %#v", deltaEvent)
+		}
+		if inputDone != patchText {
+			t.Errorf("custom_tool_call_input.done input = %q, 期望 %q", inputDone, patchText)
+		}
+		if doneItem == nil || doneItem["input"] != patchText {
+			t.Errorf("output_item.done item = %#v, 期望 custom_tool_call input=%q", doneItem, patchText)
+		}
+		if events["response.completed"] == nil {
+			t.Errorf("缺少 response.completed 事件: %s", recorder.Body.String())
+		}
+	})
+
+	t.Run("non-stream", func(t *testing.T) {
+		var captured atomic.Value
+		failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"message":"No available accounts","type":"api_error"}}`)
+		}))
+		defer failing.Close()
+		anthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			captured.Store(string(body))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant",`+
+				`"model":"upstream","content":[{"type":"tool_use","id":"toolu_1",`+
+				`"name":"apply_patch","input":{"input":"*** Begin Patch\n*** End Patch"}}],`+
+				`"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}`)
+		}))
+		defer anthropic.Close()
+
+		providers := map[string]*config.Provider{
+			"resp":  {Name: "resp", BaseURL: failing.URL, Format: "openai-responses", MaxConcurrent: 1, MaxQueueWait: 500},
+			"anthr": {Name: "anthr", BaseURL: anthropic.URL, Format: "anthropic", MaxConcurrent: 1, MaxQueueWait: 500},
+		}
+		route := config.Route{Match: "*", Targets: []config.Target{
+			{Provider: "resp", Model: "gpt-5"},
+			{Provider: "anthr", Model: "claude-opus-4-8"},
+		}}
+		srv := newFailoverTestServer(providers, route, failing.Client(), defaultTestFailover())
+
+		recorder := postInference(srv, "/v1/responses", buildRequest(false))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status/body = %d/%s, 期望 200", recorder.Code, recorder.Body.String())
+		}
+		if got := recorder.Header().Get("x-ai-gateway-provider"); got != "anthr" {
+			t.Errorf("x-ai-gateway-provider = %q, 期望 anthr", got)
+		}
+		sent, _ := captured.Load().(string)
+		if sent == "" {
+			t.Fatal("Anthropic 上游未收到请求")
+		}
+		checkAnthropicRequest(t, sent)
+
+		var response map[string]any
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatalf("解析响应失败: %v, body=%s", err, recorder.Body.String())
+		}
+		output, _ := response["output"].([]any)
+		var call map[string]any
+		for _, raw := range output {
+			item, _ := raw.(map[string]any)
+			if item != nil && item["type"] == "custom_tool_call" {
+				call = item
+				break
+			}
+		}
+		if call == nil {
+			t.Fatalf("响应 output 缺少 custom_tool_call: %s", recorder.Body.String())
+		}
+		if call["name"] != "apply_patch" {
+			t.Errorf("custom_tool_call name = %v, 期望 apply_patch", call["name"])
+		}
+		if call["input"] != patchText {
+			t.Errorf("custom_tool_call input = %#v, 期望 %q", call["input"], patchText)
+		}
+		if _, hasArgs := call["arguments"]; hasArgs {
+			t.Errorf("custom_tool_call 仍带 arguments 字段: %#v", call)
+		}
+	})
+}

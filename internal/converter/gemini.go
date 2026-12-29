@@ -403,7 +403,7 @@ func geminiToolChoiceChecked(v any) (map[string]any, error) {
 			out["mode"] = "ANY"
 		case "none":
 			out["mode"] = "NONE"
-		case "tool", "function":
+		case "tool", "function", "custom":
 			name := getString(c, "name")
 			if name == "" {
 				f, _ := c["function"].(map[string]any)

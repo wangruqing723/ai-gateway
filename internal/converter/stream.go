@@ -105,6 +105,64 @@ type streamTool struct {
 	name        string
 	arguments   strings.Builder
 	done        bool
+	// custom 表示这是 Responses 的 custom_tool_call（自由文本入参）；rawInput 收集
+	// 原始 input，完成时再包装成 {"input": ...} JSON 对象作为工具参数输出。
+	custom   bool
+	rawInput strings.Builder
+}
+
+func appendCustomToolRawInput(state *streamState, tool *streamTool, value string) bool {
+	if value == "" {
+		return true
+	}
+	return state.appendAggregate(&tool.rawInput, value)
+}
+
+// customToolArguments 把收集到的自由文本 input 包装成目标协议要求的合法 JSON 对象
+// 参数。buffer 为空时回退到事件里的完整 input。
+func customToolArguments(tool *streamTool, fallbackInput string) string {
+	raw := tool.rawInput.String()
+	if raw == "" {
+		raw = fallbackInput
+	}
+	return marshalFunctionArguments(map[string]any{"input": raw})
+}
+
+// lookupStreamToolByEvent 优先按 output_index 定位工具，缺失时再按 item_id 匹配。
+// Responses 的事件通常同时带两者，但部分上游实现可能只给其一。
+func lookupStreamToolByEvent(tools map[int]*streamTool, data map[string]any) (int, *streamTool) {
+	outputIndex, hasIndex := eventOutputIndex(data)
+	if !hasIndex {
+		outputIndex = valueIndex(data["output_index"])
+	}
+	if hasIndex {
+		if tool := tools[outputIndex]; tool != nil {
+			return outputIndex, tool
+		}
+	}
+	if itemID := getString(data, "item_id"); itemID != "" {
+		for idx, tool := range tools {
+			if tool.itemID == itemID {
+				return idx, tool
+			}
+		}
+	}
+	if hasIndex {
+		return outputIndex, nil
+	}
+	return outputIndex, nil
+}
+
+func lookupStreamToolByItemID(tools map[int]*streamTool, itemID string) int {
+	if itemID == "" {
+		return 0
+	}
+	for idx, tool := range tools {
+		if tool.itemID == itemID {
+			return idx
+		}
+	}
+	return 0
 }
 
 type passthrough struct{}
@@ -153,11 +211,17 @@ func StreamCompleted(transformer StreamTransformer) bool {
 // 该路径下 NewStreamTransformer 返回 passthrough{}，但被 namespaceRestorer 包装，
 // 而 namespaceRestorer.Completed() 委托给不实现该接口的 passthrough，恒返回 false。
 func IsPassthroughTransformer(transformer StreamTransformer) bool {
-	if restorer, ok := transformer.(*namespaceRestorer); ok {
-		return IsPassthroughTransformer(restorer.inner)
+	for {
+		switch restorer := transformer.(type) {
+		case *namespaceRestorer:
+			transformer = restorer.inner
+		case *customToolRestorer:
+			transformer = restorer.inner
+		default:
+			_, ok := transformer.(passthrough)
+			return ok
+		}
 	}
-	_, ok := transformer.(passthrough)
-	return ok
 }
 
 func (state *streamState) addError(err error) {
@@ -1411,13 +1475,16 @@ func (t *responsesToChat) ensureTool(outputIndex int, item map[string]any) (*str
 		if name := getString(item, "name"); name != "" {
 			tool.name = name
 		}
+		if id := getString(item, "id"); id != "" {
+			tool.itemID = id
+		}
 		return tool, nil
 	}
 	callID := getString(item, "call_id")
 	if callID == "" {
 		callID = "call_" + shortID()
 	}
-	tool := &streamTool{sourceIndex: outputIndex, callID: callID, name: getString(item, "name")}
+	tool := &streamTool{sourceIndex: outputIndex, callID: callID, name: getString(item, "name"), itemID: getString(item, "id")}
 	t.tools[outputIndex] = tool
 	t.toolIndexes[outputIndex] = t.nextTool
 	t.nextTool++
@@ -1503,6 +1570,12 @@ func (t *responsesToChat) Transform(line string) []string {
 			}
 			_ = tool
 			return out
+		case "custom_tool_call":
+			tool, added := t.ensureTool(outputIndex, item)
+			tool.custom = true
+			out = append(out, added...)
+			appendCustomToolRawInput(t.s, tool, getString(item, "input"))
+			return out
 		case "reasoning":
 			// reasoning item 映射到 reasoning_content，与 Anthropic→Chat 一致。
 			// item 自带的 summary 在 added 事件里通常是空数组，正文随后由
@@ -1561,6 +1634,28 @@ func (t *responsesToChat) Transform(line string) []string {
 		} else if tool.arguments.Len() == 0 {
 			return t.appendToolArguments(outputIndex, getString(data, "arguments"))
 		}
+	case "response.custom_tool_call_input.delta":
+		out := t.start(t.s.model)
+		outputIndex, tool := lookupStreamToolByEvent(t.tools, data)
+		if tool == nil {
+			t.s.addError(fmt.Errorf("Responses custom 工具输入增量事件早于输出项 %d 到达", outputIndex))
+			return nil
+		}
+		tool.custom = true
+		appendCustomToolRawInput(t.s, tool, getString(data, "delta"))
+		return out
+	case "response.custom_tool_call_input.done":
+		out := t.start(t.s.model)
+		outputIndex, tool := lookupStreamToolByEvent(t.tools, data)
+		if tool == nil {
+			t.s.addError(fmt.Errorf("Responses custom 工具输入完成事件早于输出项 %d 到达", outputIndex))
+			return nil
+		}
+		tool.custom = true
+		if tool.arguments.Len() == 0 {
+			out = append(out, t.appendToolArguments(outputIndex, customToolArguments(tool, getString(data, "input")))...)
+		}
+		return out
 	case "response.output_item.done":
 		item, _ := data["item"].(map[string]any)
 		switch getString(item, "type") {
@@ -1570,6 +1665,19 @@ func (t *responsesToChat) Transform(line string) []string {
 			tool, added := t.ensureTool(outputIndex, item)
 			if tool.arguments.Len() == 0 && getString(item, "arguments") != "" {
 				return append(added, t.appendToolArguments(outputIndex, getString(item, "arguments"))...)
+			}
+			return added
+		case "custom_tool_call":
+			outputIndex, tool := lookupStreamToolByEvent(t.tools, data)
+			if tool == nil {
+				if _, hasIndex := eventOutputIndex(data); !hasIndex {
+					outputIndex = lookupStreamToolByItemID(t.tools, getString(item, "id"))
+				}
+			}
+			tool, added := t.ensureTool(outputIndex, item)
+			tool.custom = true
+			if tool.arguments.Len() == 0 {
+				return append(added, t.appendToolArguments(outputIndex, customToolArguments(tool, getString(item, "input")))...)
 			}
 			return added
 		case "reasoning":
@@ -1677,13 +1785,16 @@ func (t *responsesToAnthropic) ensureTool(outputIndex int, item map[string]any) 
 		if name := getString(item, "name"); name != "" {
 			tool.name = name
 		}
+		if id := getString(item, "id"); id != "" {
+			tool.itemID = id
+		}
 		return tool, nil
 	}
 	callID := getString(item, "call_id")
 	if callID == "" {
 		callID = "call_" + shortID()
 	}
-	tool := &streamTool{sourceIndex: outputIndex, blockIndex: t.nextBlock, callID: callID, name: getString(item, "name")}
+	tool := &streamTool{sourceIndex: outputIndex, blockIndex: t.nextBlock, callID: callID, name: getString(item, "name"), itemID: getString(item, "id")}
 	t.nextBlock++
 	t.tools[outputIndex] = tool
 	t.toolOrder = append(t.toolOrder, outputIndex)
@@ -1817,6 +1928,12 @@ func (t *responsesToAnthropic) Transform(line string) []string {
 			// assistant 历史回传给 Anthropic 上游时验签会失败，下一轮直接 400。
 			// 报错也不行：那会让任何带推理的 Responses 上游彻底不可用。
 			return out
+		case "custom_tool_call":
+			tool, added := t.ensureTool(outputIndex, item)
+			tool.custom = true
+			out = append(out, added...)
+			appendCustomToolRawInput(t.s, tool, getString(item, "input"))
+			return out
 		default:
 			t.s.addError(fmt.Errorf("unsupported responses stream output item %q", getString(item, "type")))
 			return nil
@@ -1861,6 +1978,28 @@ func (t *responsesToAnthropic) Transform(line string) []string {
 		} else if tool.arguments.Len() == 0 {
 			return t.appendToolArguments(outputIndex, getString(data, "arguments"))
 		}
+	case "response.custom_tool_call_input.delta":
+		out := t.start(t.s.model)
+		outputIndex, tool := lookupStreamToolByEvent(t.tools, data)
+		if tool == nil {
+			t.s.addError(fmt.Errorf("Responses custom 工具输入增量事件早于输出项 %d 到达", outputIndex))
+			return nil
+		}
+		tool.custom = true
+		appendCustomToolRawInput(t.s, tool, getString(data, "delta"))
+		return out
+	case "response.custom_tool_call_input.done":
+		out := t.start(t.s.model)
+		outputIndex, tool := lookupStreamToolByEvent(t.tools, data)
+		if tool == nil {
+			t.s.addError(fmt.Errorf("Responses custom 工具输入完成事件早于输出项 %d 到达", outputIndex))
+			return nil
+		}
+		tool.custom = true
+		if tool.arguments.Len() == 0 {
+			out = append(out, t.appendToolArguments(outputIndex, customToolArguments(tool, getString(data, "input")))...)
+		}
+		return out
 	case "response.output_item.done":
 		item, _ := data["item"].(map[string]any)
 		switch getString(item, "type") {
@@ -1870,6 +2009,19 @@ func (t *responsesToAnthropic) Transform(line string) []string {
 			tool, added := t.ensureTool(outputIndex, item)
 			if tool.arguments.Len() == 0 && getString(item, "arguments") != "" {
 				return append(added, t.appendToolArguments(outputIndex, getString(item, "arguments"))...)
+			}
+			return added
+		case "custom_tool_call":
+			outputIndex, tool := lookupStreamToolByEvent(t.tools, data)
+			if tool == nil {
+				if _, hasIndex := eventOutputIndex(data); !hasIndex {
+					outputIndex = lookupStreamToolByItemID(t.tools, getString(item, "id"))
+				}
+			}
+			tool, added := t.ensureTool(outputIndex, item)
+			tool.custom = true
+			if tool.arguments.Len() == 0 {
+				return append(added, t.appendToolArguments(outputIndex, customToolArguments(tool, getString(item, "input")))...)
 			}
 			return added
 		case "reasoning":

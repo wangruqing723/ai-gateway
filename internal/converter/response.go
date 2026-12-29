@@ -329,6 +329,16 @@ func parseResponsesOutput(data map[string]any) (parsedResponsesOutput, error) {
 			// Anthropic 目标丢弃（伪造 thinking 块要编造 signature，客户端把这段
 			// 历史回传给 Anthropic 时验签会失败）。这里只负责解析，不做协议决策。
 			parsed.reasoning += responsesSummaryText(item)
+		case "custom_tool_call":
+			callID := getString(item, "call_id")
+			if callID == "" {
+				return parsedResponsesOutput{}, fmt.Errorf("responses custom tool call is missing call_id")
+			}
+			arguments := marshalFunctionArguments(map[string]any{"input": getString(item, "input")})
+			parsed.toolCalls = append(parsed.toolCalls, map[string]any{
+				"id": callID, "type": "function",
+				"function": map[string]any{"name": getString(item, "name"), "arguments": arguments},
+			})
 		default:
 			return parsedResponsesOutput{}, fmt.Errorf("unsupported responses output item %q", getString(item, "type"))
 		}

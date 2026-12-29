@@ -37,7 +37,11 @@ type Internal struct {
 	// 仅 Responses 客户端且声明了 namespace 工具时非空。响应侧据它把上游返回的
 	// 扁平 function_call 名还原成 {name, namespace}，否则 Codex 认不出自己的工具。
 	ToolNamespaces map[string]NamespacedName
-	Err            error // 请求协议无法无损规范化时的转换错误
+	// CustomTools 记录 Responses 请求里声明为 type: "custom" 的工具名集合（规范化后的
+	// 扁平名），无 custom 工具时为 nil。响应侧据此把跨格式上游产出的 function_call
+	// 还原成 custom_tool_call 并解包自由文本入参。
+	CustomTools map[string]bool
+	Err         error // 请求协议无法无损规范化时的转换错误
 }
 
 // DetectClientFormat 按端点路径识别客户端格式（对齐 Node 版）。
@@ -142,7 +146,7 @@ func FromOpenAIResponses(body map[string]any) *Internal {
 
 	// tools 必须先规范化：下面回放历史里的 function_call 要用它产出的 namespace
 	// 映射把 {name, namespace} 改写成上游认识的扁平名。
-	tools, owners, toolsErr := normalizeResponsesTools(body["tools"])
+	tools, owners, customTools, toolsErr := normalizeResponsesTools(body["tools"])
 
 	var messages []any
 	var conversionErr error
@@ -182,6 +186,44 @@ func FromOpenAIResponses(body map[string]any) *Internal {
 				"tool_use_id": getString(item, "call_id"),
 				"content":     content,
 			}})
+		case "custom_tool_call":
+			// custom 工具的自由文本入参统一包装成 {"input": "..."}，与规范化后生成的
+			// input_schema 对齐，上游把它当普通工具调用即可。
+			var toolInput map[string]any
+			switch v := item["input"].(type) {
+			case string:
+				toolInput = map[string]any{"input": v}
+			case nil:
+				toolInput = map[string]any{"input": ""}
+			case map[string]any:
+				toolInput = v
+			default:
+				conversionErr = errors.Join(conversionErr, fmt.Errorf("responses custom tool call %q input must be a string, got %T", getString(item, "call_id"), v))
+				toolInput = map[string]any{"input": ""}
+			}
+			name := getString(item, "name")
+			if namespace := strings.TrimSpace(getString(item, "namespace")); namespace != "" {
+				flat := flattenNamespaceToolName(namespace, strings.TrimSpace(name))
+				if entry, exists := owners[flat]; exists && entry.Namespace == namespace {
+					name = flat
+				}
+			}
+			appendCanonicalBlocks(&messages, "assistant", []any{map[string]any{
+				"type":  "tool_use",
+				"id":    getString(item, "call_id"),
+				"name":  name,
+				"input": toolInput,
+			}})
+		case "custom_tool_call_output":
+			content, err := normalizeResponsesToolOutput(item["output"])
+			if err != nil {
+				conversionErr = errors.Join(conversionErr, fmt.Errorf("responses custom tool output %q: %w", getString(item, "call_id"), err))
+			}
+			appendCanonicalBlocks(&messages, "user", []any{map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": getString(item, "call_id"),
+				"content":     content,
+			}})
 		case "reasoning":
 			// 丢弃上一轮的推理项，与 stripReasoningBlocks 处理 Anthropic thinking
 			// 历史的口径一致：本轮是否思考由 reasoning_effort 决定，与历史推理无关，
@@ -211,6 +253,7 @@ func FromOpenAIResponses(body map[string]any) *Internal {
 		MaxTokens:      getIntDefault(body, "max_output_tokens", DefaultMaxTokens),
 		Tools:          tools,
 		ToolNamespaces: owners,
+		CustomTools:    customTools,
 		Extra:          body,
 		Err:            errors.Join(conversionErr, toolsErr),
 	}
@@ -765,25 +808,26 @@ func normalizeOpenAIChatTools(tools any) (any, error) {
 
 // normalizeResponsesTools 把 Responses 的 tools 规范化成内部（Anthropic-like）形状。
 //
-// 返回规范化后的工具、namespace 还原映射、错误。
+// 返回规范化后的工具、namespace 还原映射、custom 工具名集合、错误。
 //
 // 对未知 tool type 的处理是**丢弃而非报错**：Codex CLI 会声明 web_search 这类由
 // OpenAI 服务端执行的内置工具，第三方上游既不认也无法代为执行。报错会让整个请求
 // 400（实测 Codex 每一轮都发 web_search，等于完全不可用），丢掉则只损失该工具本身，
 // 其余 8 个 function 工具照常可用。这也是 cc-switch 的取舍。
-func normalizeResponsesTools(tools any) (any, map[string]NamespacedName, error) {
+func normalizeResponsesTools(tools any) (any, map[string]NamespacedName, map[string]bool, error) {
 	if tools == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	arr, ok := tools.([]any)
 	if !ok {
-		return nil, nil, fmt.Errorf("responses tools must be an array")
+		return nil, nil, nil, fmt.Errorf("responses tools must be an array")
 	}
 	// 先展平 namespace，后续按普通工具处理。
 	flattened, owners, err := flattenNamespaceTools(arr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
+	customTools := map[string]bool{}
 	out := make([]any, 0, len(flattened))
 	for _, value := range flattened {
 		tool, ok := value.(map[string]any)
@@ -791,10 +835,9 @@ func normalizeResponsesTools(tools any) (any, map[string]NamespacedName, error) 
 			// 非对象条目丢弃：无法从中读出工具名，留着也没法转换。
 			continue
 		}
-		switch getString(tool, "type") {
+		toolType := getString(tool, "type")
+		switch toolType {
 		case "function", "custom":
-			// custom 工具是自由文本入参的变体，没有 JSON Schema。按无参 function
-			// 转换，保住工具本身可被调用，而不是整条请求失败。
 		default:
 			// web_search / tool_search / image_generation / local_shell 等服务端内置
 			// 工具：上游无法代为执行，丢弃。
@@ -811,17 +854,38 @@ func normalizeResponsesTools(tools any) (any, map[string]NamespacedName, error) 
 		if parameters, exists := tool["parameters"]; exists {
 			canonical["input_schema"] = parameters
 		}
+		if toolType == "custom" {
+			customTools[name] = true
+			// custom 工具是自由文本入参的变体，没有 JSON Schema。上游（Anthropic /
+			// OpenAI Chat / Gemini）都要求工具带对象 schema，缺省时补一个只含
+			// input 字符串字段的包装 schema，调用参数即按该形状传递。
+			if _, exists := tool["parameters"]; !exists {
+				canonical["input_schema"] = map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"input": map[string]any{
+							"type":        "string",
+							"description": "The raw text input for this custom tool.",
+						},
+					},
+					"required": []any{"input"},
+				}
+			}
+		}
 		if strict, exists := tool["strict"]; exists {
 			canonical["strict"] = strict
 		}
 		out = append(out, canonical)
 	}
+	if len(customTools) == 0 {
+		customTools = nil
+	}
 	if len(out) == 0 {
 		// 工具全被丢弃：返回 nil 而不是空数组。空数组会让 ToAnthropicBody 写出
 		// "tools": []，而 Anthropic 在有 tool_choice 时会 400（且不可重试）。
-		return nil, owners, nil
+		return nil, owners, customTools, nil
 	}
-	return out, owners, nil
+	return out, owners, customTools, nil
 }
 
 func canonicalToolsToOpenAIChat(tools any) any {
@@ -1676,7 +1740,7 @@ func toolChoiceToOpenAIChat(value any) (any, error) {
 			return choice["type"], nil
 		case "any", "required":
 			return "required", nil
-		case "tool", "function":
+		case "tool", "function", "custom":
 			name := getString(choice, "name")
 			if name == "" {
 				function, _ := choice["function"].(map[string]any)
@@ -1709,7 +1773,7 @@ func toolChoiceToAnthropic(value any) (map[string]any, error) {
 			// namespace 工具已被展平，「强制使用某个命名空间」在展平后无法表达
 			// （它对应多个顶层工具）。降级成 auto，而不是让整条请求失败。
 			return map[string]any{"type": "auto"}, nil
-		case "tool":
+		case "tool", "custom":
 			if name := getString(choice, "name"); name != "" {
 				return map[string]any{"type": "tool", "name": name}, nil
 			}
@@ -1741,6 +1805,10 @@ func toolChoiceToResponses(value any) (any, error) {
 		case "tool":
 			if name := getString(choice, "name"); name != "" {
 				return map[string]any{"type": "function", "name": name}, nil
+			}
+		case "custom":
+			if name := getString(choice, "name"); name != "" {
+				return map[string]any{"type": "custom", "name": name}, nil
 			}
 		case "function":
 			if function, ok := choice["function"].(map[string]any); ok {

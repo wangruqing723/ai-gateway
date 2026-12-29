@@ -473,6 +473,37 @@ func synthesizeResponsesSSE(resp map[string]any) []string {
 					"item":         item,
 				}),
 			)
+		case "custom_tool_call":
+			added := shallowCopyMap(item)
+			added["status"] = "in_progress"
+			added["input"] = ""
+			out = append(out, emit("response.output_item.added", map[string]any{
+				"type":         "response.output_item.added",
+				"output_index": outIdx,
+				"item":         added,
+			}))
+			input := getString(item, "input")
+			if input != "" {
+				out = append(out, emit("response.custom_tool_call_input.delta", map[string]any{
+					"type":         "response.custom_tool_call_input.delta",
+					"item_id":      itemID,
+					"output_index": outIdx,
+					"delta":        input,
+				}))
+			}
+			out = append(out,
+				emit("response.custom_tool_call_input.done", map[string]any{
+					"type":         "response.custom_tool_call_input.done",
+					"item_id":      itemID,
+					"output_index": outIdx,
+					"input":        input,
+				}),
+				emit("response.output_item.done", map[string]any{
+					"type":         "response.output_item.done",
+					"output_index": outIdx,
+					"item":         item,
+				}),
+			)
 		default:
 			out = append(out,
 				emit("response.output_item.added", map[string]any{
