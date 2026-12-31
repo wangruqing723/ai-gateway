@@ -437,6 +437,58 @@ func TestToolAdditionSameFormatPassthroughKeepsNativeRequest(t *testing.T) {
 	}
 }
 
+func TestStripEncryptedContentFailoverIsolation(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model   string
+			Input   []map[string]any
+			Include []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		attempt := hits.Add(1)
+		if r.URL.Path != "/v1/responses" || len(body.Input) != 2 || len(body.Include) != 1 || body.Include[0] != "reasoning.encrypted_content" {
+			t.Errorf("第 %d 次转发协议或请求内容异常: %s %+v", attempt, r.URL.Path, body)
+			return
+		}
+		item := body.Input[0]
+		cipher, exists := item["encrypted_content"]
+		if item["id"] != "rs_1" || item["type"] != "reasoning" || item["summary"] == nil {
+			t.Errorf("历史推理项被意外改写: %+v", item)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if attempt == 1 {
+			if body.Model != "first" || exists {
+				t.Errorf("首候选应继承提供商的过滤开关: %+v", body)
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"try next"}}`)
+			return
+		}
+		if body.Model != "second" || cipher != "original" {
+			t.Errorf("显式关闭的备用候选应收到原始密文: %+v", body)
+		}
+		_, _ = io.WriteString(w, responsesOKBody)
+	}))
+	defer upstream.Close()
+	off := false
+	providers := map[string]*config.Provider{
+		"p": {Name: "p", BaseURL: upstream.URL, Format: "anthropic", StripEncryptedContent: true},
+	}
+	route := config.Route{Match: "*", Targets: []config.Target{
+		{Provider: "p", Model: "first", Format: "openai-responses"},
+		{Provider: "p", Model: "second", Format: "openai-responses", StripEncryptedContent: &off},
+	}}
+	srv := newFailoverTestServer(providers, route, upstream.Client(), defaultTestFailover())
+	rec := postInference(srv, "/v1/responses", `{"model":"client","include":["reasoning.encrypted_content"],"input":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"original"},{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("故障转移失败：status=%d hits=%d body=%s", rec.Code, hits.Load(), rec.Body.String())
+	}
+}
+
 func TestTargetMergeToolAdditionsPassthroughAndFailoverIsolation(t *testing.T) {
 	t.Run("启用开关时合并激活顶层工具并保留同消息文本", func(t *testing.T) {
 		captured := make(chan map[string]any, 1)

@@ -23,7 +23,8 @@ type Candidate struct {
 	MaxTokens *int
 	// ContextWindow 该候选的上下文窗口，nil 表示未配置（不启用预算裁决）。
 	// 优先级：target > route > provider，由 MatchRoute 合成。
-	ContextWindow *int
+	ContextWindow  *int
+	TokenEstimator string
 	// ExtraBody 合并进上游请求体的自定义字段，nil 表示无。
 	// 按键叠加 provider → route → target，同名键后者胜出，由 MatchRoute 合成。
 	ExtraBody map[string]any
@@ -37,6 +38,8 @@ type Candidate struct {
 	DisableStream bool
 	// MergeToolAdditions 为 true 时，在 Anthropic 同格式透传前合并激活消息中的 tool_addition 块。
 	MergeToolAdditions bool
+	// StripEncryptedContent 按最终上游协议和候选覆盖解析，非 Responses 一律关闭。
+	StripEncryptedContent bool
 	// MaxReasoningEffort 该候选允许发往上游的最高思考强度，空值表示不限制。
 	// 优先级：target > provider，由 MatchRoute / CandidateForProvider 合成。
 	MaxReasoningEffort string
@@ -132,10 +135,22 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 		targetModel = upstreamModel
 	}
 	contextWindow := resolveContextWindow(target, route, provider)
+	estimator := target.TokenEstimator
+	if estimator == "" {
+		estimator = route.TokenEstimator
+	}
+	if estimator == "" {
+		estimator = provider.TokenEstimator
+	}
+	if estimator == "" {
+		estimator = config.TokenEstimatorHeuristic
+	}
 	if hasOneM {
-		// [1M] 是客户端声明的本地标记，优先级高于配置窗口，但不改变 maxTokens。
+		// 旧模式保持 [1M] 的覆盖语义。显式分词预算不因客户端标记突破已配置的上限。
 		oneMWindow := OneMContextWindow
-		contextWindow = &oneMWindow
+		if estimator != config.TokenEstimatorO200K || contextWindow == nil || *contextWindow > oneMWindow {
+			contextWindow = &oneMWindow
+		}
 		if pCopy.OneMContext == config.OneMContextPreserve {
 			targetModel += oneMMarker
 		}
@@ -143,19 +158,21 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 	localRetryMax, localRetryIntervalMs := resolveLocalRetry(target, route, provider)
 	localRetryMode := resolveLocalRetryMode(target, route)
 	return Candidate{
-		Provider:             pCopy,
-		TargetModel:          targetModel,
-		Disabled:             !target.IsEnabled(),
-		TimeoutMode:          resolveTimeoutMode(target, route),
-		MaxTokens:            resolveMaxTokens(target, route, provider),
-		ContextWindow:        contextWindow,
-		ExtraBody:            resolveExtraBody(target, route, pCopy),
-		LocalRetryMax:        localRetryMax,
-		LocalRetryIntervalMs: localRetryIntervalMs,
-		LocalRetryMode:       localRetryMode,
-		DisableStream:        target.DisableStream,
-		MergeToolAdditions:   target.MergeToolAdditions,
-		MaxReasoningEffort:   resolveMaxReasoningEffort(target, provider),
+		Provider:              pCopy,
+		TargetModel:           targetModel,
+		Disabled:              !target.IsEnabled(),
+		TimeoutMode:           resolveTimeoutMode(target, route),
+		MaxTokens:             resolveMaxTokens(target, route, provider),
+		ContextWindow:         contextWindow,
+		TokenEstimator:        estimator,
+		ExtraBody:             resolveExtraBody(target, route, pCopy),
+		LocalRetryMax:         localRetryMax,
+		LocalRetryIntervalMs:  localRetryIntervalMs,
+		LocalRetryMode:        localRetryMode,
+		DisableStream:         target.DisableStream,
+		MergeToolAdditions:    target.MergeToolAdditions,
+		StripEncryptedContent: pCopy.Format == "openai-responses" && config.BoolOr(target.StripEncryptedContent, provider.StripEncryptedContent),
+		MaxReasoningEffort:    resolveMaxReasoningEffort(target, provider),
 	}
 }
 

@@ -196,6 +196,7 @@
                     inheritProviderBody: false,
                     disableStream: false,
                     mergeToolAdditions: false,
+                    stripEncryptedContent: null,
                     maxReasoningEffort: '',
                     localRetry: { mode: '', maxRetries: null, intervalMs: null },
                     pos: null
@@ -467,7 +468,9 @@
                     maxQueueWait: 30000,
                     maxTokens: null,
                     contextWindow: null,
+                    tokenEstimator: '',
                     maxReasoningEffort: '',
+                    stripEncryptedContent: false,
                     localRetry: { maxRetries: null, intervalMs: null },
                     // 发往该 Provider 时的脱敏策略绑定；重建点必须保留，否则保存会静默丢失。
                     redaction: { mode: '', policy: '' },
@@ -502,12 +505,13 @@
                     // _id 是 x-for 的稳定 key（见 _routeTargetSeq）；这份初始占位在
                     // 真正打开弹窗前就会被 addRoute / editRoute 整体替换掉，给 0 只为
                     // 让首次渲染也有 key，不与 newRouteTarget 的自增值（从 1 起）撞车。
-                    targets: [{ _id: 0, provider: '', model: '', enabled: true, disableStream: false, mergeToolAdditions: false, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, localRetry: { mode: '', maxRetries: null, intervalMs: null }, redaction: { mode: '', policy: '' }, limitsOpen: false }],
+                    targets: [{ _id: 0, provider: '', model: '', enabled: true, disableStream: false, mergeToolAdditions: false, stripEncryptedContent: null, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, tokenEstimator: '', localRetry: { mode: '', maxRetries: null, intervalMs: null }, redaction: { mode: '', policy: '' }, limitsOpen: false }],
                     // 候选选择策略，空等同 failover（按配置顺序）
                     strategy: '',
                     timeoutMode: '',
                     maxTokens: null,
                     contextWindow: null,
+                    tokenEstimator: '',
                     localRetry: { mode: '', maxRetries: null, intervalMs: null },
                     // 路由级脱敏策略绑定：候选未覆盖时生效。
                     redaction: { mode: '', policy: '' },

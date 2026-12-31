@@ -1124,16 +1124,9 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		}
 	}
 
-	// 所有候选收到的是同一份（已完成视觉翻译的）内部请求，因此只估算一次。
-	// 三层 contextWindow 都未配置时不估算，保持旧路径的性能与日志 JSON 形状。
-	estimatedInputTokens := 0
-	for _, candidate := range matched.Candidates {
-		if !candidate.Disabled && candidate.ContextWindow != nil {
-			estimatedInputTokens = tokenest.Estimate(internal.System, internal.Messages, internal.Tools)
-			reqLog.EstimatedInputTokens = estimatedInputTokens
-			break
-		}
-	}
+	// 只有字符估算可以跨候选共享；分词模式按实际尝试的协议和请求字段分别计算。
+	var estimator requestEstimator
+	var skippedWindows []string
 
 	// 候选尝试范围：failover 关闭时只试首个候选，行为与单目标时代一致。
 	// 注意这里不看 strategy：round-robin 关掉 failover 是合法组合，
@@ -1172,9 +1165,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		// accountAuthSkips 因绑定账户需重新授权或缺失而跳过的次数（无冷却时优先于暂停终态）。
 		accountAuthSkips int
 		// freeSkips 因上游自报限流而放弃、且未消耗额度的次数
-		freeSkips int
-		// contextSkips 因输入装不进候选窗口而跳过的次数；与熔断跳过一样不消耗额度。
-		contextSkips       int
+		freeSkips          int
 		keySkips           int
 		soonestRetry       time.Duration
 		soonestKeyRetry    time.Time
@@ -1432,9 +1423,30 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			}
 		}
 
-		contextBudget, fits := resolveContextBudget(candidate.ContextWindow, estimatedInputTokens, cfg.SafetyMargin())
-		if !fits {
-			contextSkips++
+		plan, prepareErr := estimator.plan(r.Context(), forwardAttemptInput{
+			cfg: cfg, reqID: reqID, clientFormat: clientFormat, internal: internal, rawBody: body, needVision: needVision,
+			candidate: candidate, targetCompatibilityPrevalidated: true, debugReasoningEffort: hooks.DebugReasoningEffort,
+		})
+		if prepareErr != nil {
+			if s.breaker != nil {
+				s.breaker.Report(name, breaker.OutcomeIgnored)
+			}
+			buildErr = prepareErr.Error()
+			trail.Add(name + ":build_error")
+			nextDetailSequence++
+			detail := metrics.AttemptDetail{
+				Sequence: nextDetailSequence, Provider: name, TargetModel: candidate.TargetModel,
+				ProviderFormat: candidate.Provider.Format, StartedAt: time.Now().In(beijingLoc).Format(time.RFC3339Nano),
+			}
+			setAttemptBuildError(&detail, prepareErr)
+			appendAttemptDetail(&reqLog, detail)
+			continue
+		}
+		if candidate.ContextWindow != nil {
+			reqLog.EstimatedInputTokens = plan.input
+		}
+		if plan.exceeded {
+			skippedWindows = append(skippedWindows, plan.message(candidate, cfg.SafetyMargin()))
 			trail.Add(name + ":context_exceeded")
 			nextDetailSequence++
 			skipStarted := time.Now()
@@ -1456,7 +1468,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 			if s.breaker != nil {
 				s.breaker.Report(name, breaker.OutcomeIgnored)
 			}
-			logf(reqID, "  候选 %s 装不下请求，跳过（估算输入 %d、可用预算 %d）", name, estimatedInputTokens, contextBudget)
+			logf(reqID, "  候选 %s 装不下请求，跳过（估算输入 %d、可用预算 %d）", name, plan.input, plan.budget)
 			continue
 		}
 		persistentCandidateEntered := continuousRetry
@@ -1704,7 +1716,8 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 					allowAccountSwitch:              allowAccountSwitch,
 					chainBudgetMs:                   int(chainRemaining / time.Millisecond),
 					disableGenerationTimeout:        disableGenerationTimeout,
-					contextBudget:                   contextBudget,
+					contextBudget:                   plan.budget,
+					preparedBody:                    plan.body,
 					allowFailoverTransfer:           hasNext,
 					allowLocalRetry:                 localRetriesRemaining > 0 || candidate.LocalRetryMode == config.LocalRetryModeUntilDisconnect,
 					continuousRetry:                 candidate.LocalRetryMode == config.LocalRetryModeUntilDisconnect,
@@ -2036,7 +2049,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		return
 	}
 
-	if attempts == 0 && (disabledSkips > 0 || pausedSkips > 0 || accountAuthSkips > 0 || keySkips > 0 || breakerSkips > 0 || contextSkips > 0 || buildErr != "") {
+	if attempts == 0 && (disabledSkips > 0 || pausedSkips > 0 || accountAuthSkips > 0 || keySkips > 0 || breakerSkips > 0 || len(skippedWindows) > 0 || buildErr != "") {
 		reqLog.ErrorSource = "gateway"
 		reqLog.ErrorCategory = "gateway_admission_error"
 	}
@@ -2106,9 +2119,9 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 		reqLog.AttemptTrail = trail.String()
 		reqLog.Error = "全部候选上游均在限流中"
 		writeJSONError(w, http.StatusTooManyRequests, "all_candidates_rate_limited", reqLog.Error)
-	case attempts == 0 && contextSkips > 0:
+	case attempts == 0 && len(skippedWindows) > 0:
 		reqLog.AttemptTrail = trail.String()
-		reqLog.Error = contextWindowExceededMessage(matched.Candidates, estimatedInputTokens, cfg.SafetyMargin())
+		reqLog.Error = strings.Join(skippedWindows, "；")
 		writeJSONError(w, http.StatusRequestEntityTooLarge, "context_window_exceeded", reqLog.Error)
 	case attempts == 0 && buildErr != "":
 		// 全部候选都构建失败：此时没有任何一次真实转发，需自行写终态
@@ -2181,6 +2194,53 @@ func forwardAttemptTimeoutsForMode(cfg *config.Config, streaming, keyListMode bo
 	return timeoutMs, headerTimeoutMs, activityTimeoutMs
 }
 
+// requestEstimator 仅在同一请求的候选之间共享字符估算值，不跨请求保留输入。
+type requestEstimator struct{ heuristic *int }
+
+type contextPlan struct {
+	input, budget int
+	exceeded      bool
+	body          map[string]any // 仅离线分词时提前构建，密钥切换和重试时仍可复用。
+}
+
+// plan 在选密钥和排队前执行。按协议转换、扩展合并、密文过滤后的输入计数，
+// 后续脱敏和上游隐藏提示的变化由安全余量覆盖。
+func (e *requestEstimator) plan(ctx context.Context, in forwardAttemptInput) (contextPlan, error) {
+	var plan contextPlan
+	if in.candidate.ContextWindow == nil {
+		return plan, nil
+	}
+	if in.candidate.TokenEstimator == config.TokenEstimatorO200K {
+		body, err := buildUpstreamMap(in)
+		if err != nil {
+			return plan, err
+		}
+		plan.body = body
+		plan.input, err = tokenest.EstimateO200K(ctx, body)
+		if err != nil {
+			return plan, fmt.Errorf("输入分词失败: %w", err)
+		}
+	} else {
+		if e.heuristic == nil {
+			n := tokenest.Estimate(in.internal.System, in.internal.Messages, in.internal.Tools)
+			e.heuristic = &n
+		}
+		plan.input = *e.heuristic
+	}
+	var fits bool
+	plan.budget, fits = resolveContextBudget(in.candidate.ContextWindow, plan.input, in.cfg.SafetyMargin())
+	plan.exceeded = !fits
+	// 已合并候选输出上限并剔除不兼容字段。不能给 Codex 端点重新添加 max_output_tokens。
+	if plan.body != nil && fits && in.candidate.Provider.AuthType != "chatgptOAuth" {
+		converter.LimitMaxTokens(plan.body, in.candidate.Provider.Format, plan.budget)
+	}
+	return plan, nil
+}
+
+func (p contextPlan) message(candidate router.Candidate, safetyMargin int) string {
+	return fmt.Sprintf("估算输入约 %d token，安全余量 %d；候选窗口：%s=%d/可用输出预算=%d", p.input, safetyMargin, candidate.Provider.Name, *candidate.ContextWindow, p.budget)
+}
+
 // resolveContextBudget 计算单个候选允许的输出预算。
 // nil 窗口表示该候选不启用本机制；低于 MinOutputBudget 则视为装不下。
 func resolveContextBudget(window *int, estimatedInput, safetyMargin int) (budget int, ok bool) {
@@ -2237,19 +2297,6 @@ func waitRetryUntil(ctx context.Context, intervalMs int, retryAfterUntil, cooldo
 		next = cooldownUntil
 	}
 	return waitUntilContext(ctx, next)
-}
-
-func contextWindowExceededMessage(candidates []router.Candidate, estimatedInput, safetyMargin int) string {
-	windows := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.ContextWindow == nil {
-			windows = append(windows, candidate.Provider.Name+"=未配置")
-			continue
-		}
-		budget, _ := resolveContextBudget(candidate.ContextWindow, estimatedInput, safetyMargin)
-		windows = append(windows, fmt.Sprintf("%s=%d/可用输出预算=%d", candidate.Provider.Name, *candidate.ContextWindow, budget))
-	}
-	return fmt.Sprintf("估算输入约 %d token，安全余量 %d；候选窗口：%s", estimatedInput, safetyMargin, strings.Join(windows, "，"))
 }
 
 // candidateOrder 计算候选的尝试顺序（返回下标序列），长度恒等于候选数，不丢候选。
@@ -2317,6 +2364,141 @@ func (s *server) currentProviderSnapshot(name string) *config.Provider {
 	return &copy
 }
 
+// buildUpstreamMap 统一透传、协议转换及候选级字段处理，尚未执行请求脱敏。
+func buildUpstreamMap(in forwardAttemptInput) (map[string]any, error) {
+	p, targetModel := in.candidate.Provider, in.candidate.TargetModel
+	isPassthrough := converter.IsPassthrough(p.Format, in.clientFormat)
+	// 这里只兜住「部分候选是透传、部分不是」的情况：全部候选都不透传时 handle()
+	// 已在 vision 之前返回了。buildErr 不自带前缀，终态由调用方统一加。
+	if in.internal.Err != nil && !isPassthrough {
+		return nil, in.internal.Err
+	}
+
+	// 内部格式 → 上游 provider 请求体
+	var (
+		upstreamMap map[string]any
+		err         error
+	)
+	if isPassthrough {
+		// 同格式请求无需 canonical 重建；保留 provider 原生扩展字段，只替换路由后的 model。
+		// 必须浅拷贝：直接改 in.rawBody 会污染后续候选的输入。
+		upstreamMap = make(map[string]any, len(in.rawBody)+1)
+		for key, value := range in.rawBody {
+			upstreamMap[key] = value
+		}
+		upstreamMap["model"] = targetModel
+		if in.needVision {
+			// 图片翻译只覆盖消息输入，system/tools 等 provider 原生扩展仍保留原值。
+			var translated map[string]any
+			if p.Format == "anthropic" {
+				translated = converter.ToAnthropicBody(in.internal, targetModel)
+				upstreamMap["messages"] = mergeTranslatedMessageContent(in.rawBody["messages"], translated["messages"])
+			} else if p.Format == "openai" {
+				translated = converter.ToOpenAIChatBody(in.internal, targetModel)
+				upstreamMap["messages"] = mergeTranslatedMessageContent(in.rawBody["messages"], translated["messages"])
+			} else {
+				translated = converter.ToOpenAIResponsesBody(in.internal, targetModel)
+				upstreamMap["input"] = mergeTranslatedResponsesInput(in.rawBody["input"], translated["input"])
+			}
+		}
+		if p.Format == "anthropic" && in.candidate.MergeToolAdditions {
+			// 部分第三方 Anthropic 兼容上游不识别 tool_addition 内容块；按候选显式开关
+			// 将其合并激活到顶层 tools 并移除对应块，且写时拷贝不污染共享的 in.rawBody。
+			converter.MergeAnthropicToolAdditions(upstreamMap)
+		}
+	} else if in.targetCompatibilityPrevalidated {
+		switch p.Format {
+		case "anthropic":
+			upstreamMap = converter.ToAnthropicBody(in.internal, targetModel)
+		case "openai":
+			upstreamMap = converter.ToOpenAIChatBody(in.internal, targetModel)
+		case "gemini":
+			upstreamMap = converter.ToGeminiBody(in.internal, targetModel)
+		default:
+			upstreamMap = converter.ToOpenAIResponsesBody(in.internal, targetModel)
+		}
+	} else if p.Format == "anthropic" {
+		upstreamMap, err = converter.ToAnthropicBodyChecked(in.internal, targetModel)
+	} else if p.Format == "openai" {
+		upstreamMap, err = converter.ToOpenAIChatBodyChecked(in.internal, targetModel)
+	} else if p.Format == "gemini" {
+		upstreamMap, err = converter.ToGeminiBodyChecked(in.internal, targetModel)
+	} else {
+		upstreamMap, err = converter.ToOpenAIResponsesBodyChecked(in.internal, targetModel)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// 输出上限的完整优先级：target > route > provider > 客户端传入值 > DefaultMaxTokens。
+	//
+	// 前三层由 router 合成到 candidate.MaxTokens，非 nil 就硬覆盖（含透传路径里客户端
+	// 原始 body 带来的值）。为 nil 表示三层都没配，此时客户端传了什么就用什么——
+	// 但客户端一个都没传时得有人兜底，否则透传路径会把「没有 max_tokens」原样发给
+	// 上游，而 Anthropic 该字段必填。跨格式路径的 ToXxxBody 已无条件写入，
+	// EnsureMaxTokens 在那里恒为空操作。
+	if in.candidate.MaxTokens != nil {
+		effective := *in.candidate.MaxTokens
+		if in.contextBudget > 0 && effective > in.contextBudget {
+			effective = in.contextBudget
+		}
+		converter.OverrideMaxTokens(upstreamMap, p.Format, effective)
+	} else if in.contextBudget > 0 {
+		// 三层都未配置时，LimitMaxTokens 负责把「客户端值或默认值」向下压；
+		// 未超预算的客户端值保持原样，不能因为启用 contextWindow 就被重写。
+		converter.LimitMaxTokens(upstreamMap, p.Format, in.contextBudget)
+	} else {
+		// 无 contextBudget 时保留 EnsureMaxTokens：透传路径客户端未带必填字段时，
+		// 仍须补上现有的全局默认值，保证改动前逐字节兼容。
+		converter.EnsureMaxTokens(upstreamMap, p.Format)
+	}
+	// 全局按格式 body 是最低优先级默认层，先于既有的 Provider → Route → Target
+	// 局部合并写入；不改动候选 ExtraBody 内已经固定的相对顺序或覆盖语义。
+	// model / messages / input / stream / max_tokens 系列仍由 ApplyExtraBody 的黑名单挡住。
+	if in.cfg != nil {
+		if extra := in.cfg.GlobalUpstreamExtras.ForFormat(p.Format); extra != nil {
+			proxy.ApplyExtraBody(upstreamMap, extra.ActiveBody())
+		}
+	}
+	// extraBody 在所有网关维护字段（maxTokens 等）写完之后合并，配置值最终生效；
+	// 候选的 ExtraBody 已由 router 按 provider → route → target 叠加好，用于上游
+	// 要求而三种标准格式都不产出的私有字段，典型如 enable_thinking: true。
+	proxy.ApplyExtraBody(upstreamMap, in.candidate.ExtraBody)
+	if in.debugReasoningEffort != "" {
+		converter.OverrideReasoningEffort(upstreamMap, p.Format, targetModel, in.debugReasoningEffort)
+	}
+	if in.candidate.MaxReasoningEffort != "" {
+		converter.ClampReasoningEffort(upstreamMap, p.Format, in.candidate.MaxReasoningEffort)
+	}
+	if in.candidate.StripEncryptedContent {
+		converter.StripResponsesEncryptedContent(upstreamMap)
+	}
+	if in.candidate.DisableStream && p.Format != "gemini" {
+		upstreamMap["stream"] = false
+		// include_usage 等选项仅对流式请求有效，透传客户端的字段不能带入非流式请求。
+		delete(upstreamMap, "stream_options")
+	}
+	if p.AuthType == "chatgptOAuth" {
+		// ChatGPT Codex Responses 端点只接受流式请求；非流式客户端由 proxy 在
+		// 收到 response.completed 后聚合成常规 JSON 响应。
+		upstreamMap["stream"] = true
+		upstreamMap["store"] = false
+		// 该端点对请求体做字段名白名单校验，标准 Responses 的多数可选字段会被 400
+		// 拒绝。配置校验已保证 authType=chatgptOAuth 必然是 openai-responses 且
+		// baseUrl 固定为 codex 端点，故此处无需再判 format。
+		//
+		// 位置必须在两条构造路径（透传浅拷贝 / 跨格式转换）汇合之后，也在 ApplyExtraBody
+		// 之后：透传路径不经过 converter 的字段放行名单，客户端原始字段会原样进 body。
+		dropped, stripErr := converter.StripUnsupportedCodexResponsesFields(upstreamMap)
+		if stripErr != nil {
+			return nil, stripErr
+		}
+		if len(dropped) > 0 && !in.diagnostic {
+			logf(in.reqID, "  ChatGPT Codex 端点不接受 %s，已从上游请求体剔除", strings.Join(dropped, "、"))
+		}
+	}
+	return upstreamMap, nil
+}
+
 // forwardAttemptInput 单次候选尝试的输入，字段在循环内不被修改。
 type forwardAttemptInput struct {
 	cfg           *config.Config
@@ -2340,7 +2522,8 @@ type forwardAttemptInput struct {
 	disableGenerationTimeout bool
 	// contextBudget 本次允许的输出上限硬顶，0 表示不限制。
 	contextBudget int
-	attemptNo     int // 从 1 开始，用于 x-ai-gateway-attempts
+	preparedBody  map[string]any // 分词预算已构造的候选请求，重试时复用。
+	attemptNo     int            // 从 1 开始，用于 x-ai-gateway-attempts
 	// httpAttemptNo 只对实际调用 proxy 的请求递增；与保留兼容语义的 attemptNo 分开。
 	httpAttemptNo int
 	// 是否允许本次失败换候选 / 在当前候选内重试；两种决策互相独立。
@@ -2520,141 +2703,21 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		}
 	}
 
-	isPassthrough := converter.IsPassthrough(p.Format, in.clientFormat)
-	// 这里只兜住「部分候选是透传、部分不是」的情况：全部候选都不透传时 handle()
-	// 已在 vision 之前返回了。buildErr 不自带前缀，终态由调用方统一加。
-	if in.internal.Err != nil && !isPassthrough {
-		setAttemptBuildError(in.detail, in.internal.Err)
-		return forwardAttemptOutcome{buildErr: in.internal.Err.Error()}
-	}
-
-	// 内部格式 → 上游 provider 请求体
-	var (
-		upstreamMap map[string]any
-		err         error
-	)
-	if isPassthrough {
-		// 同格式请求无需 canonical 重建；保留 provider 原生扩展字段，只替换路由后的 model。
-		// 必须浅拷贝：直接改 in.rawBody 会污染后续候选的输入。
-		upstreamMap = make(map[string]any, len(in.rawBody)+1)
-		for key, value := range in.rawBody {
-			upstreamMap[key] = value
-		}
-		upstreamMap["model"] = targetModel
-		if in.needVision {
-			// 图片翻译只覆盖消息输入，system/tools 等 provider 原生扩展仍保留原值。
-			var translated map[string]any
-			if p.Format == "anthropic" {
-				translated = converter.ToAnthropicBody(in.internal, targetModel)
-				upstreamMap["messages"] = mergeTranslatedMessageContent(in.rawBody["messages"], translated["messages"])
-			} else if p.Format == "openai" {
-				translated = converter.ToOpenAIChatBody(in.internal, targetModel)
-				upstreamMap["messages"] = mergeTranslatedMessageContent(in.rawBody["messages"], translated["messages"])
-			} else {
-				translated = converter.ToOpenAIResponsesBody(in.internal, targetModel)
-				upstreamMap["input"] = mergeTranslatedResponsesInput(in.rawBody["input"], translated["input"])
-			}
-		}
-		if p.Format == "anthropic" && in.candidate.MergeToolAdditions {
-			// 部分第三方 Anthropic 兼容上游不识别 tool_addition 内容块；按候选显式开关
-			// 将其合并激活到顶层 tools 并移除对应块，且写时拷贝不污染共享的 in.rawBody。
-			converter.MergeAnthropicToolAdditions(upstreamMap)
-		}
-	} else if in.targetCompatibilityPrevalidated {
-		switch p.Format {
-		case "anthropic":
-			upstreamMap = converter.ToAnthropicBody(in.internal, targetModel)
-		case "openai":
-			upstreamMap = converter.ToOpenAIChatBody(in.internal, targetModel)
-		case "gemini":
-			upstreamMap = converter.ToGeminiBody(in.internal, targetModel)
-		default:
-			upstreamMap = converter.ToOpenAIResponsesBody(in.internal, targetModel)
-		}
-	} else if p.Format == "anthropic" {
-		upstreamMap, err = converter.ToAnthropicBodyChecked(in.internal, targetModel)
-	} else if p.Format == "openai" {
-		upstreamMap, err = converter.ToOpenAIChatBodyChecked(in.internal, targetModel)
-	} else if p.Format == "gemini" {
-		upstreamMap, err = converter.ToGeminiBodyChecked(in.internal, targetModel)
-	} else {
-		upstreamMap, err = converter.ToOpenAIResponsesBodyChecked(in.internal, targetModel)
-	}
-	if err != nil {
-		setAttemptBuildError(in.detail, err)
-		return forwardAttemptOutcome{buildErr: err.Error()}
-	}
-	// 输出上限的完整优先级：target > route > provider > 客户端传入值 > DefaultMaxTokens。
-	//
-	// 前三层由 router 合成到 candidate.MaxTokens，非 nil 就硬覆盖（含透传路径里客户端
-	// 原始 body 带来的值）。为 nil 表示三层都没配，此时客户端传了什么就用什么——
-	// 但客户端一个都没传时得有人兜底，否则透传路径会把「没有 max_tokens」原样发给
-	// 上游，而 Anthropic 该字段必填。跨格式路径的 ToXxxBody 已无条件写入，
-	// EnsureMaxTokens 在那里恒为空操作。
-	if in.candidate.MaxTokens != nil {
-		effective := *in.candidate.MaxTokens
-		if in.contextBudget > 0 && effective > in.contextBudget {
-			effective = in.contextBudget
-		}
-		converter.OverrideMaxTokens(upstreamMap, p.Format, effective)
-	} else if in.contextBudget > 0 {
-		// 三层都未配置时，LimitMaxTokens 负责把「客户端值或默认值」向下压；
-		// 未超预算的客户端值保持原样，不能因为启用 contextWindow 就被重写。
-		converter.LimitMaxTokens(upstreamMap, p.Format, in.contextBudget)
-	} else {
-		// 无 contextBudget 时保留 EnsureMaxTokens：透传路径客户端未带必填字段时，
-		// 仍须补上现有的全局默认值，保证改动前逐字节兼容。
-		converter.EnsureMaxTokens(upstreamMap, p.Format)
-	}
-	// 全局按格式 body 是最低优先级默认层，先于既有的 Provider → Route → Target
-	// 局部合并写入；不改动候选 ExtraBody 内已经固定的相对顺序或覆盖语义。
-	// model / messages / input / stream / max_tokens 系列仍由 ApplyExtraBody 的黑名单挡住。
-	var (
-		globalExtras    *config.UpstreamExtras
-		globalHeaders   map[string]string
-		globalUserAgent string
-	)
+	var globalHeaders map[string]string
+	var globalUserAgent string
 	if cfg != nil {
-		globalExtras = cfg.GlobalUpstreamExtras.ForFormat(p.Format)
 		globalUserAgent = cfg.GlobalUserAgentForFormat(p.Format)
-	}
-	if globalExtras != nil {
-		globalHeaders = globalExtras.ActiveHeaders()
-		proxy.ApplyExtraBody(upstreamMap, globalExtras.ActiveBody())
-	}
-	// extraBody 在所有网关维护字段（maxTokens 等）写完之后合并，配置值最终生效；
-	// 候选的 ExtraBody 已由 router 按 provider → route → target 叠加好，用于上游
-	// 要求而三种标准格式都不产出的私有字段，典型如 enable_thinking: true。
-	proxy.ApplyExtraBody(upstreamMap, in.candidate.ExtraBody)
-	if in.debugReasoningEffort != "" {
-		converter.OverrideReasoningEffort(upstreamMap, p.Format, targetModel, in.debugReasoningEffort)
-	}
-	if in.candidate.MaxReasoningEffort != "" {
-		converter.ClampReasoningEffort(upstreamMap, p.Format, in.candidate.MaxReasoningEffort)
-	}
-	if in.candidate.DisableStream && p.Format != "gemini" {
-		upstreamMap["stream"] = false
-		// include_usage 等选项仅对流式请求有效，透传客户端的字段不能带入非流式请求。
-		delete(upstreamMap, "stream_options")
-	}
-	if p.AuthType == "chatgptOAuth" {
-		// ChatGPT Codex Responses 端点只接受流式请求；非流式客户端由 proxy 在
-		// 收到 response.completed 后聚合成常规 JSON 响应。
-		upstreamMap["stream"] = true
-		upstreamMap["store"] = false
-		// 该端点对请求体做字段名白名单校验，标准 Responses 的多数可选字段会被 400
-		// 拒绝。配置校验已保证 authType=chatgptOAuth 必然是 openai-responses 且
-		// baseUrl 固定为 codex 端点，故此处无需再判 format。
-		//
-		// 位置必须在两条构造路径（透传浅拷贝 / 跨格式转换）汇合之后，也在 ApplyExtraBody
-		// 之后：透传路径不经过 converter 的字段放行名单，客户端原始字段会原样进 body。
-		dropped, stripErr := converter.StripUnsupportedCodexResponsesFields(upstreamMap)
-		if stripErr != nil {
-			setAttemptBuildError(in.detail, stripErr)
-			return forwardAttemptOutcome{buildErr: stripErr.Error()}
+		if extra := cfg.GlobalUpstreamExtras.ForFormat(p.Format); extra != nil {
+			globalHeaders = extra.ActiveHeaders()
 		}
-		if len(dropped) > 0 {
-			attemptLog("  ChatGPT Codex 端点不接受 %s，已从上游请求体剔除", strings.Join(dropped, "、"))
+	}
+	upstreamMap := in.preparedBody
+	if upstreamMap == nil {
+		var buildErr error
+		upstreamMap, buildErr = buildUpstreamMap(in)
+		if buildErr != nil {
+			setAttemptBuildError(in.detail, buildErr)
+			return forwardAttemptOutcome{buildErr: buildErr.Error()}
 		}
 	}
 	upstreamBody, err := json.Marshal(upstreamMap)
@@ -2747,12 +2810,8 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 			accountID = p.PrimaryAccountID()
 			multiAccountOAuth = p.UsesAccountList() || len(p.BoundAccountIDs()) > 1
 		}
-		globalExtras = nil
 		globalHeaders = st.rerouteGlobalHeaders
 		globalUserAgent = st.rerouteGlobalUserAgent
-		if cfg != nil {
-			globalExtras = cfg.GlobalUpstreamExtras.ForFormat(p.Format)
-		}
 		upstreamStreaming = in.internal.Stream && !in.candidate.DisableStream
 	}
 	var client *http.Client

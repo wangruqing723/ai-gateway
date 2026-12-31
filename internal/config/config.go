@@ -43,6 +43,8 @@ const (
 	ContextWindowCeiling = 10_000_000
 	// DefaultContextSafetyMargin 是 contextSafetyMargin 未配置时的估算误差补偿。
 	DefaultContextSafetyMargin = 4096
+	TokenEstimatorHeuristic    = "heuristic"
+	TokenEstimatorO200K        = "o200k_base"
 	// MaxOutputTokensCeiling 是 maxTokens 配置项的上限。取值只为拦住手误多打几个 0：
 	// 真实上限由上游模型决定，网关无从得知，写超了由上游报错更准确。
 	MaxOutputTokensCeiling = 1_000_000
@@ -230,9 +232,13 @@ type Provider struct {
 	MaxTokens *int `yaml:"maxTokens,omitempty" json:"maxTokens,omitempty"`
 	// ContextWindow 是该 provider 的上下文窗口，nil 表示不启用窗口预算裁决。
 	ContextWindow *int `yaml:"contextWindow,omitempty" json:"contextWindow,omitempty"`
+	// TokenEstimator 仅在窗口生效时使用；空值继承，最终默认 heuristic。
+	TokenEstimator string `yaml:"tokenEstimator,omitempty" json:"tokenEstimator,omitempty"`
 	// MaxReasoningEffort 限制发往该 provider 的最高思考强度（minimal / low / medium / high / xhigh），
 	// 空值表示不限制。只向下裁剪，不向上提升；优先级 target > provider。
 	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
+	// StripEncryptedContent 仅在实际使用 Responses 协议时移除历史推理密文，默认关闭。
+	StripEncryptedContent bool `yaml:"stripEncryptedContent,omitempty" json:"stripEncryptedContent,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 合成单候选本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
 	// Redaction 是发往该 provider 时的脱敏策略绑定，nil 表示继承上层。
@@ -606,9 +612,13 @@ type Target struct {
 	MaxTokens *int `yaml:"maxTokens,omitempty" json:"maxTokens,omitempty"`
 	// ContextWindow 覆盖该目标的上下文窗口，nil 表示不覆盖。优先级 target > route > provider。
 	ContextWindow *int `yaml:"contextWindow,omitempty" json:"contextWindow,omitempty"`
+	// TokenEstimator 仅在窗口生效时使用；空值继承，最终默认 heuristic。
+	TokenEstimator string `yaml:"tokenEstimator,omitempty" json:"tokenEstimator,omitempty"`
 	// MaxReasoningEffort 覆盖该目标允许发往上游的最高思考强度（minimal / low / medium / high / xhigh），
 	// 空值继承 provider；只向下裁剪，优先级 target > provider。
 	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
+	// StripEncryptedContent 省略时继承 Provider；显式 false 保留历史推理密文。
+	StripEncryptedContent *bool `yaml:"stripEncryptedContent,omitempty" json:"stripEncryptedContent,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 覆盖本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
 	// Redaction 覆盖该目标的脱敏策略绑定，nil 表示继承 route / provider。
@@ -654,6 +664,8 @@ type Route struct {
 	MaxTokens *int `yaml:"maxTokens,omitempty" json:"maxTokens,omitempty"`
 	// ContextWindow 覆盖该路由的上下文窗口，nil 表示不覆盖。优先级 target > route > provider。
 	ContextWindow *int `yaml:"contextWindow,omitempty" json:"contextWindow,omitempty"`
+	// TokenEstimator 仅在窗口生效时使用；空值继承，最终默认 heuristic。
+	TokenEstimator string `yaml:"tokenEstimator,omitempty" json:"tokenEstimator,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 覆盖本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
 	// Redaction 覆盖该路由的脱敏策略绑定，nil 表示继承 provider。
@@ -1777,6 +1789,9 @@ func validateProvider(name string, p *Provider, validateLimits bool) error {
 	if err := validateContextWindow(fmt.Sprintf("providers.%s.contextWindow", name), p.ContextWindow); err != nil {
 		return err
 	}
+	if err := validateTokenEstimator(fmt.Sprintf("providers.%s.tokenEstimator", name), p.TokenEstimator); err != nil {
+		return err
+	}
 	if err := validateLocalRetry(fmt.Sprintf("providers.%s.localRetry", name), p.LocalRetry, false); err != nil {
 		return err
 	}
@@ -2132,6 +2147,9 @@ func validateRoute(c *Config, r *Route) error {
 	if err := validateContextWindow(fmt.Sprintf("route %q.contextWindow", r.Match), r.ContextWindow); err != nil {
 		return err
 	}
+	if err := validateTokenEstimator(fmt.Sprintf("route %q.tokenEstimator", r.Match), r.TokenEstimator); err != nil {
+		return err
+	}
 	if err := validateExtraBody(fmt.Sprintf("route %q.extraBody", r.Match), r.ExtraBody); err != nil {
 		return err
 	}
@@ -2274,6 +2292,9 @@ func validateRouteTargets(c *Config, r *Route) error {
 		if err := validateContextWindow(fmt.Sprintf("route %q.targets[%d].contextWindow", r.Match, i), t.ContextWindow); err != nil {
 			return err
 		}
+		if err := validateTokenEstimator(fmt.Sprintf("route %q.targets[%d].tokenEstimator", r.Match, i), t.TokenEstimator); err != nil {
+			return err
+		}
 		if err := validateMaxReasoningEffort(fmt.Sprintf("route %q.targets[%d].maxReasoningEffort", r.Match, i), t.MaxReasoningEffort); err != nil {
 			return err
 		}
@@ -2293,6 +2314,15 @@ func validateRouteTargets(c *Config, r *Route) error {
 		seen[key] = struct{}{}
 	}
 	return nil
+}
+
+func validateTokenEstimator(path, mode string) error {
+	switch mode {
+	case "", TokenEstimatorHeuristic, TokenEstimatorO200K:
+		return nil
+	default:
+		return fmt.Errorf("%s 只支持 heuristic 或 o200k_base", path)
+	}
 }
 
 func validateContextWindow(path string, window *int) error {

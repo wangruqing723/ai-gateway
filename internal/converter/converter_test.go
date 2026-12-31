@@ -1547,6 +1547,40 @@ func TestLimitMaxTokensClampsOnlyWhenBudgetRequiresIt(t *testing.T) {
 	}
 }
 
+func TestStripResponsesEncryptedContent(t *testing.T) {
+	input := []any{
+		map[string]any{"type": "reasoning", "id": "rs_1", "summary": []any{"summary"}, "encrypted_content": "cipher"},
+		map[string]any{"type": "reasoning", "encrypted_content": nil},
+		map[string]any{"type": "reasoning", "id": "rs_2"},
+		map[string]any{"type": "compaction", "encrypted_content": "keep"},
+		map[string]any{"type": "function_call_output", "call_id": "call", "output": "encrypted_content"},
+		"plain", nil,
+	}
+	original := map[string]any{
+		"input": input, "include": []any{"reasoning.encrypted_content"},
+		"reasoning": map[string]any{"effort": "xhigh", "summary": "auto"},
+	}
+	before, _ := json.Marshal(original)
+	body := shallowCopyMap(original)
+	StripResponsesEncryptedContent(body)
+	StripResponsesEncryptedContent(body)
+	after, _ := json.Marshal(original)
+	if string(before) != string(after) {
+		t.Fatal("过滤不能修改共享的历史输入")
+	}
+	want := shallowCopyMap(original)
+	want["input"] = append([]any{
+		map[string]any{"type": "reasoning", "id": "rs_1", "summary": []any{"summary"}},
+		map[string]any{"type": "reasoning"},
+	}, input[2:]...)
+	requireJSONEqual(t, want, body)
+	for _, in := range []any{nil, "hello", []any{}} {
+		body := map[string]any{"input": in}
+		StripResponsesEncryptedContent(body)
+		requireJSONEqual(t, in, body["input"])
+	}
+}
+
 // TestStripUnsupportedCodexResponsesFields 覆盖 ChatGPT Codex 端点的字段裁剪：
 // 静默档按名单顺序删除并返回名称，会话状态档返回错误且不删任何字段。
 func TestStripUnsupportedCodexResponsesFields(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -1606,6 +1607,29 @@ var codexResponsesSilentlyDropped = []string{
 // 按本文件既有口径（宁可返回 conversion_error，也不静默丢掉会改变会话状态的字段）拒绝。
 var codexResponsesRejected = []string{
 	"previous_response_id", "conversation", "prompt",
+}
+
+// StripResponsesEncryptedContent 仅去掉历史推理项的密文，不改变本轮 reasoning 和 include。
+// 透传请求与后续候选共享 input；只在首次命中时复制数组，并单独复制要修改的项。
+func StripResponsesEncryptedContent(body map[string]any) {
+	items, _ := body["input"].([]any)
+	var updated []any
+	for i, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok || item["type"] != "reasoning" {
+			continue
+		}
+		if _, exists := item["encrypted_content"]; !exists {
+			continue
+		}
+		if updated == nil {
+			updated = slices.Clone(items)
+			body["input"] = updated
+		}
+		clone := shallowCopyMap(item)
+		delete(clone, "encrypted_content")
+		updated[i] = clone
+	}
 }
 
 // StripUnsupportedCodexResponsesFields 将字符串 input 展开为 ChatGPT Codex 所需的消息数组，

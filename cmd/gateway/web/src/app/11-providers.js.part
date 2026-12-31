@@ -1730,7 +1730,9 @@
                         maxQueueWait: 30000,
                         maxTokens: null,
                         contextWindow: null,
+                        tokenEstimator: '',
                         maxReasoningEffort: '',
+                        stripEncryptedContent: false,
                         localRetry: { maxRetries: null, intervalMs: null },
                         // 脱敏绑定表单默认继承上层。
                         redaction: { mode: '', policy: '' },
@@ -1790,7 +1792,9 @@
                         maxQueueWait: p.maxQueueWait,
                         maxTokens: p.maxTokens ?? null,
                         contextWindow: p.contextWindow ?? null,
+                        tokenEstimator: p.tokenEstimator || '',
                         maxReasoningEffort: p.maxReasoningEffort || '',
+                        stripEncryptedContent: p.stripEncryptedContent === true,
                         localRetry: this.localRetryForm(p.localRetry),
                         redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
@@ -1838,7 +1842,9 @@
                         maxQueueWait: p.maxQueueWait,
                         maxTokens: p.maxTokens ?? null,
                         contextWindow: p.contextWindow ?? null,
+                        tokenEstimator: p.tokenEstimator || '',
                         maxReasoningEffort: p.maxReasoningEffort || '',
+                        stripEncryptedContent: p.stripEncryptedContent === true,
                         localRetry: this.localRetryForm(p.localRetry),
                         redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
@@ -1953,8 +1959,10 @@
                         maxTokens: this.numOrNull(this.providerForm.maxTokens),
                         // 留空发送 null：contextWindow 为 nil 时完全不启用窗口预算裁决。
                         contextWindow: this.numOrNull(this.providerForm.contextWindow),
+                        tokenEstimator: this.providerForm.tokenEstimator || undefined,
                         // 留空发 undefined：不限制思考强度。
                         maxReasoningEffort: this.providerForm.maxReasoningEffort || undefined,
+                        stripEncryptedContent: this.providerForm.stripEncryptedContent || undefined,
                         // 两项皆空时整体省略；单项为空保留 null 以继续继承下层配置。
                         localRetry: this.localRetryPayload(this.providerForm.localRetry),
                         redaction: this.redactionBindingPayload(this.providerForm.redaction),
@@ -2281,7 +2289,9 @@
                     let n = 0;
                     if (this.numOrNull(f.maxTokens) !== null) n++;
                     if (this.numOrNull(f.contextWindow) !== null) n++;
+                    if (f.tokenEstimator) n++;
                     if (f.maxReasoningEffort) n++;
+                    if (f.stripEncryptedContent) n++;
                     if (this.localRetryHasValue(f.localRetry)) n++;
                     if (f.oneMContext) n++;
                     if ((f.userAgent || '').trim()) n++;

@@ -598,6 +598,72 @@ test('合并工具增量界面绑定双入口开关、anthropic 限定禁用状�
     assert.ok(template.includes('id="candidate-popover-merge-tool-additions"'));
 });
 
+test('历史推理密文开关：提供商默认关闭，修改、复制、保存和预览保持一致', async () => {
+    const app = createApp();
+    app.openProviderDrawer = () => {};
+    app.config = app.normalizeConfig({ providers: { p: { baseUrl: 'https://example.invalid', format: 'anthropic' } } });
+    app.addProvider();
+    assert.equal(app.providerForm.stripEncryptedContent, false);
+    assert.equal(app.configPayload().providers.p.stripEncryptedContent, undefined);
+    await app.editProvider('p');
+    const before = app.providerAdvancedCount();
+    app.providerForm.stripEncryptedContent = true;
+    assert.equal(app.providerAdvancedCount(), before + 1);
+    await app.saveProvider();
+    assert.equal(app.configPayload().providers.p.stripEncryptedContent, true);
+    assert.match(app.providersYaml(), /stripEncryptedContent: true/);
+    app.duplicateProvider('p');
+    assert.equal(app.providerForm.stripEncryptedContent, true);
+    await app.editProvider('p');
+    assert.equal(app.providerForm.stripEncryptedContent, true);
+    app.providerForm.stripEncryptedContent = false;
+    await app.saveProvider();
+    assert.doesNotMatch(app.providersYaml(), /stripEncryptedContent/);
+    assert.equal(app.configPayload().providers.p.stripEncryptedContent, undefined);
+    assert.match(template, /type="checkbox" x-model="providerForm.stripEncryptedContent"/);
+});
+
+test('历史推理密文开关：候选区分继承和显式关闭，单候选与快捷编辑往返不丢值', async () => {
+    await withCandidatePopover(async (app) => {
+        app.config = app.normalizeConfig({
+            providers: { p: { format: 'openai-responses', stripEncryptedContent: true } },
+            routes: [{ match: '*', targets: [{ provider: 'p', model: 'm', stripEncryptedContent: false }] }]
+        });
+        app.editRoute(0);
+        const target = app.routeForm.targets[0];
+        assert.equal(target.stripEncryptedContent, false);
+        assert.equal(app.stripEncryptedContentInheritedLabel(target), '继承提供商（开启）');
+        assert.equal(app.targetLimitCount(0), 1);
+        await app.saveRoute();
+        assert.equal(app.configPayload().routes[0].targets[0].stripEncryptedContent, false);
+        assert.match(app.routesYaml(), /stripEncryptedContent: false/);
+        app.editRoute(0);
+        app.setTargetStripEncryptedContent(app.routeForm.targets[0], '');
+        await app.saveRoute();
+        assert.equal(app.config.routes[0].targets, undefined);
+        assert.doesNotMatch(app.routesYaml(), /stripEncryptedContent/);
+
+        app.openCandidatePopover(0, 0);
+        assert.equal(app.candidatePopover.stripEncryptedContent, null);
+        app.setTargetStripEncryptedContent(app.candidatePopover, 'false');
+        assert.equal(app.candidatePopoverDirty(), true);
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].stripEncryptedContent, false);
+        assert.match(app.routeListTargetOverrideTitle(app.config.routes[0], 0), /移除历史推理密文: 关闭/);
+        app.openCandidatePopover(0, 0);
+        app.setTargetStripEncryptedContent(app.candidatePopover, 'true');
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].stripEncryptedContent, true);
+        app.openCandidatePopover(0, 0);
+        app.setTargetStripEncryptedContent(app.candidatePopover, '');
+        await app.commitCandidatePopover();
+        assert.equal(app.config.routes[0].targets[0].stripEncryptedContent, undefined);
+    });
+    for (const model of ['target', 'candidatePopover']) {
+        assert.ok(template.includes(`@change="setTargetStripEncryptedContent(${model}, $event.target.value)"`));
+    }
+});
+
 test('思考强度上限在 Provider 与 Target 上规范化、预览、保存与快捷编辑均生效', async () => {
     await withCandidatePopover(async (app) => {
         app.config = app.normalizeConfig({
@@ -732,3 +798,46 @@ test('切换候选协议隔离在途结果、加载与错误状态', async () =>
     pending[0].resolve({models: ['old'], message: '旧错误'}); await old;
     assert.deepEqual(app.modelPicker.models, ['new']);
  });
+
+test('窗口计数：三层覆盖、停用候选、单目标折叠和 YAML 往返', async () => {
+    const app = createApp();
+    app.openProviderDrawer = () => {};
+    app.config = app.normalizeConfig({
+        providers: { p: { baseUrl: 'https://example.invalid', format: 'openai-responses', tokenEstimator: 'heuristic' } },
+        routes: [{ match: 'm*', tokenEstimator: 'heuristic', targets: [
+            { provider: 'p', model: 'm', enabled: false, contextWindow: 256000, tokenEstimator: 'o200k_base' },
+            { provider: 'p', model: 'other' }
+        ] }]
+    });
+    await app.editProvider('p');
+    assert.equal(app.providerForm.tokenEstimator, 'heuristic');
+    app.providerForm.tokenEstimator = 'o200k_base';
+    await app.saveProvider();
+    assert.equal(app.configPayload().providers.p.tokenEstimator, 'o200k_base');
+    assert.match(app.providersYaml(), /tokenEstimator: o200k_base/);
+    app.editRoute(0);
+    assert.equal(app.routeForm.tokenEstimator, 'heuristic');
+    assert.equal(app.routeForm.targets[0].tokenEstimator, 'o200k_base');
+    assert.equal(app.routeForm.targets[1].tokenEstimator, '');
+    await app.saveRoute();
+    const saved = app.configPayload().routes[0];
+    assert.equal(saved.tokenEstimator, 'heuristic');
+    assert.equal(saved.targets[0].enabled, false);
+    assert.equal(saved.targets[0].contextWindow, 256000);
+    assert.equal(saved.targets[0].tokenEstimator, 'o200k_base');
+    assert.equal(saved.targets[1].tokenEstimator, undefined);
+    assert.match(app.routesYaml(), /tokenEstimator: o200k_base/);
+    app.editRoute(0);
+    app.routeForm.targets[0].enabled = true;
+    app.routeForm.targets.pop();
+    await app.saveRoute();
+    assert.equal(app.config.routes[0].targets[0].tokenEstimator, 'o200k_base');
+    assert.equal(app.config.routes[0].tokenEstimator, 'heuristic');
+    app.editRoute(0);
+    app.routeForm.targets[0].tokenEstimator = '';
+    await app.saveRoute();
+    assert.equal(app.config.routes[0].targets, undefined);
+    for (const field of ['providerForm', 'routeForm', 'target']) {
+        assert.ok(template.includes(`x-model="${field}.tokenEstimator"`));
+    }
+});

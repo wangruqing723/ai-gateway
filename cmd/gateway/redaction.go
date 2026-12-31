@@ -809,6 +809,9 @@ func (s *server) buildRerouteUpstreamBody(in *forwardAttemptInput, st *candidate
 	if cand.MaxReasoningEffort != "" {
 		converter.ClampReasoningEffort(upstreamMap, p.Format, cand.MaxReasoningEffort)
 	}
+	if cand.StripEncryptedContent {
+		converter.StripResponsesEncryptedContent(upstreamMap)
+	}
 	if cand.DisableStream && p.Format != "gemini" {
 		upstreamMap["stream"] = false
 		delete(upstreamMap, "stream_options")

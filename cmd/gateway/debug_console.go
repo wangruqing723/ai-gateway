@@ -22,7 +22,6 @@ import (
 	"ai-gateway/internal/metrics"
 	"ai-gateway/internal/proxy"
 	"ai-gateway/internal/router"
-	"ai-gateway/internal/tokenest"
 )
 
 const (
@@ -754,20 +753,25 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 	}
 	disableGenerationTimeout := candidate.TimeoutMode == config.TimeoutModeClient
 	chainRemaining := time.Duration(requestChainBudgetMsForMode(cfg, internal.Stream, disableGenerationTimeout)) * time.Millisecond
-	var contextBudget int
-	if candidate.ContextWindow != nil {
-		estimated := tokenest.Estimate(internal.System, internal.Messages, internal.Tools)
-		reqLog.EstimatedInputTokens = estimated
-		budget, fits := resolveContextBudget(candidate.ContextWindow, estimated, cfg.SafetyMargin())
-		if !fits {
-			message := contextWindowExceededMessage([]router.Candidate{candidate}, estimated, cfg.SafetyMargin())
-			reqLog.ErrorSource = "gateway"
-			reqLog.ErrorCategory = "context_window_exceeded"
-			reqLog.Error = message
-			writeJSONError(w, http.StatusRequestEntityTooLarge, "context_window_exceeded", message)
-			return
-		}
-		contextBudget = budget
+	var estimator requestEstimator
+	plan, err := estimator.plan(r.Context(), forwardAttemptInput{
+		cfg: cfg, reqID: reqID, clientFormat: request.ClientFormat, internal: internal, rawBody: request.Body, candidate: candidate,
+		debugReasoningEffort: request.ReasoningEffort, diagnostic: true,
+	})
+	if err != nil {
+		reqLog.ErrorSource = "gateway"
+		reqLog.ErrorCategory = "conversion_error"
+		reqLog.Error = err.Error()
+		writeJSONError(w, http.StatusBadRequest, reqLog.ErrorCategory, reqLog.Error)
+		return
+	}
+	reqLog.EstimatedInputTokens = plan.input
+	if plan.exceeded {
+		reqLog.ErrorSource = "gateway"
+		reqLog.ErrorCategory = "context_window_exceeded"
+		reqLog.Error = plan.message(candidate, cfg.SafetyMargin())
+		writeJSONError(w, http.StatusRequestEntityTooLarge, reqLog.ErrorCategory, reqLog.Error)
+		return
 	}
 
 	redactionState := &candidateRedactionState{}
@@ -927,7 +931,8 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 			allowAccountSwitch:       allowAccountSwitch,
 			chainBudgetMs:            int(chainRemaining / time.Millisecond),
 			disableGenerationTimeout: disableGenerationTimeout,
-			contextBudget:            contextBudget,
+			contextBudget:            plan.budget,
+			preparedBody:             plan.body,
 			attemptNo:                1,
 			httpAttemptNo:            requestCount + 1,
 			allowFailoverTransfer:    false,

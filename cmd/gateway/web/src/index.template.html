@@ -544,6 +544,9 @@
                                                                 <span x-show="target.mergeToolAdditions === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="将消息内 tool_addition 合并激活到顶层 tools 并移除对应块">合并工具</span>
+                                                                <span x-show="targetFormatInfo(target).effective === 'openai-responses' && (target.stripEncryptedContent ?? config.providers[target.provider]?.stripEncryptedContent) && !isInlineModel(index, ti)" x-cloak
+                                                                      class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
+                                                                      title="仅移除历史推理项的 encrypted_content">移除推理密文</span>
                                                                 <span x-show="target.maxReasoningEffort && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-muted"
                                                                       :title="'思考强度上限：' + target.maxReasoningEffort + '（仅向下裁剪）'"
@@ -4523,6 +4526,15 @@
                                         <span class="field-unit">tokens</span>
                                     </div>
                                 </label>
+                                <label class="block sm:col-span-2">
+                                    <span class="mb-1.5 block text-xs font-bold text-muted">输入 token 计数方式</span>
+                                    <select autocomplete="off" x-model="providerForm.tokenEstimator" class="field">
+                                        <option value="">默认（字符估算）</option>
+                                        <option value="heuristic">字符估算（heuristic）</option>
+                                        <option value="o200k_base">离线分词（o200k_base）</option>
+                                    </select>
+                                    <span class="mt-1 block text-xs text-muted">仅在上下文窗口生效时计数。离线分词包含工具参数和返回内容，不会上传数据。</span>
+                                </label>
                             </div>
                             <label class="mt-4 block">
                                 <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
@@ -4541,6 +4553,14 @@
                                     <option value="xhigh">xhigh</option>
                                 </select>
                             </label>
+                            <div class="mt-4">
+                                <label class="flex items-center gap-2 text-xs font-bold text-muted">
+                                    <input type="checkbox" x-model="providerForm.stripEncryptedContent" :disabled="loading"
+                                           aria-describedby="provider-strip-encrypted-content-help">
+                                    <span>移除历史推理密文（Responses）</span>
+                                </label>
+                                <p id="provider-strip-encrypted-content-help" class="mt-1 text-xs leading-relaxed text-muted">仅在上游使用 OpenAI Responses 时移除历史推理项的 encrypted_content，保留摘要和本轮推理设置。候选可单独覆盖。</p>
+                            </div>
                             <label class="mt-4 block">
                                 <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
                                     <span>[1m] 标记转发</span>
@@ -4756,7 +4776,7 @@
                             :class="routeModalTab === 'limitsBody' ? 'bg-cyan2/[.14] text-cyan shadow-sm' : 'text-muted hover:bg-white/[.05] hover:text-text'"
                             class="flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition">
                         <span>上限与请求体</span>
-                        <span x-show="routeForm.maxTokens !== null || routeForm.contextWindow !== null || (routeForm.extraBody || []).length" x-cloak
+                        <span x-show="routeForm.maxTokens !== null || routeForm.contextWindow !== null || routeForm.tokenEstimator || (routeForm.extraBody || []).length" x-cloak
                               class="h-2 w-2 shrink-0 rounded-full bg-cyan2" aria-label="已配置"></span>
                     </button>
                 </nav>
@@ -4962,6 +4982,8 @@
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
                                         <p x-show="target.mergeToolAdditions === true" x-cloak><span class="tag bg-white/[.05] text-muted">合并工具</span> 将消息内 tool_addition 合并进顶层 tools 并移除对应块</p>
+                                        <p x-show="targetFormatInfo(target).effective === 'openai-responses' && target.stripEncryptedContent != null" x-cloak
+                                           x-text="target.stripEncryptedContent ? '移除历史推理密文' : '保留历史推理密文'"></p>
                                         <p x-show="target.maxReasoningEffort" x-cloak><span class="tag bg-white/[.05] font-mono text-muted" x-text="'≤' + target.maxReasoningEffort"></span> 思考强度上限（仅向下裁剪）</p>
                                         <p x-show="target.redaction?.mode" x-cloak>
                                             脱敏：<span class="text-cyan" x-text="redactionBindingSummary(target.redaction)"></span>
@@ -5039,6 +5061,17 @@
                                             <p :id="'route-target-merge-tool-additions-help-' + ti" class="mt-1 text-xs text-muted"
                                                x-text="targetFormatInfo(target).effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
                                         </div>
+                                        <div class="mb-3" x-show="targetFormatInfo(target).effective === 'openai-responses' || target.stripEncryptedContent != null" x-cloak>
+                                            <label :for="'route-target-strip-encrypted-content-' + ti" class="mb-1 block text-xs text-muted">移除历史推理密文（Responses）</label>
+                                            <select autocomplete="off" :id="'route-target-strip-encrypted-content-' + ti" class="field py-1 text-xs"
+                                                    :value="String(target.stripEncryptedContent ?? '')" :disabled="loading"
+                                                    @change="setTargetStripEncryptedContent(target, $event.target.value)">
+                                                <option value="" x-text="stripEncryptedContentInheritedLabel(target)"></option>
+                                                <option value="true">开启（移除密文）</option>
+                                                <option value="false">关闭（保留密文）</option>
+                                            </select>
+                                            <p class="mt-1 text-xs text-muted">仅对 Responses 生效，保留推理摘要和本轮推理设置。</p>
+                                        </div>
                                         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                             <label :for="'route-target-timeout-mode-' + ti" class="block">
                                                 <span class="mb-1 block text-xs text-muted">超时模式</span>
@@ -5072,7 +5105,16 @@
                                             <label :for="'route-target-context-window-' + ti" class="block">
                                                 <span class="mb-1 block text-xs text-muted">上下文窗口 tokens</span>
                                                 <input autocomplete="off" :id="'route-target-context-window-' + ti" type="number" min="1" max="10000000" x-model.number="target.contextWindow"
-                                                       placeholder="留空不启用预算" class="field py-1 text-xs">
+                                                       placeholder="留空继承路由或提供商" class="field py-1 text-xs">
+                                            </label>
+                                            <label class="block sm:col-span-2">
+                                                <span class="mb-1 block text-xs text-muted">输入 token 计数方式</span>
+                                                <select autocomplete="off" :id="'route-target-token-estimator-' + ti" x-model="target.tokenEstimator" class="field py-1 text-xs">
+                                                    <option value="">继承路由或提供商</option>
+                                                    <option value="heuristic">字符估算（heuristic）</option>
+                                                    <option value="o200k_base">离线分词（o200k_base）</option>
+                                                </select>
+                                                <span class="mt-1 block text-xs text-muted">仅在上下文窗口生效时计数。离线分词包含工具参数和返回内容，不会上传数据。</span>
                                             </label>
                                             <label :for="'route-target-max-reasoning-effort-' + ti" class="block sm:col-span-2">
                                                 <span class="mb-1 block text-xs text-muted">思考强度上限</span>
@@ -5319,9 +5361,18 @@
                                 <label class="block">
                                     <span class="mb-1.5 block text-xs font-bold text-muted">上下文窗口</span>
                                     <div class="field-unit-wrap field-unit-wide">
-                                        <input autocomplete="off" type="number" min="1" max="10000000" x-model.number="routeForm.contextWindow" placeholder="留空不启用" class="field">
+                                        <input autocomplete="off" type="number" min="1" max="10000000" x-model.number="routeForm.contextWindow" placeholder="留空继承提供商" class="field">
                                         <span class="field-unit">tokens</span>
                                     </div>
+                                </label>
+                                <label class="block sm:col-span-2">
+                                    <span class="mb-1.5 block text-xs font-bold text-muted">输入 token 计数方式</span>
+                                    <select autocomplete="off" x-model="routeForm.tokenEstimator" class="field">
+                                        <option value="">继承提供商</option>
+                                        <option value="heuristic">字符估算（heuristic）</option>
+                                        <option value="o200k_base">离线分词（o200k_base）</option>
+                                    </select>
+                                    <span class="mt-1 block text-xs text-muted">仅在上下文窗口生效时计数。离线分词包含工具参数和返回内容，不会上传数据。</span>
                                 </label>
                             </div>
                         </section>
@@ -6271,6 +6322,17 @@
                 </label>
                 <p id="candidate-popover-merge-tool-additions-help" class="mt-1 text-xs leading-relaxed text-muted"
                    x-text="candidatePopoverFormatInfo().effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
+            </div>
+
+            <div x-show="candidatePopoverFormatInfo().effective === 'openai-responses' || candidatePopover.stripEncryptedContent != null" x-cloak>
+                <label for="candidate-popover-strip-encrypted-content" class="mb-1 block text-xs font-semibold text-muted">移除历史推理密文（Responses）</label>
+                <select id="candidate-popover-strip-encrypted-content" autocomplete="off" class="field py-1.5 text-xs"
+                        :value="String(candidatePopover.stripEncryptedContent ?? '')" :disabled="loading"
+                        @change="setTargetStripEncryptedContent(candidatePopover, $event.target.value)">
+                    <option value="" x-text="stripEncryptedContentInheritedLabel(candidatePopover)"></option>
+                    <option value="true">开启（移除密文）</option>
+                    <option value="false">关闭（保留密文）</option>
+                </select>
             </div>
 
             <div>

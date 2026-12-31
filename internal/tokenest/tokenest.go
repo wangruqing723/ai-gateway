@@ -1,4 +1,4 @@
-// Package tokenest 使用零依赖的字符启发式估算请求输入 token 数。
+// Package tokenest 提供字符启发式估算和可选的离线分词，用于上下文预算裁决。
 package tokenest
 
 import (

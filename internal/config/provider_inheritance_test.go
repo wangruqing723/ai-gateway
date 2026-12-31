@@ -201,6 +201,36 @@ func TestTargetMergeToolAdditionsValidationAndTransfer(t *testing.T) {
 	}
 }
 
+func TestStripEncryptedContentTransfer(t *testing.T) {
+	cfg := transferTestConfig(t)
+	cfg.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", Format: "openai-responses"}}}}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil || strings.Contains(string(raw), "stripEncryptedContent") {
+		t.Fatalf("默认值不应写入 YAML: %v", err)
+	}
+	cfg.Providers["primary"].StripEncryptedContent = true
+	cfg.Routes[0].Targets[0].StripEncryptedContent = boolPtr(false)
+	raw, err = yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := DecodeAndValidate(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, err := ExportTransfer(loaded, TransferExportRequest{Scope: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanTransfer(transferTestConfig(t), exported, TransferOptions{Mode: "replace"}, nil)
+	if err != nil || !plan.CanApply {
+		t.Fatalf("迁移失败: %v", err)
+	}
+	if !plan.Config.Providers["primary"].StripEncryptedContent || BoolOr(plan.Config.Routes[0].Targets[0].StripEncryptedContent, true) {
+		t.Fatal("Provider 开启和候选显式关闭应在配置往返后保留")
+	}
+}
+
 func TestMaxReasoningEffortValidationAndTransfer(t *testing.T) {
 	// 1. 留空不物化进 YAML
 	cfg := transferTestConfig(t)
@@ -258,6 +288,32 @@ func TestMaxReasoningEffortValidationAndTransfer(t *testing.T) {
 			t.Fatal(err)
 		} else if _, err := DecodeAndValidate(data); err == nil || !strings.Contains(err.Error(), "maxReasoningEffort") {
 			t.Fatalf("Target maxReasoningEffort=%q 应报错，实际: %v", bad, err)
+		}
+	}
+}
+
+func TestTokenEstimatorValidationAndTransfer(t *testing.T) {
+	cfg := transferTestConfig(t)
+	cfg.Providers["primary"].TokenEstimator = TokenEstimatorO200K
+	cfg.Routes = []Route{{Match: "*", TokenEstimator: TokenEstimatorHeuristic, Targets: []Target{{Provider: "primary", Model: "m", TokenEstimator: TokenEstimatorO200K}}}}
+	data, err := ExportTransfer(cfg, TransferExportRequest{Scope: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanTransfer(transferTestConfig(t), data, TransferOptions{Mode: "replace"}, nil)
+	if err != nil || !plan.CanApply || plan.Config.Providers["primary"].TokenEstimator != TokenEstimatorO200K || plan.Config.Routes[0].TokenEstimator != TokenEstimatorHeuristic || plan.Config.Routes[0].Targets[0].TokenEstimator != TokenEstimatorO200K {
+		t.Fatalf("计数配置迁移失败: %v", err)
+	}
+	for _, v := range []*string{&cfg.Providers["primary"].TokenEstimator, &cfg.Routes[0].TokenEstimator, &cfg.Routes[0].Targets[0].TokenEstimator} {
+		orig := *v
+		*v = "other"
+		b, err := yaml.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*v = orig
+		if _, err := DecodeAndValidate(b); err == nil || !strings.Contains(err.Error(), "tokenEstimator") {
+			t.Fatalf("未拒绝无效计数方式: %v", err)
 		}
 	}
 }

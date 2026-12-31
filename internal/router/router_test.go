@@ -481,6 +481,30 @@ func TestMatchRouteMergeToolAdditions(t *testing.T) {
 	}
 }
 
+func TestMatchRouteStripEncryptedContent(t *testing.T) {
+	cfg := baseConfig()
+	on, off := true, false
+	cfg.Providers["alpha"].StripEncryptedContent = true // 默认协议为 anthropic
+	cfg.Providers["beta"].Format = "openai-responses"
+	cfg.Routes = []config.Route{{Match: "*", Targets: []config.Target{
+		{Provider: "alpha", Model: "a", Format: "openai-responses"},
+		{Provider: "alpha", Model: "b", Format: "openai-responses", StripEncryptedContent: &off},
+		{Provider: "alpha", Model: "c", StripEncryptedContent: &on},
+		{Provider: "beta", Model: "d"},
+		{Provider: "beta", Model: "e", StripEncryptedContent: &on},
+	}}}
+	candidates := MatchRoute("client", cfg).Candidates
+	for i, want := range []bool{true, false, false, false, true} {
+		if candidates[i].StripEncryptedContent != want {
+			t.Errorf("候选 %d 的历史推理密文过滤应为 %v", i, want)
+		}
+	}
+	p := config.ProviderWithFormat(cfg.Providers["alpha"], "openai-responses")
+	if !CandidateForProvider(p, "m").StripEncryptedContent || CandidateForProvider(cfg.Providers["alpha"], "m").StripEncryptedContent {
+		t.Fatal("隔离调试应按最终上游协议判断是否启用")
+	}
+}
+
 func TestMatchRouteMaxReasoningEffortPriority(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Providers["alpha"].MaxReasoningEffort = "high"
@@ -914,5 +938,26 @@ func TestMatchRouteEnabledVisionProviderNotFlagged(t *testing.T) {
 	}
 	if m.VisionProvider == nil {
 		t.Fatal("VisionProvider 应非 nil")
+	}
+}
+
+func TestTokenEstimatorInheritance(t *testing.T) {
+	cfg := baseConfig()
+	p := cfg.Providers["alpha"]
+	if CandidateForProvider(p, "m").TokenEstimator != config.TokenEstimatorHeuristic {
+		t.Fatal("默认应为字符估算")
+	}
+	p.TokenEstimator = config.TokenEstimatorO200K
+	if CandidateForProvider(p, "m").TokenEstimator != config.TokenEstimatorO200K {
+		t.Fatal("隔离调试未使用提供商设置")
+	}
+	window := 256000
+	cfg.Routes = []config.Route{{Match: "*", TokenEstimator: config.TokenEstimatorHeuristic, Targets: []config.Target{
+		{Provider: "alpha", Model: "a", ContextWindow: &window},
+		{Provider: "alpha", Model: "b", ContextWindow: &window, TokenEstimator: config.TokenEstimatorO200K},
+	}}}
+	m := MatchRoute("m[1M]", cfg)
+	if a, b := m.Candidates[0], m.Candidates[1]; a.TokenEstimator != config.TokenEstimatorHeuristic || *a.ContextWindow != OneMContextWindow || b.TokenEstimator != config.TokenEstimatorO200K || *b.ContextWindow != window {
+		t.Fatal("窗口或计数模式覆盖不正确")
 	}
 }

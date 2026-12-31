@@ -292,7 +292,7 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         providers: {
             primary: {
                 baseUrl: 'http://fixture.invalid', apiKey: 'fixture-only', format: 'anthropic',
-                maxConcurrent: 5, maxQueueWait: 30000,
+                maxConcurrent: 5, maxQueueWait: 30000, stripEncryptedContent: true,
                 localRetry: { maxRetries: 4, intervalMs: 1200 }
             }
         },
@@ -584,6 +584,17 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         assert.equal(await visible('[data-testid="route-target-local-retries-0"]'), true, '候选切回有限模式恢复次数控件');
         assert.equal(await controlValue('[data-testid="route-target-local-retries-0"]'), '2', '候选切回有限模式恢复原次数');
 
+        const stripSelector = '#route-target-strip-encrypted-content-0';
+        assert.equal(await visible(stripSelector), false, 'Anthropic 候选不展示 Responses 专属项');
+        await click('#route-target-limits-0 input[type="radio"][value="openai-responses"]');
+        await waitForVisibility(stripSelector, true, '覆盖协议后可配置历史推理密文');
+        assert.equal(await evaluate(`document.querySelector('${stripSelector}').selectedOptions[0].textContent`), '继承提供商（开启）');
+        await setValue(stripSelector, 'false');
+        await setValue('#route-target-token-estimator-0', 'o200k_base');
+        await setValue('#route-target-context-window-0', '256000');
+        await flushAlpine();
+        assert.equal(await controlValue(stripSelector), 'false');
+
         await click('[data-testid="route-target-add"]');
         await waitFor(`Boolean(document.querySelector('[data-testid="route-target-model-1"]'))`, '第二个候选 DOM 已挂载');
         await setValue('[data-testid="route-target-model-1"]', 'fixture-second-model');
@@ -614,6 +625,12 @@ test('Chrome CDP route editor applies timeout/retry modes and validates the save
         assert.equal(savedRoute.localRetry.maxRetries, 4, '持续模式仍保留 route maxRetries');
         assert.equal(savedRoute.localRetry.intervalMs, 0, '路由显式 0 间隔保留，允许候选覆盖');
         assert.equal(savedRoute.targets.length, 2);
+        assert.equal(savedPayloads[0].providers.primary.stripEncryptedContent, true);
+        assert.equal(savedRoute.targets[0].tokenEstimator, 'o200k_base');
+        assert.equal(savedRoute.targets[0].contextWindow, 256000);
+        assert.equal(savedRoute.targets[1].tokenEstimator, undefined);
+        assert.equal(savedRoute.targets[0].stripEncryptedContent, false, '显式关闭覆盖即使提供商开启也须保留');
+        assert.equal(savedRoute.targets[1].stripEncryptedContent, undefined, '继承时不写入覆盖');
         assert.equal(savedRoute.targets[0].enabled, false, '候选停用时保存重试与超时覆盖');
         assert.equal(savedRoute.targets[1].enabled, undefined, '启用的候选省略开关');
         assert.equal(savedRoute.targets[0].timeoutMode, 'global', '候选显式恢复 global');
