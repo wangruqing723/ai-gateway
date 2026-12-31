@@ -1,5 +1,12 @@
                 normalizeConfig(data) {
                     const pick = (obj, lower, upper) => obj?.[lower] ?? obj?.[upper];
+                    // 同层优先读取新策略，旧开关显式 false 与候选未设置不能合并。
+                    const encryptedPolicy = (src) => {
+                        const policy = pick(src, 'encryptedContentPolicy', 'EncryptedContentPolicy');
+                        if (policy) return policy;
+                        const legacy = pick(src, 'stripEncryptedContent', 'StripEncryptedContent');
+                        return typeof legacy === 'boolean' ? (legacy ? 'strip' : 'preserve') : '';
+                    };
                     const rawProviders = pick(data, 'providers', 'Providers') || {};
                     const providers = {};
                     Object.entries(rawProviders).forEach(([name, p]) => {
@@ -41,7 +48,7 @@
                             contextWindow: pick(p, 'contextWindow', 'ContextWindow') ?? null,
                             tokenEstimator: pick(p, 'tokenEstimator', 'TokenEstimator') || '',
                             maxReasoningEffort: pick(p, 'maxReasoningEffort', 'MaxReasoningEffort') || '',
-                            stripEncryptedContent: pick(p, 'stripEncryptedContent', 'StripEncryptedContent') === true,
+                            encryptedContentPolicy: encryptedPolicy(p) || 'preserve',
                             // localRetry 逐字段保留 null 与显式 0；空对象归一为 undefined，保存时整体省略。
                             localRetry: this.normalizeLocalRetry(pick(p, 'localRetry', 'LocalRetry')),
                             // userAgent 必须读出来，理由同下面 route.strategy 那条：
@@ -116,8 +123,8 @@
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
                                 if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
                                 if (pick(t, 'mergeToolAdditions', 'MergeToolAdditions') === true) tgt.mergeToolAdditions = true;
-                                const strip = pick(t, 'stripEncryptedContent', 'StripEncryptedContent');
-                                if (typeof strip === 'boolean') tgt.stripEncryptedContent = strip;
+                                const policy = encryptedPolicy(t);
+                                if (policy) tgt.encryptedContentPolicy = policy;
                                 const targetMaxEffort = pick(t, 'maxReasoningEffort', 'MaxReasoningEffort');
                                 if (targetMaxEffort) tgt.maxReasoningEffort = targetMaxEffort;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');

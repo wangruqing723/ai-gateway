@@ -4551,12 +4551,14 @@
                                 </select>
                             </label>
                             <div class="mt-4">
-                                <label class="flex items-center gap-2 text-xs font-bold text-muted">
-                                    <input type="checkbox" x-model="providerForm.stripEncryptedContent" :disabled="loading"
-                                           aria-describedby="provider-strip-encrypted-content-help">
-                                    <span>移除历史推理密文（Responses）</span>
-                                </label>
-                                <p id="provider-strip-encrypted-content-help" class="mt-1 text-xs leading-relaxed text-muted">仅在上游使用 OpenAI Responses 时移除历史推理项的 encrypted_content，保留摘要和本轮推理设置。候选可单独覆盖。</p>
+                                <label for="provider-encrypted-content-policy" class="mb-1.5 block text-xs font-bold text-muted">历史推理密文（Responses）</label>
+                                <select id="provider-encrypted-content-policy" autocomplete="off" class="field" x-model="providerForm.encryptedContentPolicy"
+                                        :disabled="loading" aria-describedby="provider-encrypted-content-help">
+                                    <option value="preserve">始终保留（默认）</option>
+                                    <option value="smart">智能移除</option>
+                                    <option value="strip">始终移除</option>
+                                </select>
+                                <p id="provider-encrypted-content-help" class="mt-1 text-xs leading-relaxed text-muted">仅对 Responses 上游生效，不影响推理摘要或本轮推理设置。智能移除只保留本网关确认由此提供商返回的密文；其他来源、来源未知或网关重启后未识别的密文都会移除。候选可单独覆盖。</p>
                             </div>
                             <label class="mt-4 block">
                                 <span class="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-muted">
@@ -5056,16 +5058,16 @@
                                             <p :id="'route-target-merge-tool-additions-help-' + ti" class="mt-1 text-xs text-muted"
                                                x-text="targetFormatInfo(target).effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
                                         </div>
-                                        <div class="mb-3" x-show="targetFormatInfo(target).effective === 'openai-responses' || target.stripEncryptedContent != null" x-cloak>
-                                            <label :for="'route-target-strip-encrypted-content-' + ti" class="mb-1 block text-xs text-muted">移除历史推理密文（Responses）</label>
-                                            <select autocomplete="off" :id="'route-target-strip-encrypted-content-' + ti" class="field py-1 text-xs"
-                                                    :value="String(target.stripEncryptedContent ?? '')" :disabled="loading"
-                                                    @change="setTargetStripEncryptedContent(target, $event.target.value)">
-                                                <option value="" x-text="stripEncryptedContentInheritedLabel(target)"></option>
-                                                <option value="true">开启（移除密文）</option>
-                                                <option value="false">关闭（保留密文）</option>
+                                        <div class="mb-3" x-show="targetFormatInfo(target).effective === 'openai-responses' || target.encryptedContentPolicy" x-cloak>
+                                            <label :for="'route-target-encrypted-content-policy-' + ti" class="mb-1 block text-xs text-muted">历史推理密文（Responses）</label>
+                                            <select autocomplete="off" :id="'route-target-encrypted-content-policy-' + ti" class="field py-1 text-xs"
+                                                    x-model="target.encryptedContentPolicy" :disabled="loading">
+                                                <option value="" x-text="encryptedContentInheritedLabel(target)"></option>
+                                                <option value="preserve">始终保留</option>
+                                                <option value="smart">智能移除</option>
+                                                <option value="strip">始终移除</option>
                                             </select>
-                                            <p class="mt-1 text-xs text-muted">仅对 Responses 生效，保留推理摘要和本轮推理设置。</p>
+                                            <p class="mt-1 text-xs text-muted">仅对 Responses 生效。智能移除只保留确认来自此提供商的密文，其他或未知来源的密文都会移除。</p>
                                         </div>
                                         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                             <label :for="'route-target-timeout-mode-' + ti" class="block">
@@ -6319,15 +6321,16 @@
                    x-text="candidatePopoverFormatInfo().effective !== 'anthropic' ? '仅有效上游协议为 anthropic 时可启用此项。' : '启用后，anthropic 同格式透传时把消息内 tool_addition 合并激活到顶层 tools 并移除对应块。'"></p>
             </div>
 
-            <div x-show="candidatePopoverFormatInfo().effective === 'openai-responses' || candidatePopover.stripEncryptedContent != null" x-cloak>
-                <label for="candidate-popover-strip-encrypted-content" class="mb-1 block text-xs font-semibold text-muted">移除历史推理密文（Responses）</label>
-                <select id="candidate-popover-strip-encrypted-content" autocomplete="off" class="field py-1.5 text-xs"
-                        :value="String(candidatePopover.stripEncryptedContent ?? '')" :disabled="loading"
-                        @change="setTargetStripEncryptedContent(candidatePopover, $event.target.value)">
-                    <option value="" x-text="stripEncryptedContentInheritedLabel(candidatePopover)"></option>
-                    <option value="true">开启（移除密文）</option>
-                    <option value="false">关闭（保留密文）</option>
+            <div x-show="candidatePopoverFormatInfo().effective === 'openai-responses' || candidatePopover.encryptedContentPolicy" x-cloak>
+                <label for="candidate-popover-encrypted-content-policy" class="mb-1 block text-xs font-semibold text-muted">历史推理密文（Responses）</label>
+                <select id="candidate-popover-encrypted-content-policy" autocomplete="off" class="field py-1.5 text-xs"
+                        x-model="candidatePopover.encryptedContentPolicy" :disabled="loading">
+                    <option value="" x-text="encryptedContentInheritedLabel(candidatePopover)"></option>
+                    <option value="preserve">始终保留</option>
+                    <option value="smart">智能移除</option>
+                    <option value="strip">始终移除</option>
                 </select>
+                <p class="mt-1 text-xs text-muted">智能移除只保留确认来自此提供商的密文。</p>
             </div>
 
             <div>
@@ -7095,7 +7098,7 @@
                     inheritProviderBody: false,
                     disableStream: false,
                     mergeToolAdditions: false,
-                    stripEncryptedContent: null,
+                    encryptedContentPolicy: '',
                     maxReasoningEffort: '',
                     localRetry: { mode: '', maxRetries: null, intervalMs: null },
                     pos: null
@@ -7369,7 +7372,7 @@
                     contextWindow: null,
                     tokenEstimator: '',
                     maxReasoningEffort: '',
-                    stripEncryptedContent: false,
+                    encryptedContentPolicy: 'preserve',
                     localRetry: { maxRetries: null, intervalMs: null },
                     // 发往该 Provider 时的脱敏策略绑定；重建点必须保留，否则保存会静默丢失。
                     redaction: { mode: '', policy: '' },
@@ -7404,7 +7407,7 @@
                     // _id 是 x-for 的稳定 key（见 _routeTargetSeq）；这份初始占位在
                     // 真正打开弹窗前就会被 addRoute / editRoute 整体替换掉，给 0 只为
                     // 让首次渲染也有 key，不与 newRouteTarget 的自增值（从 1 起）撞车。
-                    targets: [{ _id: 0, provider: '', model: '', enabled: true, disableStream: false, mergeToolAdditions: false, stripEncryptedContent: null, maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, tokenEstimator: '', localRetry: { mode: '', maxRetries: null, intervalMs: null }, redaction: { mode: '', policy: '' }, limitsOpen: false }],
+                    targets: [{ _id: 0, provider: '', model: '', enabled: true, disableStream: false, mergeToolAdditions: false, encryptedContentPolicy: '', maxReasoningEffort: '', timeoutMode: '', maxTokens: null, contextWindow: null, tokenEstimator: '', localRetry: { mode: '', maxRetries: null, intervalMs: null }, redaction: { mode: '', policy: '' }, limitsOpen: false }],
                     // 候选选择策略，空等同 failover（按配置顺序）
                     strategy: '',
                     timeoutMode: '',
@@ -7548,6 +7551,13 @@
 
                 normalizeConfig(data) {
                     const pick = (obj, lower, upper) => obj?.[lower] ?? obj?.[upper];
+                    // 同层优先读取新策略，旧开关显式 false 与候选未设置不能合并。
+                    const encryptedPolicy = (src) => {
+                        const policy = pick(src, 'encryptedContentPolicy', 'EncryptedContentPolicy');
+                        if (policy) return policy;
+                        const legacy = pick(src, 'stripEncryptedContent', 'StripEncryptedContent');
+                        return typeof legacy === 'boolean' ? (legacy ? 'strip' : 'preserve') : '';
+                    };
                     const rawProviders = pick(data, 'providers', 'Providers') || {};
                     const providers = {};
                     Object.entries(rawProviders).forEach(([name, p]) => {
@@ -7589,7 +7599,7 @@
                             contextWindow: pick(p, 'contextWindow', 'ContextWindow') ?? null,
                             tokenEstimator: pick(p, 'tokenEstimator', 'TokenEstimator') || '',
                             maxReasoningEffort: pick(p, 'maxReasoningEffort', 'MaxReasoningEffort') || '',
-                            stripEncryptedContent: pick(p, 'stripEncryptedContent', 'StripEncryptedContent') === true,
+                            encryptedContentPolicy: encryptedPolicy(p) || 'preserve',
                             // localRetry 逐字段保留 null 与显式 0；空对象归一为 undefined，保存时整体省略。
                             localRetry: this.normalizeLocalRetry(pick(p, 'localRetry', 'LocalRetry')),
                             // userAgent 必须读出来，理由同下面 route.strategy 那条：
@@ -7664,8 +7674,8 @@
                                 if (pick(t, 'inheritProviderBody', 'InheritProviderBody') === true) tgt.inheritProviderBody = true;
                                 if (pick(t, 'disableStream', 'DisableStream') === true) tgt.disableStream = true;
                                 if (pick(t, 'mergeToolAdditions', 'MergeToolAdditions') === true) tgt.mergeToolAdditions = true;
-                                const strip = pick(t, 'stripEncryptedContent', 'StripEncryptedContent');
-                                if (typeof strip === 'boolean') tgt.stripEncryptedContent = strip;
+                                const policy = encryptedPolicy(t);
+                                if (policy) tgt.encryptedContentPolicy = policy;
                                 const targetMaxEffort = pick(t, 'maxReasoningEffort', 'MaxReasoningEffort');
                                 if (targetMaxEffort) tgt.maxReasoningEffort = targetMaxEffort;
                                 const targetTimeoutMode = pick(t, 'timeoutMode', 'TimeoutMode');
@@ -8837,7 +8847,7 @@
                             contextWindow: provider.contextWindow ?? null,
                             tokenEstimator: provider.tokenEstimator || undefined,
                             maxReasoningEffort: provider.maxReasoningEffort || undefined,
-                            stripEncryptedContent: provider.stripEncryptedContent || undefined,
+                            encryptedContentPolicy: provider.encryptedContentPolicy === 'preserve' ? undefined : provider.encryptedContentPolicy,
                             // 两项都留空时整体省略；分别保留 null（继承）与显式 0（关闭/立即重试）。
                             localRetry: this.localRetryPayload(provider.localRetry),
                             // userAgent 必须带上，理由同下面的 failover / breaker：PUT 是全量替换。
@@ -10731,7 +10741,7 @@
                         if (p.contextWindow != null) lines.push(`    contextWindow: ${p.contextWindow}`);
                         if (p.tokenEstimator) lines.push(`    tokenEstimator: ${p.tokenEstimator}`);
                         if (p.maxReasoningEffort) lines.push(`    maxReasoningEffort: ${p.maxReasoningEffort}`);
-                        if (p.stripEncryptedContent) lines.push('    stripEncryptedContent: true');
+                        if (p.encryptedContentPolicy && p.encryptedContentPolicy !== 'preserve') lines.push(`    encryptedContentPolicy: ${p.encryptedContentPolicy}`);
                         lines.push(...this.renderLocalRetryLines(p.localRetry, '    '));
                         // oneMContext / extraHeaders 按后端 omitempty：仅在配了时输出，否则预览与落盘不一致。
                         if (p.oneMContext) lines.push(`    oneMContext: ${p.oneMContext}`);
@@ -10767,7 +10777,7 @@
                                 if (t.inheritProviderBody) base.push(`        inheritProviderBody: true`);
                                 if (t.disableStream === true) base.push(`        disableStream: true`);
                                 if (t.mergeToolAdditions === true) base.push(`        mergeToolAdditions: true`);
-                                if (t.stripEncryptedContent != null) base.push(`        stripEncryptedContent: ${t.stripEncryptedContent}`);
+                                if (t.encryptedContentPolicy) base.push(`        encryptedContentPolicy: ${t.encryptedContentPolicy}`);
                                 if (t.maxReasoningEffort) base.push(`        maxReasoningEffort: ${t.maxReasoningEffort}`);
                                 if (t.timeoutMode) base.push(`        timeoutMode: ${t.timeoutMode}`);
                                 if (t.maxTokens != null) base.push(`        maxTokens: ${t.maxTokens}`);
@@ -12544,7 +12554,7 @@
                         contextWindow: null,
                         tokenEstimator: '',
                         maxReasoningEffort: '',
-                        stripEncryptedContent: false,
+                        encryptedContentPolicy: 'preserve',
                         localRetry: { maxRetries: null, intervalMs: null },
                         // 脱敏绑定表单默认继承上层。
                         redaction: { mode: '', policy: '' },
@@ -12606,7 +12616,7 @@
                         contextWindow: p.contextWindow ?? null,
                         tokenEstimator: p.tokenEstimator || '',
                         maxReasoningEffort: p.maxReasoningEffort || '',
-                        stripEncryptedContent: p.stripEncryptedContent === true,
+                        encryptedContentPolicy: p.encryptedContentPolicy || 'preserve',
                         localRetry: this.localRetryForm(p.localRetry),
                         redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
@@ -12656,7 +12666,7 @@
                         contextWindow: p.contextWindow ?? null,
                         tokenEstimator: p.tokenEstimator || '',
                         maxReasoningEffort: p.maxReasoningEffort || '',
-                        stripEncryptedContent: p.stripEncryptedContent === true,
+                        encryptedContentPolicy: p.encryptedContentPolicy || 'preserve',
                         localRetry: this.localRetryForm(p.localRetry),
                         redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
@@ -12774,7 +12784,7 @@
                         tokenEstimator: this.providerForm.tokenEstimator || undefined,
                         // 留空发 undefined：不限制思考强度。
                         maxReasoningEffort: this.providerForm.maxReasoningEffort || undefined,
-                        stripEncryptedContent: this.providerForm.stripEncryptedContent || undefined,
+                        encryptedContentPolicy: this.providerForm.encryptedContentPolicy || 'preserve',
                         // 两项皆空时整体省略；单项为空保留 null 以继续继承下层配置。
                         localRetry: this.localRetryPayload(this.providerForm.localRetry),
                         redaction: this.redactionBindingPayload(this.providerForm.redaction),
@@ -13103,7 +13113,7 @@
                     if (this.numOrNull(f.contextWindow) !== null) n++;
                     if (f.tokenEstimator) n++;
                     if (f.maxReasoningEffort) n++;
-                    if (f.stripEncryptedContent) n++;
+                    if (f.encryptedContentPolicy && f.encryptedContentPolicy !== 'preserve') n++;
                     if (this.localRetryHasValue(f.localRetry)) n++;
                     if (f.oneMContext) n++;
                     if ((f.userAgent || '').trim()) n++;
@@ -13562,7 +13572,7 @@
                         inheritProviderBody: target.inheritProviderBody === true,
                         disableStream: target.disableStream === true,
                         mergeToolAdditions: target.mergeToolAdditions === true,
-                        stripEncryptedContent: target.stripEncryptedContent ?? null,
+                        encryptedContentPolicy: target.encryptedContentPolicy || '',
                         maxReasoningEffort: target.maxReasoningEffort || '',
                         timeoutMode: target.timeoutMode || '',
                         maxTokens: target.maxTokens ?? null,
@@ -13700,7 +13710,7 @@
                     if (t.format) n++;
                     if (t.disableStream === true) n++;
                     if (t.mergeToolAdditions === true) n++;
-                    if (t.stripEncryptedContent != null) n++;
+                    if (t.encryptedContentPolicy) n++;
                     if (t.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(t.localRetry)) n++;
                     if ((t.extraBody || []).some((r) => (r?.key || '').trim())) n++;
@@ -13731,14 +13741,13 @@
                         summary: target?.format ? `上游协议：${target.format}（候选覆盖）` : `未设置，使用提供商默认协议（${effective}）` };
                 },
 
-                // 省略覆盖与显式关闭不同：不能用真值判断，否则会恢复提供商的开启状态。
-                setTargetStripEncryptedContent(target, value) {
-                    target.stripEncryptedContent = value === '' ? null : value === 'true';
+                encryptedContentPolicyLabel(policy) {
+                    return { preserve: '始终保留', smart: '智能移除', strip: '始终移除' }[policy || 'preserve'];
                 },
 
-                stripEncryptedContentInheritedLabel(target) {
-                    const enabled = this.config.providers?.[target.provider]?.stripEncryptedContent;
-                    return `继承提供商（${enabled ? '开启' : '关闭'}）`;
+                encryptedContentInheritedLabel(target) {
+                    const policy = this.config.providers?.[target.provider]?.encryptedContentPolicy;
+                    return `继承提供商（${this.encryptedContentPolicyLabel(policy)}）`;
                 },
 
                 onRouteTargetFormatChange(ti) {
@@ -14053,7 +14062,7 @@
                         if (t.disableStream === true && !this.targetFormatInfo(out).oauth) out.disableStream = true;
                         // 仅在有效上游协议为 anthropic 且勾选时落盘，避免写入后端严格校验拒绝的组合。
                         if (t.mergeToolAdditions === true && this.targetFormatInfo(out).effective === 'anthropic') out.mergeToolAdditions = true;
-                        if (t.stripEncryptedContent != null) out.stripEncryptedContent = t.stripEncryptedContent;
+                        if (t.encryptedContentPolicy) out.encryptedContentPolicy = t.encryptedContentPolicy;
                         if (t.maxReasoningEffort) out.maxReasoningEffort = t.maxReasoningEffort;
                         // 只在真配了才落盘：*int 字段带 null 进 yaml 会落一行 maxTokens: null，
                         // 后端解成 nil 虽无害，但预览和磁盘上多出一堆噪音。
@@ -14105,7 +14114,7 @@
                     // 禁用候选仍需命中路由，不能折成停用整条规则。其他候选专有字段也须保留。
                     const flattenTarget = targets.length === 1 && targets[0].enabled !== false &&
                         !targets[0].format && !targets[0].inheritProviderHeaders && !targets[0].inheritProviderBody &&
-                        !targets[0].tokenEstimator && !targets[0].disableStream && !targets[0].mergeToolAdditions && targets[0].stripEncryptedContent == null && !targets[0].maxReasoningEffort;
+                        !targets[0].tokenEstimator && !targets[0].disableStream && !targets[0].mergeToolAdditions && !targets[0].encryptedContentPolicy && !targets[0].maxReasoningEffort;
                     const route = flattenTarget
                         ? { match: this.routeForm.match, provider: targets[0].provider, model: targets[0].model }
                         : { match: this.routeForm.match, targets };
@@ -15124,7 +15133,7 @@
                     if (src.format) n++;
                     if (src.disableStream === true) n++;
                     if (src.mergeToolAdditions === true) n++;
-                    if (src.stripEncryptedContent != null) n++;
+                    if (src.encryptedContentPolicy) n++;
                     if (src.maxReasoningEffort) n++;
                     if (this.localRetryHasValue(src.localRetry)) n++;
                     if (src.timeoutMode) n++;
@@ -15143,7 +15152,7 @@
                     if (src.format) parts.push(`协议: ${src.format}`);
                     if (src.disableStream === true) parts.push('上游强制非流式');
                     if (src.mergeToolAdditions === true) parts.push('合并工具增量');
-                    if (src.stripEncryptedContent != null) parts.push(`移除历史推理密文: ${src.stripEncryptedContent ? '开启' : '关闭'}`);
+                    if (src.encryptedContentPolicy) parts.push(`历史推理密文: ${this.encryptedContentPolicyLabel(src.encryptedContentPolicy)}`);
                     if (src.maxReasoningEffort) parts.push(`思考上限: ${src.maxReasoningEffort}`);
                     const retry = src.localRetry;
                     if (this.localRetryHasValue(retry)) {
@@ -15179,7 +15188,7 @@
                         inheritProviderBody: p.inheritProviderBody === true,
                         disableStream: p.disableStream === true,
                         mergeToolAdditions: p.mergeToolAdditions === true,
-                        stripEncryptedContent: p.stripEncryptedContent ?? null,
+                        encryptedContentPolicy: p.encryptedContentPolicy || '',
                         maxReasoningEffort: (p.maxReasoningEffort || '').trim(),
                         localRetry: {
                             mode: p.localRetry?.mode || '',
@@ -15236,7 +15245,7 @@
                             inheritProviderBody: false,
                             disableStream: false,
                             mergeToolAdditions: false,
-                            stripEncryptedContent: null,
+                            encryptedContentPolicy: '',
                             maxReasoningEffort: '',
                             localRetry: { mode: '', maxRetries: null, intervalMs: null }
                         };
@@ -15254,7 +15263,7 @@
                             inheritProviderBody: target.inheritProviderBody === true,
                             disableStream: target.disableStream === true,
                             mergeToolAdditions: target.mergeToolAdditions === true,
-                            stripEncryptedContent: target.stripEncryptedContent ?? null,
+                            encryptedContentPolicy: target.encryptedContentPolicy || '',
                             maxReasoningEffort: target.maxReasoningEffort || '',
                             localRetry: this.localRetryForm(target.localRetry, true)
                         };
@@ -15300,7 +15309,7 @@
                         inheritProviderBody: false,
                         disableStream: false,
                         mergeToolAdditions: false,
-                        stripEncryptedContent: null,
+                        encryptedContentPolicy: '',
                         maxReasoningEffort: '',
                         localRetry: { mode: '', maxRetries: null, intervalMs: null },
                         pos: lastPos
@@ -15551,7 +15560,7 @@
                         if (inheritBody) added.inheritProviderBody = true;
                         if (disableStream) added.disableStream = true;
                         if (mergeToolAdditions) added.mergeToolAdditions = true;
-                        if (p.stripEncryptedContent != null) added.stripEncryptedContent = p.stripEncryptedContent;
+                        if (p.encryptedContentPolicy) added.encryptedContentPolicy = p.encryptedContentPolicy;
                         if (maxReasoningEffort) added.maxReasoningEffort = maxReasoningEffort;
                         if (nextLocalRetry) added.localRetry = nextLocalRetry;
                         existingTargets.push(added);
@@ -15560,7 +15569,7 @@
                         delete route.model;
                         if (this.routeCompactView) this.expandedRoutes[p.routeIndex] = true;
                     } else if (this.isFlatSingleRoute(route)) {
-                        if (p.enabled !== false && !format && !inheritHeaders && !inheritBody && !disableStream && !mergeToolAdditions && p.stripEncryptedContent == null && !maxReasoningEffort) {
+                        if (p.enabled !== false && !format && !inheritHeaders && !inheritBody && !disableStream && !mergeToolAdditions && !p.encryptedContentPolicy && !maxReasoningEffort) {
                             route.provider = provider;
                             route.model = model;
                             if (nextLocalRetry) route.localRetry = nextLocalRetry;
@@ -15574,7 +15583,7 @@
                             if (inheritBody) upgraded.inheritProviderBody = true;
                             if (disableStream) upgraded.disableStream = true;
                             if (mergeToolAdditions) upgraded.mergeToolAdditions = true;
-                            if (p.stripEncryptedContent != null) upgraded.stripEncryptedContent = p.stripEncryptedContent;
+                            if (p.encryptedContentPolicy) upgraded.encryptedContentPolicy = p.encryptedContentPolicy;
                             if (maxReasoningEffort) upgraded.maxReasoningEffort = maxReasoningEffort;
                             if (nextLocalRetry) upgraded.localRetry = nextLocalRetry;
                             route.targets = [upgraded];
@@ -15602,8 +15611,8 @@
                         else delete target.disableStream;
                         if (mergeToolAdditions) target.mergeToolAdditions = true;
                         else delete target.mergeToolAdditions;
-                        if (p.stripEncryptedContent != null) target.stripEncryptedContent = p.stripEncryptedContent;
-                        else delete target.stripEncryptedContent;
+                        if (p.encryptedContentPolicy) target.encryptedContentPolicy = p.encryptedContentPolicy;
+                        else delete target.encryptedContentPolicy;
                         if (maxReasoningEffort) target.maxReasoningEffort = maxReasoningEffort;
                         else delete target.maxReasoningEffort;
                         if (nextLocalRetry) target.localRetry = nextLocalRetry;

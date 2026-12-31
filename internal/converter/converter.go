@@ -1610,8 +1610,13 @@ var codexResponsesRejected = []string{
 }
 
 // StripResponsesEncryptedContent 仅去掉历史推理项的密文，不改变本轮 reasoning 和 include。
-// 透传请求与后续候选共享 input；只在首次命中时复制数组，并单独复制要修改的项。
 func StripResponsesEncryptedContent(body map[string]any) {
+	FilterResponsesEncryptedContent(body, nil)
+}
+
+// FilterResponsesEncryptedContent 逐项检查密文，keep 为空时全部移除。
+// 透传请求与后续候选共享 input；只在首次命中时复制数组，并单独复制要修改的项。
+func FilterResponsesEncryptedContent(body map[string]any, keep func(string) bool) {
 	items, _ := body["input"].([]any)
 	var updated []any
 	for i, raw := range items {
@@ -1619,7 +1624,11 @@ func StripResponsesEncryptedContent(body map[string]any) {
 		if !ok || item["type"] != "reasoning" {
 			continue
 		}
-		if _, exists := item["encrypted_content"]; !exists {
+		rawContent, exists := item["encrypted_content"]
+		if !exists {
+			continue
+		}
+		if content, ok := rawContent.(string); ok && content != "" && keep != nil && keep(content) {
 			continue
 		}
 		if updated == nil {

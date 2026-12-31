@@ -45,6 +45,10 @@ const (
 	DefaultContextSafetyMargin = 4096
 	TokenEstimatorHeuristic    = "heuristic"
 	TokenEstimatorO200K        = "o200k_base"
+
+	EncryptedContentPreserve = "preserve"
+	EncryptedContentSmart    = "smart"
+	EncryptedContentStrip    = "strip"
 	// MaxOutputTokensCeiling 是 maxTokens 配置项的上限。取值只为拦住手误多打几个 0：
 	// 真实上限由上游模型决定，网关无从得知，写超了由上游报错更准确。
 	MaxOutputTokensCeiling = 1_000_000
@@ -237,8 +241,9 @@ type Provider struct {
 	// MaxReasoningEffort 限制发往该 provider 的最高思考强度（minimal / low / medium / high / xhigh），
 	// 空值表示不限制。只向下裁剪，不向上提升；优先级 target > provider。
 	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
-	// StripEncryptedContent 仅在实际使用 Responses 协议时移除历史推理密文，默认关闭。
-	StripEncryptedContent bool `yaml:"stripEncryptedContent,omitempty" json:"stripEncryptedContent,omitempty"`
+	// EncryptedContentPolicy 只对最终 Responses 协议生效；省略时兼容旧布尔开关，默认保留。
+	EncryptedContentPolicy string `yaml:"encryptedContentPolicy,omitempty" json:"encryptedContentPolicy,omitempty"`
+	StripEncryptedContent  bool   `yaml:"stripEncryptedContent,omitempty" json:"stripEncryptedContent,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 合成单候选本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
 	// Redaction 是发往该 provider 时的脱敏策略绑定，nil 表示继承上层。
@@ -617,8 +622,9 @@ type Target struct {
 	// MaxReasoningEffort 覆盖该目标允许发往上游的最高思考强度（minimal / low / medium / high / xhigh），
 	// 空值继承 provider；只向下裁剪，优先级 target > provider。
 	MaxReasoningEffort string `yaml:"maxReasoningEffort,omitempty" json:"maxReasoningEffort,omitempty"`
-	// StripEncryptedContent 省略时继承 Provider；显式 false 保留历史推理密文。
-	StripEncryptedContent *bool `yaml:"stripEncryptedContent,omitempty" json:"stripEncryptedContent,omitempty"`
+	// 省略策略与旧开关时继承 Provider；旧开关的显式 false 仍表示保留。
+	EncryptedContentPolicy string `yaml:"encryptedContentPolicy,omitempty" json:"encryptedContentPolicy,omitempty"`
+	StripEncryptedContent  *bool  `yaml:"stripEncryptedContent,omitempty" json:"stripEncryptedContent,omitempty"`
 	// LocalRetry 按字段级 target > route > provider 覆盖本地重试策略。
 	LocalRetry *LocalRetry `yaml:"localRetry,omitempty" json:"localRetry,omitempty"`
 	// Redaction 覆盖该目标的脱敏策略绑定，nil 表示继承 route / provider。
@@ -1090,7 +1096,7 @@ func applyDefaults(c *Config) {
 			p.MaxQueueWait = 30000
 		}
 		// Enabled 有意不物化：nil 与 true 同义，填上会让每次 PUT 保存都给
-		// 所有 provider 落一行 enabled: true。理由同 OneMContext 的空值。
+		// 所有 provider 落一行 enabled: true。历史推理密文策略同样不物化，以免覆盖旧开关。
 	}
 	applyFailoverDefaults(&c.Failover)
 	applyBreakerDefaults(&c.Breaker)
@@ -1792,6 +1798,9 @@ func validateProvider(name string, p *Provider, validateLimits bool) error {
 	if err := validateTokenEstimator(fmt.Sprintf("providers.%s.tokenEstimator", name), p.TokenEstimator); err != nil {
 		return err
 	}
+	if err := validateEncryptedContentPolicy(fmt.Sprintf("providers.%s.encryptedContentPolicy", name), p.EncryptedContentPolicy); err != nil {
+		return err
+	}
 	if err := validateLocalRetry(fmt.Sprintf("providers.%s.localRetry", name), p.LocalRetry, false); err != nil {
 		return err
 	}
@@ -2295,6 +2304,9 @@ func validateRouteTargets(c *Config, r *Route) error {
 		if err := validateTokenEstimator(fmt.Sprintf("route %q.targets[%d].tokenEstimator", r.Match, i), t.TokenEstimator); err != nil {
 			return err
 		}
+		if err := validateEncryptedContentPolicy(fmt.Sprintf("route %q.targets[%d].encryptedContentPolicy", r.Match, i), t.EncryptedContentPolicy); err != nil {
+			return err
+		}
 		if err := validateMaxReasoningEffort(fmt.Sprintf("route %q.targets[%d].maxReasoningEffort", r.Match, i), t.MaxReasoningEffort); err != nil {
 			return err
 		}
@@ -2314,6 +2326,15 @@ func validateRouteTargets(c *Config, r *Route) error {
 		seen[key] = struct{}{}
 	}
 	return nil
+}
+
+func validateEncryptedContentPolicy(path, policy string) error {
+	switch policy {
+	case "", EncryptedContentPreserve, EncryptedContentSmart, EncryptedContentStrip:
+		return nil
+	default:
+		return fmt.Errorf("%s 须为 preserve、smart 或 strip", path)
+	}
 }
 
 func validateTokenEstimator(path, mode string) error {

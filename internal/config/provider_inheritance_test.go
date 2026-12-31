@@ -317,3 +317,47 @@ func TestTokenEstimatorValidationAndTransfer(t *testing.T) {
 		}
 	}
 }
+
+func TestEncryptedContentPolicyValidationAndTransfer(t *testing.T) {
+	for _, policy := range []string{"", "preserve", "smart", "strip", "invalid"} {
+		for _, level := range []string{"provider", "target"} {
+			t.Run(level+"/"+policy, func(t *testing.T) {
+				cfg := transferTestConfig(t)
+				cfg.Routes = []Route{{Match: "*", Targets: []Target{{Provider: "primary", Model: "m", Format: "openai-responses"}}}}
+				if level == "provider" {
+					cfg.Providers["primary"].EncryptedContentPolicy = policy
+				} else {
+					cfg.Routes[0].Targets[0].EncryptedContentPolicy = policy
+				}
+				raw, err := yaml.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if policy == "" && strings.Contains(string(raw), "encryptedContentPolicy") {
+					t.Fatal("默认值不应落盘")
+				}
+				loaded, err := DecodeAndValidate(raw)
+				if policy == "invalid" {
+					if err == nil || !strings.Contains(err.Error(), "encryptedContentPolicy") {
+						t.Fatalf("非法策略未拒绝: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				exported, err := ExportTransfer(loaded, TransferExportRequest{Scope: "all"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan, err := PlanTransfer(transferTestConfig(t), exported, TransferOptions{Mode: "replace"}, nil)
+				if err != nil || !plan.CanApply {
+					t.Fatalf("迁移失败: %v", err)
+				}
+				if plan.Config.Providers["primary"].EncryptedContentPolicy != cfg.Providers["primary"].EncryptedContentPolicy || plan.Config.Routes[0].Targets[0].EncryptedContentPolicy != cfg.Routes[0].Targets[0].EncryptedContentPolicy {
+					t.Fatal("配置迁移改变了策略")
+				}
+			})
+		}
+	}
+}

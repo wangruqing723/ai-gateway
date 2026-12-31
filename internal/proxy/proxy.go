@@ -204,6 +204,9 @@ type Options struct {
 	// ResponseRedaction 非 nil 时在响应出口执行占位符还原与工具参数残余拦截。
 	// 为 nil 时完全走原路径，不增加缓冲与分配。
 	ResponseRedaction *ResponseRedaction
+	// 所有 Responses 候选都可产生下一轮的历史密文，与当前请求的过滤策略无关。
+	ReasoningOrigins *ReasoningOrigins
+	reasoningItems   reasoningBatch
 
 	// responseCompleted 只在本次 Forward 副本中记录已完整写出的 Responses 成功终态。
 	// 它不等同于收到 200 或读到终态；终态必须成功写出并刷新后才能设置。
@@ -538,6 +541,17 @@ func Forward(opts *Options) (resultErr error) {
 		targetModel = opts.OriginalModel
 	}
 	upstreamStreaming := opts.IsStreaming && !opts.ForceNonStream
+	if opts.Provider.Format != "openai-responses" || opts.ClientFormat != "openai-responses" || opts.Provider.Name == "" {
+		opts.ReasoningOrigins = nil
+	}
+	if opts.ReasoningOrigins != nil {
+		defer func() {
+			// 即使上游为非流式，合成 SSE 也必须成功交付终态；客户端断开时可能返回 nil。
+			if resultErr == nil && len(opts.reasoningItems) > 0 && (!opts.IsStreaming || opts.responseCompleted) {
+				opts.ReasoningOrigins.remember(reasoningSource(opts.Provider), opts.reasoningItems, time.Now())
+			}
+		}()
+	}
 	upstreamURL, upstreamPath := buildUpstreamURLForTarget(opts.Provider, targetModel, upstreamStreaming)
 
 	// 请求超时用 context 控制；流式响应的活跃超时单独处理（见 handleStream）
@@ -791,7 +805,8 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 		return err
 	}
 
-	reportUpstreamEvent(opts, converter.ParseUpstreamError(data, opts.Provider.Format))
+	upstreamErr := converter.ParseUpstreamError(data, opts.Provider.Format)
+	reportUpstreamEvent(opts, upstreamErr)
 	var result map[string]any
 	var conversionErr error
 	if opts.Provider.Format == "anthropic" {
@@ -834,6 +849,9 @@ func handleResponse(ctx context.Context, resp *http.Response, opts *Options) err
 		opts.Log("已还原 %d 个 namespace 工具名", len(opts.ToolNamespaces))
 	}
 
+	if opts.ReasoningOrigins != nil && upstreamErr == nil && data["error"] == nil && (data["status"] == nil || data["status"] == "completed") {
+		opts.reasoningItems.collect(data)
+	}
 	if opts.IsStreaming && opts.ForceNonStream {
 		return writeSynthesizedStream(ctx, opts, converter.SynthesizeSSE(result, opts.ClientFormat))
 	}

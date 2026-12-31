@@ -598,32 +598,33 @@ test('合并工具增量界面绑定双入口开关、anthropic 限定禁用状�
     assert.ok(template.includes('id="candidate-popover-merge-tool-additions"'));
 });
 
-test('历史推理密文开关：提供商默认关闭，修改、复制、保存和预览保持一致', async () => {
+test('历史推理密文：提供商默认保留，三档编辑、复制、保存及预览一致', async () => {
     const app = createApp();
     app.openProviderDrawer = () => {};
     app.config = app.normalizeConfig({ providers: { p: { baseUrl: 'https://example.invalid', format: 'anthropic' } } });
     app.addProvider();
-    assert.equal(app.providerForm.stripEncryptedContent, false);
-    assert.equal(app.configPayload().providers.p.stripEncryptedContent, undefined);
+    assert.equal(app.providerForm.encryptedContentPolicy, 'preserve');
+    assert.equal(app.configPayload().providers.p.encryptedContentPolicy, undefined);
     await app.editProvider('p');
     const before = app.providerAdvancedCount();
-    app.providerForm.stripEncryptedContent = true;
-    assert.equal(app.providerAdvancedCount(), before + 1);
-    await app.saveProvider();
-    assert.equal(app.configPayload().providers.p.stripEncryptedContent, true);
-    assert.match(app.providersYaml(), /stripEncryptedContent: true/);
-    app.duplicateProvider('p');
-    assert.equal(app.providerForm.stripEncryptedContent, true);
-    await app.editProvider('p');
-    assert.equal(app.providerForm.stripEncryptedContent, true);
-    app.providerForm.stripEncryptedContent = false;
-    await app.saveProvider();
-    assert.doesNotMatch(app.providersYaml(), /stripEncryptedContent/);
-    assert.equal(app.configPayload().providers.p.stripEncryptedContent, undefined);
-    assert.match(template, /type="checkbox" x-model="providerForm.stripEncryptedContent"/);
+    for (const policy of ['smart', 'strip', 'preserve']) {
+        app.providerForm.encryptedContentPolicy = policy;
+        assert.equal(app.providerAdvancedCount(), before + Number(policy !== 'preserve'));
+        await app.saveProvider();
+        const saved = app.configPayload().providers.p;
+        assert.equal(saved.stripEncryptedContent, undefined);
+        assert.equal(saved.encryptedContentPolicy, policy === 'preserve' ? undefined : policy);
+        if (policy === 'preserve') assert.doesNotMatch(app.providersYaml(), /encryptedContentPolicy/);
+        else assert.match(app.providersYaml(), new RegExp(`encryptedContentPolicy: ${policy}`));
+        app.duplicateProvider('p');
+        assert.equal(app.providerForm.encryptedContentPolicy, policy);
+        await app.editProvider('p');
+        assert.equal(app.providerForm.encryptedContentPolicy, policy);
+    }
+    assert.ok(template.includes('x-model="providerForm.encryptedContentPolicy"'));
 });
 
-test('历史推理密文开关：候选区分继承和显式关闭，单候选与快捷编辑往返不丢值', async () => {
+test('历史推理密文：旧开关兼容，候选显式保留不等同继承，快捷编辑能恢复继承', async () => {
     await withCandidatePopover(async (app) => {
         app.config = app.normalizeConfig({
             providers: { p: { format: 'openai-responses', stripEncryptedContent: true } },
@@ -631,37 +632,50 @@ test('历史推理密文开关：候选区分继承和显式关闭，单候选�
         });
         app.editRoute(0);
         const target = app.routeForm.targets[0];
-        assert.equal(target.stripEncryptedContent, false);
-        assert.equal(app.stripEncryptedContentInheritedLabel(target), '继承提供商（开启）');
+        assert.equal(target.encryptedContentPolicy, 'preserve');
+        assert.equal(app.encryptedContentInheritedLabel(target), '继承提供商（始终移除）');
         assert.equal(app.targetLimitCount(0), 1);
         await app.saveRoute();
-        assert.equal(app.configPayload().routes[0].targets[0].stripEncryptedContent, false);
-        assert.match(app.routesYaml(), /stripEncryptedContent: false/);
+        assert.equal(app.configPayload().routes[0].targets[0].encryptedContentPolicy, 'preserve');
+        assert.match(app.routesYaml(), /encryptedContentPolicy: preserve/);
+        assert.doesNotMatch(JSON.stringify(app.configPayload()), /stripEncryptedContent/);
         app.editRoute(0);
-        app.setTargetStripEncryptedContent(app.routeForm.targets[0], '');
+        app.routeForm.targets[0].encryptedContentPolicy = '';
         await app.saveRoute();
         assert.equal(app.config.routes[0].targets, undefined);
-        assert.doesNotMatch(app.routesYaml(), /stripEncryptedContent/);
-
-        app.openCandidatePopover(0, 0);
-        assert.equal(app.candidatePopover.stripEncryptedContent, null);
-        app.setTargetStripEncryptedContent(app.candidatePopover, 'false');
-        assert.equal(app.candidatePopoverDirty(), true);
-        await app.commitCandidatePopover();
-        assert.equal(app.config.routes[0].targets[0].stripEncryptedContent, false);
-        assert.match(app.routeListTargetOverrideTitle(app.config.routes[0], 0), /移除历史推理密文: 关闭/);
-        app.openCandidatePopover(0, 0);
-        app.setTargetStripEncryptedContent(app.candidatePopover, 'true');
-        await app.commitCandidatePopover();
-        assert.equal(app.config.routes[0].targets[0].stripEncryptedContent, true);
-        app.openCandidatePopover(0, 0);
-        app.setTargetStripEncryptedContent(app.candidatePopover, '');
-        await app.commitCandidatePopover();
-        assert.equal(app.config.routes[0].targets[0].stripEncryptedContent, undefined);
+        assert.doesNotMatch(app.routesYaml(), /encryptedContentPolicy/);
+        for (const [policy, label] of [['smart', '智能移除'], ['preserve', '始终保留'], ['strip', '始终移除'], ['', '']]) {
+            app.openCandidatePopover(0, 0);
+            assert.equal(app.candidatePopover.encryptedContentPolicy, app.config.routes[0].targets?.[0].encryptedContentPolicy || '');
+            app.candidatePopover.encryptedContentPolicy = policy;
+            assert.equal(app.candidatePopoverDirty(), true);
+            await app.commitCandidatePopover();
+            const route = app.config.routes[0];
+            assert.equal(route.targets[0].encryptedContentPolicy, policy || undefined);
+            assert.equal(app.routeListTargetOverrideCount(route, 0), Number(!!policy));
+            if (policy) assert.ok(app.routeListTargetOverrideTitle(route, 0).includes(`历史推理密文: ${label}`));
+        }
     });
     for (const model of ['target', 'candidatePopover']) {
-        assert.ok(template.includes(`@change="setTargetStripEncryptedContent(${model}, $event.target.value)"`));
+        assert.ok(template.includes(`x-model="${model}.encryptedContentPolicy"`));
     }
+    assert.doesNotMatch(template, />移除推理密文<|>移除历史推理密文</);
+});
+
+test('历史推理密文：策略优先于同层布尔值，单候选复制和预览保留 smart', async () => {
+    const app = createApp();
+    app.config = app.normalizeConfig({
+        providers: { p: { format: 'openai-responses', encryptedContentPolicy: 'smart', stripEncryptedContent: true } },
+        routes: [{ match: 'first', targets: [{ provider: 'p', model: 'm', encryptedContentPolicy: 'smart', stripEncryptedContent: false }] }]
+    });
+    app.duplicateRoute(0);
+    app.routeForm.match = 'copy';
+    assert.equal(app.encryptedContentInheritedLabel(app.routeForm.targets[0]), '继承提供商（智能移除）');
+    await app.saveRoute();
+    const saved = app.configPayload();
+    assert.equal(saved.providers.p.encryptedContentPolicy, 'smart');
+    assert.equal(saved.routes[1].targets[0].encryptedContentPolicy, 'smart');
+    assert.match(app.routesYaml(), /encryptedContentPolicy: smart/);
 });
 
 test('思考强度上限在 Provider 与 Target 上规范化、预览、保存与快捷编辑均生效', async () => {

@@ -1732,7 +1732,7 @@
                         contextWindow: null,
                         tokenEstimator: '',
                         maxReasoningEffort: '',
-                        stripEncryptedContent: false,
+                        encryptedContentPolicy: 'preserve',
                         localRetry: { maxRetries: null, intervalMs: null },
                         // 脱敏绑定表单默认继承上层。
                         redaction: { mode: '', policy: '' },
@@ -1794,7 +1794,7 @@
                         contextWindow: p.contextWindow ?? null,
                         tokenEstimator: p.tokenEstimator || '',
                         maxReasoningEffort: p.maxReasoningEffort || '',
-                        stripEncryptedContent: p.stripEncryptedContent === true,
+                        encryptedContentPolicy: p.encryptedContentPolicy || 'preserve',
                         localRetry: this.localRetryForm(p.localRetry),
                         redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
@@ -1844,7 +1844,7 @@
                         contextWindow: p.contextWindow ?? null,
                         tokenEstimator: p.tokenEstimator || '',
                         maxReasoningEffort: p.maxReasoningEffort || '',
-                        stripEncryptedContent: p.stripEncryptedContent === true,
+                        encryptedContentPolicy: p.encryptedContentPolicy || 'preserve',
                         localRetry: this.localRetryForm(p.localRetry),
                         redaction: this.normalizeRedactionBindingForm(p.redaction),
                         userAgent: p.userAgent || '',
@@ -1962,7 +1962,7 @@
                         tokenEstimator: this.providerForm.tokenEstimator || undefined,
                         // 留空发 undefined：不限制思考强度。
                         maxReasoningEffort: this.providerForm.maxReasoningEffort || undefined,
-                        stripEncryptedContent: this.providerForm.stripEncryptedContent || undefined,
+                        encryptedContentPolicy: this.providerForm.encryptedContentPolicy || 'preserve',
                         // 两项皆空时整体省略；单项为空保留 null 以继续继承下层配置。
                         localRetry: this.localRetryPayload(this.providerForm.localRetry),
                         redaction: this.redactionBindingPayload(this.providerForm.redaction),
@@ -2291,7 +2291,7 @@
                     if (this.numOrNull(f.contextWindow) !== null) n++;
                     if (f.tokenEstimator) n++;
                     if (f.maxReasoningEffort) n++;
-                    if (f.stripEncryptedContent) n++;
+                    if (f.encryptedContentPolicy && f.encryptedContentPolicy !== 'preserve') n++;
                     if (this.localRetryHasValue(f.localRetry)) n++;
                     if (f.oneMContext) n++;
                     if ((f.userAgent || '').trim()) n++;

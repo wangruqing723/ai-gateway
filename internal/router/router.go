@@ -38,8 +38,8 @@ type Candidate struct {
 	DisableStream bool
 	// MergeToolAdditions 为 true 时，在 Anthropic 同格式透传前合并激活消息中的 tool_addition 块。
 	MergeToolAdditions bool
-	// StripEncryptedContent 按最终上游协议和候选覆盖解析，非 Responses 一律关闭。
-	StripEncryptedContent bool
+	// EncryptedContentPolicy 已按最终协议和候选覆盖解析，非 Responses 一律保留。
+	EncryptedContentPolicy string
 	// MaxReasoningEffort 该候选允许发往上游的最高思考强度，空值表示不限制。
 	// 优先级：target > provider，由 MatchRoute / CandidateForProvider 合成。
 	MaxReasoningEffort string
@@ -158,22 +158,39 @@ func buildCandidate(target config.Target, route config.Route, provider *config.P
 	localRetryMax, localRetryIntervalMs := resolveLocalRetry(target, route, provider)
 	localRetryMode := resolveLocalRetryMode(target, route)
 	return Candidate{
-		Provider:              pCopy,
-		TargetModel:           targetModel,
-		Disabled:              !target.IsEnabled(),
-		TimeoutMode:           resolveTimeoutMode(target, route),
-		MaxTokens:             resolveMaxTokens(target, route, provider),
-		ContextWindow:         contextWindow,
-		TokenEstimator:        estimator,
-		ExtraBody:             resolveExtraBody(target, route, pCopy),
-		LocalRetryMax:         localRetryMax,
-		LocalRetryIntervalMs:  localRetryIntervalMs,
-		LocalRetryMode:        localRetryMode,
-		DisableStream:         target.DisableStream,
-		MergeToolAdditions:    target.MergeToolAdditions,
-		StripEncryptedContent: pCopy.Format == "openai-responses" && config.BoolOr(target.StripEncryptedContent, provider.StripEncryptedContent),
-		MaxReasoningEffort:    resolveMaxReasoningEffort(target, provider),
+		Provider:               pCopy,
+		TargetModel:            targetModel,
+		Disabled:               !target.IsEnabled(),
+		TimeoutMode:            resolveTimeoutMode(target, route),
+		MaxTokens:              resolveMaxTokens(target, route, provider),
+		ContextWindow:          contextWindow,
+		TokenEstimator:         estimator,
+		ExtraBody:              resolveExtraBody(target, route, pCopy),
+		LocalRetryMax:          localRetryMax,
+		LocalRetryIntervalMs:   localRetryIntervalMs,
+		LocalRetryMode:         localRetryMode,
+		DisableStream:          target.DisableStream,
+		MergeToolAdditions:     target.MergeToolAdditions,
+		EncryptedContentPolicy: resolveEncryptedContentPolicy(target, pCopy),
+		MaxReasoningEffort:     resolveMaxReasoningEffort(target, provider),
 	}
+}
+
+// 同一层新策略优先于旧开关，跨层则总是候选优先（包括旧配置显式 false）。
+func resolveEncryptedContentPolicy(target config.Target, p *config.Provider) string {
+	if p.Format != "openai-responses" {
+		return config.EncryptedContentPreserve
+	}
+	if target.EncryptedContentPolicy != "" {
+		return target.EncryptedContentPolicy
+	}
+	if target.StripEncryptedContent == nil && p.EncryptedContentPolicy != "" {
+		return p.EncryptedContentPolicy
+	}
+	if config.BoolOr(target.StripEncryptedContent, p.StripEncryptedContent) {
+		return config.EncryptedContentStrip
+	}
+	return config.EncryptedContentPreserve
 }
 
 // resolveMaxReasoningEffort 按优先级 target > provider 合成该候选的思考强度上限。

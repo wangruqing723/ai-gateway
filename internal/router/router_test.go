@@ -481,27 +481,39 @@ func TestMatchRouteMergeToolAdditions(t *testing.T) {
 	}
 }
 
-func TestMatchRouteStripEncryptedContent(t *testing.T) {
+func TestMatchRouteEncryptedContentPolicy(t *testing.T) {
 	cfg := baseConfig()
 	on, off := true, false
 	cfg.Providers["alpha"].StripEncryptedContent = true // 默认协议为 anthropic
 	cfg.Providers["beta"].Format = "openai-responses"
+	cfg.Providers["beta"].EncryptedContentPolicy = "smart"
 	cfg.Routes = []config.Route{{Match: "*", Targets: []config.Target{
 		{Provider: "alpha", Model: "a", Format: "openai-responses"},
 		{Provider: "alpha", Model: "b", Format: "openai-responses", StripEncryptedContent: &off},
 		{Provider: "alpha", Model: "c", StripEncryptedContent: &on},
 		{Provider: "beta", Model: "d"},
 		{Provider: "beta", Model: "e", StripEncryptedContent: &on},
+		{Provider: "beta", Model: "f", StripEncryptedContent: &off},
+		{Provider: "beta", Model: "g", EncryptedContentPolicy: "preserve"},
+		{Provider: "beta", Model: "h", Format: "gemini", EncryptedContentPolicy: "strip"},
+		{Provider: "alpha", Model: "i", Format: "openai-responses", EncryptedContentPolicy: "smart", StripEncryptedContent: &off},
 	}}}
 	candidates := MatchRoute("client", cfg).Candidates
-	for i, want := range []bool{true, false, false, false, true} {
-		if candidates[i].StripEncryptedContent != want {
-			t.Errorf("候选 %d 的历史推理密文过滤应为 %v", i, want)
+	for i, want := range []string{"strip", "preserve", "preserve", "smart", "strip", "preserve", "preserve", "preserve", "smart"} {
+		if got := candidates[i].EncryptedContentPolicy; got != want {
+			t.Errorf("候选 %d 的历史推理密文策略为 %q，应为 %q", i, got, want)
 		}
 	}
 	p := config.ProviderWithFormat(cfg.Providers["alpha"], "openai-responses")
-	if !CandidateForProvider(p, "m").StripEncryptedContent || CandidateForProvider(cfg.Providers["alpha"], "m").StripEncryptedContent {
+	if CandidateForProvider(p, "m").EncryptedContentPolicy != "strip" || CandidateForProvider(cfg.Providers["alpha"], "m").EncryptedContentPolicy != "preserve" {
 		t.Fatal("隔离调试应按最终上游协议判断是否启用")
+	}
+	p.EncryptedContentPolicy = "smart"
+	if CandidateForProvider(p, "m").EncryptedContentPolicy != "smart" {
+		t.Fatal("同层显式策略应优先于旧开关")
+	}
+	if CandidateForProvider(&config.Provider{Format: "openai-responses"}, "m").EncryptedContentPolicy != "preserve" {
+		t.Fatal("默认保留密文")
 	}
 }
 

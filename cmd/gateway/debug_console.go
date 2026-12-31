@@ -753,7 +753,7 @@ func (s *server) runProviderDebug(stream *debugEnvelopeWriter, r *http.Request, 
 	}
 	disableGenerationTimeout := candidate.TimeoutMode == config.TimeoutModeClient
 	chainRemaining := time.Duration(requestChainBudgetMsForMode(cfg, internal.Stream, disableGenerationTimeout)) * time.Millisecond
-	var estimator requestEstimator
+	estimator := requestEstimator{origins: &s.reasoningOrigins}
 	plan, err := estimator.plan(r.Context(), forwardAttemptInput{
 		cfg: cfg, reqID: reqID, clientFormat: request.ClientFormat, internal: internal, rawBody: request.Body, candidate: candidate,
 		debugReasoningEffort: request.ReasoningEffort, diagnostic: true,

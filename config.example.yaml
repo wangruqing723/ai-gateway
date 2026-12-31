@@ -292,8 +292,9 @@ providers:
     # contextWindow: 200000       # 可选：该 Provider 的上下文窗口；只向下压输出预算
     # maxReasoningEffort: high    # 可选：限制发往该上游的最高思考强度（minimal / low / medium / high / xhigh）；
     #                             # 仅向下裁剪，不向上提升，覆盖跨格式转换与同格式透传；候选级优先于 Provider 级。
-    # stripEncryptedContent: false # 仅向 OpenAI Responses 上游发送时移除历史 reasoning 项的 encrypted_content。
-    #                              # 默认关闭；候选覆盖协议为 openai-responses 时也会继承此设置。
+    # encryptedContentPolicy: smart # 仅 OpenAI Responses 生效。preserve（默认）始终保留；strip 始终移除；
+    #                               # smart 仅保留网关确认来自当前提供商的历史 reasoning 密文，来源未知也移除。
+    #                               # 兼容旧 stripEncryptedContent: true（strip）/ false（preserve）。
     # oneMContext: preserve # 可选：客户端模型名尾部 [1m] 标记是否转发给该上游。
     #                       # strip（默认，留空同义）= 剥掉后再转发；preserve = 原样拼回上游 model 名。
     #                       # 部分第三方中转靠这个后缀识别 1M 上下文，收不到就报
@@ -414,7 +415,7 @@ routes:
   #       #   policy: standard   # mode: policy 时必填
   #       # maxReasoningEffort: high # 可选：覆盖该候选发往上游的最高思考强度（minimal / low / medium / high / xhigh）；
   #                                  # 省略继承 Provider，只向下裁剪不向上提升。
-  #       # stripEncryptedContent: false # 省略继承 Provider；true 移除历史推理密文，false 显式保留。
+  #       # encryptedContentPolicy: preserve # 省略继承 Provider；preserve / smart / strip 覆盖该候选。
   #     - provider: deepseek
   #       model: "deepseek-chat"
   #

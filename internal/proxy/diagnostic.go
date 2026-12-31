@@ -201,9 +201,15 @@ func (o *streamErrorObserver) dispatch() {
 		o.failed = true
 	}
 	reportUpstreamEvent(o.opts, upstreamErr)
+	if o.opts.ReasoningOrigins != nil && !o.failed && o.completedAt == 0 && data["type"] == "response.output_item.done" {
+		o.opts.reasoningItems.add(data["item"])
+	}
 	if format == "openai-responses" && !o.failed && data["type"] == "response.completed" {
 		if response, ok := data["response"].(map[string]any); ok && response["status"] == "completed" && o.completedAt == 0 {
 			o.completedAt = o.bytesRead
+			if o.opts.ReasoningOrigins != nil {
+				o.opts.reasoningItems.collect(response)
+			}
 		}
 	}
 }

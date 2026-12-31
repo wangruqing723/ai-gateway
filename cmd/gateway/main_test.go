@@ -1408,7 +1408,16 @@ func TestFrontendCoversAllProviderFields(t *testing.T) {
 	}
 
 	// name 是 map 的 key，运行时填充，不进前端表单。
-	skip := map[string]bool{"name": true}
+	// 旧开关只在读取时归一为 encryptedContentPolicy；所有重建点都要保留新策略，
+	// 不能把旧开关一起写回（会与新策略冲突）。新旧值的往返另有前端行为测试。
+	skip := map[string]bool{"name": true, "stripEncryptedContent": true}
+	normalize, err := os.ReadFile(filepath.Join(srcDir, "02-config-normalize.js.part"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stripJSComments(string(normalize)), "stripEncryptedContent") {
+		t.Error("normalizeConfig 必须兼容旧开关 stripEncryptedContent")
+	}
 	var want []string
 	typ := reflect.TypeOf(config.Provider{})
 	for i := 0; i < typ.NumField(); i++ {

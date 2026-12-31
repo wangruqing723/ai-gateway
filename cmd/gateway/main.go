@@ -275,6 +275,7 @@ type server struct {
 	httpPool          *httpclient.Pool
 	resolveHTTPClient func(proxyURL string) (*http.Client, error)
 	cache             cacheRuntime
+	reasoningOrigins  proxy.ReasoningOrigins
 	translator        visionRuntime
 	metrics           *metrics.Collector
 	providerHealth    providerHealthRuntime
@@ -1125,7 +1126,7 @@ func (s *server) runInference(w http.ResponseWriter, r *http.Request, urlPath st
 	}
 
 	// 只有字符估算可以跨候选共享；分词模式按实际尝试的协议和请求字段分别计算。
-	var estimator requestEstimator
+	estimator := requestEstimator{origins: &s.reasoningOrigins}
 	var skippedWindows []string
 
 	// 候选尝试范围：failover 关闭时只试首个候选，行为与单目标时代一致。
@@ -2195,7 +2196,10 @@ func forwardAttemptTimeoutsForMode(cfg *config.Config, streaming, keyListMode bo
 }
 
 // requestEstimator 仅在同一请求的候选之间共享字符估算值，不跨请求保留输入。
-type requestEstimator struct{ heuristic *int }
+type requestEstimator struct {
+	heuristic *int
+	origins   *proxy.ReasoningOrigins
+}
 
 type contextPlan struct {
 	input, budget int
@@ -2211,7 +2215,7 @@ func (e *requestEstimator) plan(ctx context.Context, in forwardAttemptInput) (co
 		return plan, nil
 	}
 	if in.candidate.TokenEstimator == config.TokenEstimatorO200K {
-		body, err := buildUpstreamMap(in)
+		body, err := buildUpstreamMap(in, e.origins)
 		if err != nil {
 			return plan, err
 		}
@@ -2365,7 +2369,7 @@ func (s *server) currentProviderSnapshot(name string) *config.Provider {
 }
 
 // buildUpstreamMap 统一透传、协议转换及候选级字段处理，尚未执行请求脱敏。
-func buildUpstreamMap(in forwardAttemptInput) (map[string]any, error) {
+func buildUpstreamMap(in forwardAttemptInput, origins *proxy.ReasoningOrigins) (map[string]any, error) {
 	p, targetModel := in.candidate.Provider, in.candidate.TargetModel
 	isPassthrough := converter.IsPassthrough(p.Format, in.clientFormat)
 	// 这里只兜住「部分候选是透传、部分不是」的情况：全部候选都不透传时 handle()
@@ -2469,9 +2473,7 @@ func buildUpstreamMap(in forwardAttemptInput) (map[string]any, error) {
 	if in.candidate.MaxReasoningEffort != "" {
 		converter.ClampReasoningEffort(upstreamMap, p.Format, in.candidate.MaxReasoningEffort)
 	}
-	if in.candidate.StripEncryptedContent {
-		converter.StripResponsesEncryptedContent(upstreamMap)
-	}
+	origins.Filter(upstreamMap, p, in.candidate.EncryptedContentPolicy)
 	if in.candidate.DisableStream && p.Format != "gemini" {
 		upstreamMap["stream"] = false
 		// include_usage 等选项仅对流式请求有效，透传客户端的字段不能带入非流式请求。
@@ -2714,7 +2716,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 	upstreamMap := in.preparedBody
 	if upstreamMap == nil {
 		var buildErr error
-		upstreamMap, buildErr = buildUpstreamMap(in)
+		upstreamMap, buildErr = buildUpstreamMap(in, &s.reasoningOrigins)
 		if buildErr != nil {
 			setAttemptBuildError(in.detail, buildErr)
 			return forwardAttemptOutcome{buildErr: buildErr.Error()}
@@ -3075,6 +3077,7 @@ func (s *server) forwardAttempt(w http.ResponseWriter, r *http.Request, in forwa
 		ClientReq:                  r,
 		ClientRes:                  clientRes,
 		UpstreamBody:               upstreamBody,
+		ReasoningOrigins:           &s.reasoningOrigins,
 		Provider:                   p,
 		OAuthAccessToken:           oauthAccessToken,
 		ChatGPTAccountID:           chatgptAccountID,
