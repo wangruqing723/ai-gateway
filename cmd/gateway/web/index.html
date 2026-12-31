@@ -544,9 +544,6 @@
                                                                 <span x-show="target.mergeToolAdditions === true && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
                                                                       title="将消息内 tool_addition 合并激活到顶层 tools 并移除对应块">合并工具</span>
-                                                                <span x-show="targetFormatInfo(target).effective === 'openai-responses' && (target.stripEncryptedContent ?? config.providers[target.provider]?.stripEncryptedContent) && !isInlineModel(index, ti)" x-cloak
-                                                                      class="rounded bg-white/[.07] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted"
-                                                                      title="仅移除历史推理项的 encrypted_content">移除推理密文</span>
                                                                 <span x-show="target.maxReasoningEffort && !isInlineModel(index, ti)" x-cloak
                                                                       class="rounded bg-white/[.07] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-muted"
                                                                       :title="'思考强度上限：' + target.maxReasoningEffort + '（仅向下裁剪）'"
@@ -4982,8 +4979,6 @@
                                         <p x-show="target.format" x-cloak class="text-cyan" x-text="targetFormatInfo(target).summary"></p>
                                         <p x-show="target.disableStream === true" x-cloak><span class="tag bg-white/[.05] text-muted">非流式</span> 上游关闭流式，客户端请求流式时仍回写 SSE</p>
                                         <p x-show="target.mergeToolAdditions === true" x-cloak><span class="tag bg-white/[.05] text-muted">合并工具</span> 将消息内 tool_addition 合并进顶层 tools 并移除对应块</p>
-                                        <p x-show="targetFormatInfo(target).effective === 'openai-responses' && target.stripEncryptedContent != null" x-cloak
-                                           x-text="target.stripEncryptedContent ? '移除历史推理密文' : '保留历史推理密文'"></p>
                                         <p x-show="target.maxReasoningEffort" x-cloak><span class="tag bg-white/[.05] font-mono text-muted" x-text="'≤' + target.maxReasoningEffort"></span> 思考强度上限（仅向下裁剪）</p>
                                         <p x-show="target.redaction?.mode" x-cloak>
                                             脱敏：<span class="text-cyan" x-text="redactionBindingSummary(target.redaction)"></span>
